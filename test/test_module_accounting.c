@@ -8,6 +8,7 @@
  * - Context teardown cleanup (cuCtxDestroy_v2, cuDevicePrimaryCtxRelease_v2,
  *   cuDevicePrimaryCtxReset_v2)
  * - Fork child reset without perturbing parent shared-region accounting
+ * - Cancelled stream/context sync still completes post-sync bookkeeping
  */
 #include <inttypes.h>
 #include <pthread.h>
@@ -16,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -107,6 +109,10 @@ static int cancel_worker_ready;
 static int sync_during_native_load;
 static size_t graph_launch_nvml_bytes;
 static int unload_calls;
+static int shrreg_wait_armed;
+static int shrreg_wait_entered;
+static int canceled_sync_done;
+static int gates_usable;
 
 static void *inflight_reservation_worker(void *arg) {
     size_t alloc_size = *(const size_t *)arg;
@@ -196,6 +202,57 @@ static void *blocked_mod_graph_worker(void *arg) {
     return NULL;
 }
 
+/* Called from stubs that run inside graph_synchronized() with graph_mutex held.
+ * When armed, it blocks on the shared-region semaphore, which is where a real
+ * graph refund waits, so a cancel lands inside the post-sync bookkeeping. */
+static void maybe_wait_on_shrreg(void) {
+    pthread_mutex_lock(&inflight_gate);
+    int armed = shrreg_wait_armed;
+    shrreg_wait_armed = 0;
+    if (armed) {
+        shrreg_wait_entered = 1;
+        pthread_cond_broadcast(&inflight_cond);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+    if (armed) {
+        lock_shrreg();
+        unlock_shrreg();
+    }
+}
+
+static void *canceled_stream_sync_worker(void *arg) {
+    (void)arg;
+    if (cuStreamSynchronize((CUstream)(uintptr_t)0x3) == CUDA_SUCCESS) {
+        canceled_sync_done = 1;
+    }
+    pthread_testcancel();
+    return NULL;
+}
+
+static void *canceled_ctx_sync_worker(void *arg) {
+    (void)arg;
+    if (cuCtxSynchronize() == CUDA_SUCCESS) {
+        canceled_sync_done = 1;
+    }
+    pthread_testcancel();
+    return NULL;
+}
+
+/* Takes graph_mutex and both sides of the memory-operation gate. */
+static void *gate_probe_worker(void *arg) {
+    (void)arg;
+    (void)graph_sync_begin();
+    memory_sampling_enter();
+    memory_sampling_leave();
+    memory_op_enter();
+    memory_op_leave();
+    pthread_mutex_lock(&inflight_gate);
+    gates_usable = 1;
+    pthread_cond_broadcast(&inflight_cond);
+    pthread_mutex_unlock(&inflight_gate);
+    return NULL;
+}
+
 static CUcontext current_ctx;
 static CUcontext primary_ctx = (CUcontext)(uintptr_t)0xabc0;
 static cuuint64_t primary_ctx_gen = 10;
@@ -226,6 +283,7 @@ static CUresult stub_ctx_get_id(CUcontext ctx, cuuint64_t *ctx_id) {
     if (ctx == NULL) {
         return CUDA_ERROR_INVALID_CONTEXT;
     }
+    maybe_wait_on_shrreg();
     if (ctx == primary_ctx) {
         *ctx_id = primary_ctx_gen;
     } else {
@@ -410,7 +468,9 @@ static CUresult stub_primary_ctx_reset(CUdevice dev) {
 }
 
 static CUresult stub_stream_get_ctx(CUstream stream, CUcontext *pctx) {
-    (void)stream;
+    if (stream == (CUstream)(uintptr_t)0x3) {
+        maybe_wait_on_shrreg();
+    }
     *pctx = current_ctx;
     return CUDA_SUCCESS;
 }
@@ -540,6 +600,91 @@ static void init_stub_table(void) {
         (void *)stub_mempool_get_attr;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuStreamGetCaptureInfo_v2)].fn_ptr =
         (void *)stub_stream_get_capture_info_v2;
+}
+
+static int run_canceled_sync(void *(*sync_worker)(void *)) {
+    pthread_t worker, probe;
+    void *worker_ret = NULL;
+    struct timespec deadline;
+
+    pthread_mutex_lock(&inflight_gate);
+    shrreg_wait_armed = 1;
+    shrreg_wait_entered = 0;
+    canceled_sync_done = 0;
+    gates_usable = 0;
+    pthread_mutex_unlock(&inflight_gate);
+
+    lock_shrreg();
+    REQUIRE(pthread_create(&worker, NULL, sync_worker, NULL) == 0);
+    pthread_mutex_lock(&inflight_gate);
+    while (!shrreg_wait_entered) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+    usleep(10000);
+    REQUIRE(pthread_cancel(worker) == 0);
+    usleep(10000);
+    unlock_shrreg();
+    REQUIRE(pthread_join(worker, &worker_ret) == 0);
+    REQUIRE(worker_ret == PTHREAD_CANCELED);
+    int done = canceled_sync_done;
+
+    /* A cancelled bookkeeping step would leave graph_mutex held or the gate
+     * count raised; probe from another thread so that shows up as a failure
+     * instead of a hang. */
+    REQUIRE(pthread_create(&probe, NULL, gate_probe_worker, NULL) == 0);
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 2;
+    pthread_mutex_lock(&inflight_gate);
+    while (!gates_usable) {
+        if (pthread_cond_timedwait(&inflight_cond, &inflight_gate, &deadline) != 0) {
+            break;
+        }
+    }
+    int usable = gates_usable;
+    pthread_mutex_unlock(&inflight_gate);
+    REQUIRE(usable);
+    REQUIRE(pthread_join(probe, NULL) == 0);
+    REQUIRE(done);
+    return 0;
+}
+
+/* A stuck gate from one case would hang the next, so each runs in a child. */
+static int run_canceled_sync_isolated(void *(*sync_worker)(void *)) {
+    int status = 0;
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        alarm(5);
+        /* Attach the shared region now.  Done lazily, the worker would take
+         * lock_shrreg while this thread holds it. */
+        ensure_initialized();
+        _exit(run_canceled_sync(sync_worker));
+    }
+    REQUIRE(pid > 0 && waitpid(pid, &status, 0) == pid);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+static int cancel_state_now(int set_to) {
+    int old;
+    pthread_setcancelstate(set_to, &old);
+    return old;
+}
+
+/* The gate restores the caller's cancel state only at the outermost leave. */
+static int run_gate_cancel_state(void) {
+    int saved = cancel_state_now(PTHREAD_CANCEL_DISABLE);
+    memory_op_enter();
+    memory_op_leave();
+    REQUIRE(cancel_state_now(PTHREAD_CANCEL_ENABLE) == PTHREAD_CANCEL_DISABLE);
+    memory_op_enter();
+    memory_op_enter();
+    memory_op_leave();
+    REQUIRE(cancel_state_now(PTHREAD_CANCEL_DISABLE) == PTHREAD_CANCEL_DISABLE);
+    memory_op_leave();
+    REQUIRE(cancel_state_now(PTHREAD_CANCEL_ENABLE) == PTHREAD_CANCEL_ENABLE);
+    cancel_state_now(saved);
+    return 0;
 }
 
 static int run_tests(void) {
@@ -821,6 +966,16 @@ static int run_tests(void) {
     module_graph_quiesce_leave();
     module_graph_enter();
     module_graph_leave();
+
+    /* 8. Cancelling a sync while its bookkeeping waits on the shared-region
+     *    semaphore still finishes the bookkeeping and releases graph_mutex
+     *    and the memory-operation gate. */
+    int stream_rc = run_canceled_sync_isolated(canceled_stream_sync_worker);
+    int ctx_rc = run_canceled_sync_isolated(canceled_ctx_sync_worker);
+    REQUIRE(stream_rc == 0 && ctx_rc == 0);
+
+    /* 9. Nested gate entries keep cancellation off until the outermost leave. */
+    REQUIRE(run_gate_cancel_state() == 0);
 
     return 0;
 }
