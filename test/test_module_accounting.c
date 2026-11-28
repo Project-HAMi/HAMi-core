@@ -238,7 +238,28 @@ static void *canceled_ctx_sync_worker(void *arg) {
     return NULL;
 }
 
-/* Takes graph_mutex and both sides of the memory-operation gate. */
+/* The native graph launch runs inside the module graph gate. */
+static void *canceled_graph_launch_worker(void *arg) {
+    (void)arg;
+    if (cuGraphLaunch((CUgraphExec)(uintptr_t)0x77, (CUstream)(uintptr_t)0x5) ==
+        CUDA_SUCCESS) {
+        canceled_sync_done = 1;
+    }
+    pthread_testcancel();
+    return NULL;
+}
+
+/* Native stream destroy runs with graph_mutex held and no gate. */
+static void *canceled_stream_destroy_worker(void *arg) {
+    (void)arg;
+    if (cuStreamDestroy_v2((CUstream)(uintptr_t)0x6) == CUDA_SUCCESS) {
+        canceled_sync_done = 1;
+    }
+    pthread_testcancel();
+    return NULL;
+}
+
+/* Takes graph_mutex and both sides of the memory op and module graph gates. */
 static void *gate_probe_worker(void *arg) {
     (void)arg;
     (void)graph_sync_begin();
@@ -246,6 +267,8 @@ static void *gate_probe_worker(void *arg) {
     memory_sampling_leave();
     memory_op_enter();
     memory_op_leave();
+    module_graph_quiesce_enter();
+    module_graph_quiesce_leave();
     pthread_mutex_lock(&inflight_gate);
     gates_usable = 1;
     pthread_cond_broadcast(&inflight_cond);
@@ -488,13 +511,22 @@ static CUresult stub_stream_synchronize(CUstream stream) {
     return CUDA_SUCCESS;
 }
 
+static CUresult stub_stream_destroy(CUstream stream) {
+    if (stream == (CUstream)(uintptr_t)0x6) {
+        maybe_wait_on_shrreg();
+    }
+    return CUDA_SUCCESS;
+}
+
 static CUresult stub_ctx_synchronize(void) {
     return CUDA_SUCCESS;
 }
 
 static CUresult stub_graph_launch(CUgraphExec exec, CUstream stream) {
     (void)exec;
-    (void)stream;
+    if (stream == (CUstream)(uintptr_t)0x5) {
+        maybe_wait_on_shrreg();
+    }
     fake_nvml_used += graph_launch_nvml_bytes;
     return CUDA_SUCCESS;
 }
@@ -590,6 +622,8 @@ static void init_stub_table(void) {
         (void *)stub_ctx_synchronize;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphLaunch)].fn_ptr =
         (void *)stub_graph_launch;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuStreamDestroy_v2)].fn_ptr =
+        (void *)stub_stream_destroy;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuMemAllocAsync)].fn_ptr =
         (void *)stub_mem_alloc_async;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuMemFreeAsync)].fn_ptr =
@@ -972,7 +1006,11 @@ static int run_tests(void) {
      *    and the memory-operation gate. */
     int stream_rc = run_canceled_sync_isolated(canceled_stream_sync_worker);
     int ctx_rc = run_canceled_sync_isolated(canceled_ctx_sync_worker);
-    REQUIRE(stream_rc == 0 && ctx_rc == 0);
+    /* Same for a graph launch (module graph gate) and a stream destroy
+     * (graph_mutex only). */
+    int launch_rc = run_canceled_sync_isolated(canceled_graph_launch_worker);
+    int destroy_rc = run_canceled_sync_isolated(canceled_stream_destroy_worker);
+    REQUIRE(stream_rc == 0 && ctx_rc == 0 && launch_rc == 0 && destroy_rc == 0);
 
     /* 9. Nested gate entries keep cancellation off until the outermost leave. */
     REQUIRE(run_gate_cancel_state() == 0);

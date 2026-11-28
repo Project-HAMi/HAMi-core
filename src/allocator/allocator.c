@@ -131,9 +131,26 @@ static pthread_cond_t mem_op_cond = PTHREAD_COND_INITIALIZER;
 static pthread_once_t mem_op_atfork_once = PTHREAD_ONCE_INIT;
 static int mem_op_inflight = 0;
 static int mem_op_sampling = 0;
-/* Per-thread gate depth and the cancel state saved by the outermost enter. */
-static _Thread_local int mem_op_depth = 0;
-static _Thread_local int mem_op_cancel_state = PTHREAD_CANCEL_ENABLE;
+/*
+ * A cancel inside a counted gate or under graph_mutex, for example in the
+ * sem_timedwait of lock_shrreg, skips the leave and keeps the count up or
+ * the mutex held for good.  These regions share one per-thread depth, so the
+ * caller's cancel state comes back on the last exit in any nesting.
+ */
+static _Thread_local int no_cancel_depth = 0;
+static _Thread_local int no_cancel_saved = PTHREAD_CANCEL_ENABLE;
+
+static void no_cancel_enter(void) {
+    if (no_cancel_depth++ == 0) {
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &no_cancel_saved);
+    }
+}
+
+static void no_cancel_leave(void) {
+    if (--no_cancel_depth == 0) {
+        pthread_setcancelstate(no_cancel_saved, NULL);
+    }
+}
 
 static pthread_mutex_t mod_graph_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mod_graph_cond = PTHREAD_COND_INITIALIZER;
@@ -184,12 +201,8 @@ void memory_op_enter(void) {
     while (mem_op_sampling > 0) {
         pthread_cond_wait(&mem_op_cond, &mem_op_mutex);
     }
-    /* Nothing between the count and the disable may be a cancellation
-     * point.  A cancel in the gated region, for example in lock_shrreg,
-     * would skip memory_op_leave and block memory_sampling_enter for good. */
-    if (mem_op_depth++ == 0) {
-        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &mem_op_cancel_state);
-    }
+    /* No cancellation point between here and the count. */
+    no_cancel_enter();
     mem_op_inflight++;
     pthread_cleanup_pop(1);
 }
@@ -201,9 +214,7 @@ void memory_op_leave(void) {
         pthread_cond_broadcast(&mem_op_cond);
     }
     pthread_mutex_unlock(&mem_op_mutex);
-    if (--mem_op_depth == 0) {
-        pthread_setcancelstate(mem_op_cancel_state, NULL);
-    }
+    no_cancel_leave();
 }
 
 void memory_sampling_enter(void) {
@@ -234,6 +245,7 @@ void module_graph_enter(void) {
     while (mod_graph_quiesced > 0) {
         pthread_cond_wait(&mod_graph_cond, &mod_graph_mutex);
     }
+    no_cancel_enter();
     mod_graph_inflight++;
     pthread_cleanup_pop(1);
 }
@@ -245,6 +257,7 @@ void module_graph_leave(void) {
         pthread_cond_broadcast(&mod_graph_cond);
     }
     pthread_mutex_unlock(&mod_graph_mutex);
+    no_cancel_leave();
 }
 
 void module_graph_quiesce_enter(void) {
@@ -722,6 +735,17 @@ static graph_exec_state *graph_active;
 static graph_exec_state *graph_last_exec;
 static pthread_mutex_t graph_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+/* Graph bookkeeping can wait in lock_shrreg with graph_mutex held. */
+static void graph_lock(void) {
+    no_cancel_enter();
+    pthread_mutex_lock(&graph_mutex);
+}
+
+static void graph_unlock(void) {
+    pthread_mutex_unlock(&graph_mutex);
+    no_cancel_leave();
+}
+
 static size_t graph_charged[CUDA_DEVICE_MAX_COUNT];
 static size_t graph_reserved[CUDA_DEVICE_MAX_COUNT];
 static int graph_submitted[CUDA_DEVICE_MAX_COUNT];
@@ -1004,7 +1028,7 @@ static unsigned int graph_trim_mask(int dev, size_t addon) {
     CUdevice current = dev;
     if (current == -1 && cuCtxGetDevice(&current) != CUDA_SUCCESS) return 0;
     if (current < 0 || current >= CUDA_DEVICE_MAX_COUNT) return 0;
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     graph_update_cache();
     size_t logical = graph_logical_wanted(current);
     size_t refundable = graph_charged[current] > logical ? graph_charged[current] - logical : 0;
@@ -1017,7 +1041,7 @@ static unsigned int graph_trim_mask(int dev, size_t addon) {
         size_t remaining = usage > refundable ? usage - refundable : 0;
         if (remaining <= limit && addon <= limit - remaining) mask = 1u << current;
     }
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     return mask;
 }
 
@@ -1049,11 +1073,11 @@ static int graph_rebalance(int check) {
 }
 
 static void graph_reclaim(unsigned int trim_mask) {
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     graph_poll_active();
     graph_refresh_pool(trim_mask);
     graph_rebalance(0);
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 void graph_pool_trimmed(void) {
@@ -1116,7 +1140,7 @@ int graph_alloc_begin(CUgraph graph, CUdevice dev, size_t size, cuuint64_t capid
     g->held = 1;
     g->capid = capid;
     g->capturing = capturing;
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     graph_group *group;
     for (group = graph_groups; group != NULL; group = group->next) {
         if (group->graph == graph) break;
@@ -1126,7 +1150,7 @@ int graph_alloc_begin(CUgraph graph, CUdevice dev, size_t size, cuuint64_t capid
         if (group == NULL) {
             pthread_mutex_destroy(&g->lifetime_mutex);
             free(g);
-            pthread_mutex_unlock(&graph_mutex);
+            graph_unlock();
             return CUDA_ERROR_OUT_OF_MEMORY;
         }
         group->graph = graph;
@@ -1152,14 +1176,14 @@ int graph_alloc_begin(CUgraph graph, CUdevice dev, size_t size, cuuint64_t capid
     } else {
         *out = g;
     }
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     return ret;
 }
 
 /** Commit a graph allocation or roll back its reservation after native failure. */
 void graph_alloc_end(graph_charge_entry *entry, CUdeviceptr ptr, CUresult result) {
     if (entry == NULL) return;
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     if (result == CUDA_SUCCESS) {
         entry->ptr = ptr;
     } else {
@@ -1168,7 +1192,7 @@ void graph_alloc_end(graph_charge_entry *entry, CUdeviceptr ptr, CUresult result
         if (!capturing) graph_refresh();
         graph_rebalance(0);
     }
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /** Record captured allocations against cached state until pre-admission is available. */
@@ -1181,7 +1205,7 @@ int graph_record(CUgraph graph, CUdevice dev, size_t size, CUdeviceptr ptr, cuui
 
 /** Record graph-owned frees without driver queries during capture. */
 void graph_mark_free(CUgraph graph, CUdeviceptr ptr) {
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     for (graph_charge_entry *g = graph_charges; g != NULL; g = g->next) {
         if (g->ptr == ptr && g->graph == graph && !g->has_free) {
             g->has_free = 1;
@@ -1191,12 +1215,12 @@ void graph_mark_free(CUgraph graph, CUdeviceptr ptr) {
     }
     /* Recording a free node may run during capture, so defer driver queries. */
     graph_rebalance(0);
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /** Update graph allocation lifetimes after an external pointer free. */
 void graph_ptr_freed(CUdeviceptr ptr) {
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     for (graph_charge_entry *g = graph_charges, *n; g != NULL; g = n) {
         n = g->next;
         if (g->ptr != ptr) continue;
@@ -1215,7 +1239,7 @@ void graph_ptr_freed(CUdeviceptr ptr) {
     }
     graph_refresh();
     graph_rebalance(0);
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /** Return native capture state while preserving query failures. */
@@ -1247,20 +1271,20 @@ int graph_capture_prepare(CUstream stream, CUstreamCaptureMode mode, uint64_t *t
         l->ctx = NULL;
     }
     if (l->ctx != NULL) l->ctx_id = graph_context_id(l->ctx);
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     if (graph_thread_id == 0) graph_thread_id = ++graph_thread_serial;
     l->thread = graph_thread_id;
     l->token = ++capture_serial;
     *token = l->token;
     l->next = capture_links;
     capture_links = l;
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     return CUDA_SUCCESS;
 }
 
 /** Remove the capture scope identified by its token. */
 void graph_capture_finish(uint64_t token) {
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     capture_link **pp = &capture_links;
     while (*pp != NULL) {
         capture_link *l = *pp;
@@ -1271,7 +1295,7 @@ void graph_capture_finish(uint64_t token) {
         }
         pp = &l->next;
     }
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /** Record a successful capture or discard its scope after native failure. */
@@ -1280,7 +1304,7 @@ void graph_capture_started(uint64_t token, CUresult result) {
         graph_capture_finish(token);
         return;
     }
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     for (capture_link *l = capture_links; l != NULL; l = l->next) {
         if (l->token != token) continue;
         CUstreamCaptureStatus cap;
@@ -1293,7 +1317,7 @@ void graph_capture_started(uint64_t token, CUresult result) {
         }
         break;
     }
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /** Resolve a capture identity before native termination can mutate its scope. */
@@ -1305,7 +1329,7 @@ CUresult graph_capture_resolve(CUstream stream, cuuint64_t *id, uint64_t *token)
         CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetCurrent, &ctx);
         if (res != CUDA_SUCCESS) return res;
     }
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     for (capture_link *l = capture_links; l != NULL; l = l->next) {
         if (l->stream != stream || (stream == CU_STREAM_PER_THREAD &&
             (l->thread != graph_thread_id || l->ctx != ctx))) continue;
@@ -1313,7 +1337,7 @@ CUresult graph_capture_resolve(CUstream stream, cuuint64_t *id, uint64_t *token)
         *id = l->id;
         if (l->id != 0) break;
     }
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     return CUDA_SUCCESS;
 }
 
@@ -1327,14 +1351,14 @@ uint64_t graph_capture_token(CUstream stream, cuuint64_t *id) {
 
 cuuint64_t graph_capture_id_of(CUgraph graph) {
     cuuint64_t id = 0;
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     for (capture_link *l = capture_links; l != NULL; l = l->next) {
         if (l->graph == graph) {
             id = l->id;
             break;
         }
     }
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     return id;
 }
 
@@ -1409,7 +1433,7 @@ static CUresult graph_exec_collect_frees(graph_exec_state *s, CUgraph graph) {
 
 /** Reserve combined pending demand before moving a child into its parent. */
 int graph_child_begin(CUgraph parent, CUgraph child) {
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     graph_refresh();
     graph_update_cache();
     uint64_t parent_root = graph_root_id(parent), child_root = graph_root_id(child);
@@ -1422,7 +1446,7 @@ int graph_child_begin(CUgraph parent, CUgraph child) {
     if (ret != CUDA_SUCCESS) {
         graph_pending_dirty = (1u << CUDA_DEVICE_MAX_COUNT) - 1;
         graph_rebalance(0);
-        pthread_mutex_unlock(&graph_mutex);
+        graph_unlock();
     }
     return ret;
 }
@@ -1439,17 +1463,17 @@ void graph_child_end(CUgraph parent, CUgraph child, CUresult result) {
     }
     graph_pending_dirty = (1u << CUDA_DEVICE_MAX_COUNT) - 1;
     graph_rebalance(0);
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /** Cache graph demand and lifetime classifications before native executable instantiation. */
 int graph_exec_prepare(CUgraph graph, graph_exec_state **out) {
     *out = NULL;
     if (graph == NULL) return 0;
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     graph_group *group;
     if (graph_charges == NULL) {
-        pthread_mutex_unlock(&graph_mutex);
+        graph_unlock();
         return 0;
     }
     for (group = graph_groups; group != NULL; group = group->next) {
@@ -1475,7 +1499,7 @@ int graph_exec_prepare(CUgraph graph, graph_exec_state **out) {
         graph_group_put(group);
         pthread_mutex_destroy(&s->submit_mutex);
         free(s);
-        pthread_mutex_unlock(&graph_mutex);
+        graph_unlock();
         return CUDA_SUCCESS;
     }
     for (graph_exec_link *l = s->entries; l != NULL; l = l->next) {
@@ -1493,7 +1517,7 @@ int graph_exec_prepare(CUgraph graph, graph_exec_state **out) {
     s->next = graph_states;
     graph_states = s;
     *out = s;
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     return 0;
 fail:
     if (s != NULL) {
@@ -1507,17 +1531,17 @@ fail:
         pthread_mutex_destroy(&s->submit_mutex);
         free(s);
     }
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     return res;
 }
 
 /** Associate prepared accounting state with a successfully instantiated executable graph. */
 void graph_exec_commit(graph_exec_state *s, CUgraphExec exec) {
     if (s == NULL) return;
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     s->exec = exec;
     graph_last_exec = s;
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /** Retain retired metadata until host submissions and GPU work finish. */
@@ -1562,9 +1586,9 @@ static void graph_exec_retire(graph_exec_state *s) {
 /** Discard prepared executable-graph state while respecting outstanding references. */
 void graph_exec_discard(graph_exec_state *s) {
     if (s == NULL) return;
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     graph_exec_retire(s);
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /** Find a live executable graph, reusing the most recent lookup when possible. */
@@ -1583,10 +1607,10 @@ static graph_exec_state *graph_exec_find(CUgraphExec exec) {
 
 /** Retire accounting state after native executable-graph destruction succeeds. */
 void graph_exec_destroyed(CUgraphExec exec) {
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     graph_exec_state *s = graph_exec_find(exec);
     if (s != NULL) graph_exec_retire(s);
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /** Create a completion event in the submission context and restore the caller's context. */
@@ -1718,14 +1742,14 @@ static int graph_exec_reserve_locked(graph_exec_state *s, CUstream stream, int u
 
 /** Drop a host reference and reclaim retired executable-graph state when possible. */
 static void graph_exec_put_user(graph_exec_state *s) {
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     s->users--;
     if (s->retired) {
         graph_exec_maybe_free(s);
         graph_refresh();
         graph_rebalance(0);
     }
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /** Release pointer locks after native submission state has been committed. */
@@ -1739,9 +1763,9 @@ static int graph_exec_lock_and_reserve(graph_exec_state *s, CUstream stream, int
     pthread_mutex_lock(&s->submit_mutex);
     for (graph_exec_link *l = s->updates; l != NULL; l = l->update_next)
         pthread_mutex_lock(&l->entry->lifetime_mutex);
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     int ret = s->retired ? CUDA_ERROR_INVALID_HANDLE : graph_exec_reserve_locked(s, stream, upload);
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     if (ret != 0) {
         graph_unlock_entries(s);
         pthread_mutex_unlock(&s->submit_mutex);
@@ -1753,19 +1777,19 @@ static int graph_exec_lock_and_reserve(graph_exec_state *s, CUstream stream, int
 /** Hold an executable-graph reference and reserve its submission quota. */
 int graph_exec_reserve(graph_exec_state *s, CUstream stream, int upload) {
     if (s == NULL) return 0;
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     s->users++;
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     return graph_exec_lock_and_reserve(s, stream, upload);
 }
 
 /** Find an executable graph and reserve its next submission before native execution. */
 int graph_exec_begin(CUgraphExec exec, CUstream stream, int upload, graph_exec_state **out) {
     *out = NULL;
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     graph_exec_state *s = graph_exec_find(exec);
     if (s != NULL) s->users++;
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     if (s == NULL) return 0;
     int ret = graph_exec_lock_and_reserve(s, stream, upload);
     if (ret == 0) *out = s;
@@ -1775,7 +1799,7 @@ int graph_exec_begin(CUgraphExec exec, CUstream stream, int upload, graph_exec_s
 /** Commit or roll back submission charges and update GPU completion tracking. */
 void graph_exec_end(graph_exec_state *s, CUstream stream, CUresult result) {
     if (s == NULL) return;
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     /* Count submissions after native return so synchronization snapshots exclude pending calls. */
     if (result == CUDA_SUCCESS) s->submitted = ++graph_submit_serial;
     if (result == CUDA_SUCCESS) {
@@ -1852,7 +1876,7 @@ void graph_exec_end(graph_exec_state *s, CUstream stream, CUresult result) {
         graph_refresh_pool(0);
         graph_rebalance(0);
     }
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     graph_unlock_entries(s);
     pthread_mutex_unlock(&s->submit_mutex);
     graph_exec_put_user(s);
@@ -1870,19 +1894,19 @@ cuuint64_t graph_context_id(CUcontext ctx) {
 /** Account confirmed external frees before context teardown invalidates their events. */
 void graph_context_prepare_destroy(CUcontext ctx, cuuint64_t id) {
     if (ctx == NULL) return;
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     for (graph_exec_state *s = graph_states; s != NULL; s = s->next) {
         if (!s->pending && s->free_event_ctx == ctx && s->free_event_ctx_id == id)
             graph_complete_frees(s, 0);
     }
     graph_rebalance(0);
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /** Retire charges and tracking associated with the destroyed context generation. */
 void graph_context_destroyed(CUcontext ctx, cuuint64_t id) {
     if (ctx == NULL) return;
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     for (capture_link **pp = &capture_links; *pp != NULL;) {
         capture_link *l = *pp;
         if (l->ctx == ctx && l->ctx_id == id) {
@@ -1919,43 +1943,43 @@ void graph_context_destroyed(CUcontext ctx, cuuint64_t id) {
     }
     graph_refresh();
     graph_rebalance(0);
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /** Remember the primary context and its generation for a device. */
 void graph_primary_context(CUdevice dev, CUcontext ctx) {
     if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) return;
     cuuint64_t id = graph_context_id(ctx);
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     graph_primary_ctx[dev] = ctx;
     graph_primary_ctx_id[dev] = id;
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /** Preserve completed frees before primary-context release or reset. */
 void graph_primary_context_prepare_release(CUdevice dev) {
     if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) return;
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     CUcontext ctx = graph_primary_ctx[dev];
     cuuint64_t id = graph_primary_ctx_id[dev];
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     graph_context_prepare_destroy(ctx, id);
 }
 
 /** Retire primary-context accounting after release or reset. */
 void graph_primary_context_released(CUdevice dev, int reset) {
     if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) return;
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     CUcontext ctx = graph_primary_ctx[dev];
     cuuint64_t id = graph_primary_ctx_id[dev];
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     graph_context_destroyed(ctx, id);
     if (reset && ctx != NULL) graph_primary_context(dev, ctx);
 }
 
 /** Serialize stream destruction and identity retirement against graph submission lookup. */
 CUresult graph_stream_destroy(CUstream stream) {
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuStreamDestroy_v2, stream);
     if (res == CUDA_SUCCESS && stream != NULL && stream != CU_STREAM_LEGACY &&
         stream != CU_STREAM_PER_THREAD) {
@@ -1972,25 +1996,25 @@ CUresult graph_stream_destroy(CUstream stream) {
         }
         graph_rebalance(0);
     }
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     return res;
 }
 
 uint64_t graph_sync_begin(void) {
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     uint64_t submitted = graph_submit_serial;
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     return submitted;
 }
 
 /** Release completed graph charges covered by the synchronization snapshot. */
 void graph_synchronized(CUcontext ctx, CUstream stream, int whole_context,
                         uint64_t submitted) {
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     graph_stream_key key = {0};
     cuuint64_t id = whole_context ? graph_context_id(ctx) : 0;
     if (!whole_context && graph_stream_info(stream, &key) != CUDA_SUCCESS) {
-        pthread_mutex_unlock(&graph_mutex);
+        graph_unlock();
         return;
     }
     for (graph_exec_state *s = graph_active, *next; s != NULL; s = next) {
@@ -2010,12 +2034,12 @@ void graph_synchronized(CUcontext ctx, CUstream stream, int whole_context,
     }
     graph_refresh();
     graph_rebalance(0);
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /** Release invalidated allocations across all participating streams. */
 void graph_capture_end(cuuint64_t capid, CUgraph graph) {
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     for (graph_charge_entry *g = graph_charges, *n; g != NULL; g = n) {
         n = g->next;
         if (!g->capturing) continue;
@@ -2032,12 +2056,12 @@ void graph_capture_end(cuuint64_t capid, CUgraph graph) {
     }
     graph_refresh();
     graph_rebalance(0);
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /** Retain persistent allocations until their pointers are freed. */
 void graph_release(CUgraph graph) {
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     for (graph_charge_entry *g = graph_charges, *n; g != NULL; g = n) {
         n = g->next;
         if (g->graph != graph && g->group->owner != graph) continue;
@@ -2053,7 +2077,7 @@ void graph_release(CUgraph graph) {
     }
     graph_refresh();
     graph_rebalance(0);
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
 }
 
 /* Track an allocated async chunk and account it against its pool's high-water
@@ -2110,14 +2134,14 @@ static CUresult graph_capture_observe(CUstream stream, cuuint64_t id, CUgraph gr
     uint64_t token;
     CUresult res = graph_capture_resolve(stream, &cached, &token);
     if (res != CUDA_SUCCESS || token == 0 || cached != 0) return res;
-    pthread_mutex_lock(&graph_mutex);
+    graph_lock();
     for (capture_link *l = capture_links; l != NULL; l = l->next) {
         if (l->token != token) continue;
         l->id = id;
         l->graph = graph;
         break;
     }
-    pthread_mutex_unlock(&graph_mutex);
+    graph_unlock();
     return CUDA_SUCCESS;
 }
 
