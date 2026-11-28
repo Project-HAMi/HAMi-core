@@ -131,6 +131,9 @@ static pthread_cond_t mem_op_cond = PTHREAD_COND_INITIALIZER;
 static pthread_once_t mem_op_atfork_once = PTHREAD_ONCE_INIT;
 static int mem_op_inflight = 0;
 static int mem_op_sampling = 0;
+/* Per-thread gate depth and the cancel state saved by the outermost enter. */
+static _Thread_local int mem_op_depth = 0;
+static _Thread_local int mem_op_cancel_state = PTHREAD_CANCEL_ENABLE;
 
 static pthread_mutex_t mod_graph_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mod_graph_cond = PTHREAD_COND_INITIALIZER;
@@ -181,6 +184,12 @@ void memory_op_enter(void) {
     while (mem_op_sampling > 0) {
         pthread_cond_wait(&mem_op_cond, &mem_op_mutex);
     }
+    /* Nothing between the count and the disable may be a cancellation
+     * point.  A cancel in the gated region, for example in lock_shrreg,
+     * would skip memory_op_leave and block memory_sampling_enter for good. */
+    if (mem_op_depth++ == 0) {
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &mem_op_cancel_state);
+    }
     mem_op_inflight++;
     pthread_cleanup_pop(1);
 }
@@ -192,6 +201,9 @@ void memory_op_leave(void) {
         pthread_cond_broadcast(&mem_op_cond);
     }
     pthread_mutex_unlock(&mem_op_mutex);
+    if (--mem_op_depth == 0) {
+        pthread_setcancelstate(mem_op_cancel_state, NULL);
+    }
 }
 
 void memory_sampling_enter(void) {
