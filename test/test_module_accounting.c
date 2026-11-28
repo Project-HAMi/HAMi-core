@@ -428,6 +428,8 @@ static CUresult stub_module_load_fat_binary(CUmodule *module,
     return alloc_fake_module(module);
 }
 
+static int unload_signal_armed;
+
 static CUresult stub_module_unload(CUmodule hmod) {
     unload_calls++;
     uintptr_t h = (uintptr_t)hmod;
@@ -435,6 +437,14 @@ static CUresult stub_module_unload(CUmodule hmod) {
         if (fake_modules[i].live && fake_modules[i].handle == h) {
             fake_nvml_used -= fake_modules[i].size;
             fake_modules[i].live = 0;
+            /* The refund comes next and waits in lock_shrreg. */
+            pthread_mutex_lock(&inflight_gate);
+            if (unload_signal_armed) {
+                unload_signal_armed = 0;
+                shrreg_wait_entered = 1;
+                pthread_cond_broadcast(&inflight_cond);
+            }
+            pthread_mutex_unlock(&inflight_gate);
             return CUDA_SUCCESS;
         }
     }
@@ -694,6 +704,58 @@ static int run_canceled_sync_isolated(void *(*sync_worker)(void *)) {
          * lock_shrreg while this thread holds it. */
         ensure_initialized();
         _exit(run_canceled_sync(sync_worker));
+    }
+    REQUIRE(pid > 0 && waitpid(pid, &status, 0) == pid);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+static CUmodule unload_target;
+
+static void *canceled_unload_worker(void *arg) {
+    (void)arg;
+    (void)cuModuleUnload(unload_target);
+    pthread_testcancel();
+    return NULL;
+}
+
+/* A cancel while cuModuleUnload waits to refund must not lose the refund. */
+static int run_canceled_unload(void) {
+    pthread_t worker;
+    void *worker_ret = NULL;
+
+    next_module_size = 64 * MIB;
+    REQUIRE(cuModuleLoadData(&unload_target, "ptx") == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 64 * MIB);
+    pthread_mutex_lock(&inflight_gate);
+    unload_signal_armed = 1;
+    shrreg_wait_entered = 0;
+    pthread_mutex_unlock(&inflight_gate);
+
+    lock_shrreg();
+    REQUIRE(pthread_create(&worker, NULL, canceled_unload_worker, NULL) == 0);
+    pthread_mutex_lock(&inflight_gate);
+    while (!shrreg_wait_entered) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+    usleep(50000);
+    REQUIRE(pthread_cancel(worker) == 0);
+    usleep(10000);
+    unlock_shrreg();
+    REQUIRE(pthread_join(worker, &worker_ret) == 0);
+    REQUIRE(worker_ret == PTHREAD_CANCELED);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    return 0;
+}
+
+static int run_canceled_unload_isolated(void) {
+    int status = 0;
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        alarm(5);
+        ensure_initialized();
+        _exit(run_canceled_unload());
     }
     REQUIRE(pid > 0 && waitpid(pid, &status, 0) == pid);
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
@@ -1014,6 +1076,9 @@ static int run_tests(void) {
 
     /* 9. Nested gate entries keep cancellation off until the outermost leave. */
     REQUIRE(run_gate_cancel_state() == 0);
+
+    /* 10. A cancel during the unload refund still gives the quota back. */
+    REQUIRE(run_canceled_unload_isolated() == 0);
 
     return 0;
 }
