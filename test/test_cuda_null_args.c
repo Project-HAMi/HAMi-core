@@ -55,6 +55,7 @@ void rate_limiter(int64_t grids, int64_t blocks) {
 
 CUresult graph_capture_info(CUstream stream, CUstreamCaptureStatus *status,
                             cuuint64_t *id, CUgraph *graph) {
+    (void)stream;
     if (status != NULL) {
         *status = CU_STREAM_CAPTURE_STATUS_NONE;
     }
@@ -64,7 +65,7 @@ CUresult graph_capture_info(CUstream stream, CUstreamCaptureStatus *status,
     if (graph != NULL) {
         *graph = NULL;
     }
-    return stream == NULL ? CUDA_SUCCESS : CUDA_SUCCESS;
+    return CUDA_SUCCESS;
 }
 
 CUresult cuCtxGetDevice(CUdevice *device) {
@@ -109,11 +110,11 @@ int vmm_handle_created(CUmemGenericAllocationHandle handle) {
 static CUresult stub_cuLaunchKernelEx(const CUlaunchConfig *config,
                                       CUfunction f, void **kernelParams,
                                       void **extra) {
+    (void)f;
+    (void)kernelParams;
+    (void)extra;
     g_launch_driver_calls++;
     g_last_launch_config = config;
-    if (f == NULL && kernelParams == NULL && extra == NULL && config == NULL) {
-        return g_launch_driver_result;
-    }
     return g_launch_driver_result;
 }
 
