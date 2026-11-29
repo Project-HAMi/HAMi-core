@@ -226,6 +226,11 @@ size_t get_limit_from_env(const char* env_name) {
 int init_device_info() {
     unsigned int i,nvmlDevicesCount;
     CHECK_NVML_API(nvmlDeviceGetCount_v2(&nvmlDevicesCount));
+    if (nvmlDevicesCount > CUDA_DEVICE_MAX_COUNT) {
+        LOG_WARN("NVML device count %u exceeds CUDA_DEVICE_MAX_COUNT (%d); clamping",
+                 nvmlDevicesCount, CUDA_DEVICE_MAX_COUNT);
+        nvmlDevicesCount = CUDA_DEVICE_MAX_COUNT;
+    }
     region_info.shared_region->device_num=nvmlDevicesCount;
     nvmlDevice_t dev;
     for(i=0;i<nvmlDevicesCount;i++){

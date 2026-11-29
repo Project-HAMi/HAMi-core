@@ -40,6 +40,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
             OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
             OR TEST_TARGET_NAME STREQUAL "test_device_id_guard"
+            OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
             OR TEST_TARGET_NAME STREQUAL "test_shrreg_debug"
             OR TEST_TARGET_NAME STREQUAL "test_limit_env_parsing"
             OR TEST_TARGET_NAME STREQUAL "test_override_env"
@@ -96,7 +97,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
                 ENV_OVERRIDE_FILE=\"${CMAKE_CURRENT_BINARY_DIR}/override_env.test\")
         elseif (TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
-                OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage")
+                OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
+                OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds")
             # A file nothing creates, so no override can move the cache path
             # this test inspects.
             target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
@@ -340,6 +342,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_fallback_lock"
             OR TEST_TARGET_NAME STREQUAL "test_device_id_guard"
+            OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
             OR TEST_TARGET_NAME STREQUAL "test_shrreg_debug"
             OR TEST_TARGET_NAME STREQUAL "test_limit_env_parsing"
             OR TEST_TARGET_NAME STREQUAL "test_override_env"
@@ -421,6 +424,10 @@ set_tests_properties(postinit_owner_death PROPERTIES TIMEOUT 20)
 add_test(NAME device_id_guard
     COMMAND test_device_id_guard)
 set_tests_properties(device_id_guard PROPERTIES TIMEOUT 20)
+
+add_test(NAME init_device_info_bounds
+    COMMAND test_init_device_info_bounds)
+set_tests_properties(init_device_info_bounds PROPERTIES TIMEOUT 20)
 
 add_test(NAME shrreg_debug COMMAND test_shrreg_debug)
 set_tests_properties(shrreg_debug PROPERTIES TIMEOUT 20)
