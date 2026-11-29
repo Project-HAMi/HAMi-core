@@ -1,0 +1,262 @@
+/*
+ * Copyright 2026 Project-HAMi Authors.
+ *
+ * GPU-free regression test for NULL pointer handling in cuLaunchKernelEx()
+ * and cuMemCreate().
+ *
+ * Both hooks must forward NULL config/prop/handle calls directly to the
+ * underlying CUDA driver without dereferencing those pointers or invoking
+ * accounting/rate-limiting paths, while leaving normal non-NULL calls intact.
+ */
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "allocator/allocator.h"
+#include "include/libcuda_hook.h"
+#include "multiprocess/multiprocess_memory_limit.h"
+
+cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
+int pidfound = 1;
+
+static int failures;
+static int g_pre_launch_calls;
+static int g_rate_limiter_calls;
+static int64_t g_last_grid;
+static int64_t g_last_block;
+static int g_launch_driver_calls;
+static const CUlaunchConfig *g_last_launch_config;
+static CUresult g_launch_driver_result = CUDA_SUCCESS;
+
+static int g_reserve_calls;
+static int g_release_calls;
+static int g_add_chunk_calls;
+static int g_vmm_created_calls;
+static int g_mem_create_driver_calls;
+static CUmemGenericAllocationHandle *g_last_create_handle;
+static const CUmemAllocationProp *g_last_create_prop;
+static CUresult g_mem_create_driver_result = CUDA_SUCCESS;
+
+void ensure_initialized(void) {}
+void ensure_hostpid(void) {}
+int is_gpu_core_limit_enabled(void) { return 0; }
+int wait_status_self(int status) { return status == 1; }
+
+void pre_launch_kernel(void) {
+    g_pre_launch_calls++;
+}
+
+void rate_limiter(int64_t grids, int64_t blocks) {
+    g_rate_limiter_calls++;
+    g_last_grid = grids;
+    g_last_block = blocks;
+}
+
+CUresult graph_capture_info(CUstream stream, CUstreamCaptureStatus *status,
+                            cuuint64_t *id, CUgraph *graph) {
+    (void)stream;
+    if (status != NULL) {
+        *status = CU_STREAM_CAPTURE_STATUS_NONE;
+    }
+    if (id != NULL) {
+        *id = 0;
+    }
+    if (graph != NULL) {
+        *graph = NULL;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuCtxGetDevice(CUdevice *device) {
+    *device = 0;
+    return CUDA_SUCCESS;
+}
+
+int reserve_device_memory(CUdevice dev, size_t size) {
+    if (dev < 0 || size == 0) {
+        return -1;
+    }
+    g_reserve_calls++;
+    return 0;
+}
+
+void release_device_memory(CUdevice dev, size_t size) {
+    if (dev >= 0 && size > 0) {
+        g_release_calls++;
+    }
+}
+
+int add_chunk_only(CUdeviceptr address, size_t size, CUdevice dev) {
+    if (address == 0 || size == 0 || dev < 0) {
+        return -1;
+    }
+    g_add_chunk_calls++;
+    return 0;
+}
+
+int remove_chunk_only(CUdeviceptr address) {
+    return address == 0 ? -1 : 0;
+}
+
+int vmm_handle_created(CUmemGenericAllocationHandle handle) {
+    if (handle == 0) {
+        return -1;
+    }
+    g_vmm_created_calls++;
+    return 0;
+}
+
+static CUresult stub_cuLaunchKernelEx(const CUlaunchConfig *config,
+                                      CUfunction f, void **kernelParams,
+                                      void **extra) {
+    (void)f;
+    (void)kernelParams;
+    (void)extra;
+    g_launch_driver_calls++;
+    g_last_launch_config = config;
+    return g_launch_driver_result;
+}
+
+static CUresult stub_cuMemCreate(CUmemGenericAllocationHandle *handle,
+                                 size_t size, const CUmemAllocationProp *prop,
+                                 cuuint64_t flags) {
+    g_mem_create_driver_calls++;
+    g_last_create_handle = handle;
+    g_last_create_prop = prop;
+    if (g_mem_create_driver_result == CUDA_SUCCESS && handle != NULL &&
+        size > 0 && flags == 0) {
+        *handle = 0x1234ULL;
+    }
+    return g_mem_create_driver_result;
+}
+
+static void check_eq(const char *what, int64_t got, int64_t want) {
+    if (got != want) {
+        fprintf(stderr, "FAIL %s: got %" PRId64 ", expected %" PRId64 "\n",
+                what, got, want);
+        failures++;
+    }
+}
+
+static void reset_counters(void) {
+    g_pre_launch_calls = 0;
+    g_rate_limiter_calls = 0;
+    g_last_grid = 0;
+    g_last_block = 0;
+    g_launch_driver_calls = 0;
+    g_last_launch_config = NULL;
+    g_reserve_calls = 0;
+    g_release_calls = 0;
+    g_add_chunk_calls = 0;
+    g_vmm_created_calls = 0;
+    g_mem_create_driver_calls = 0;
+    g_last_create_handle = NULL;
+    g_last_create_prop = NULL;
+}
+
+int main(void) {
+    CUlaunchConfig cfg = {0};
+    CUmemAllocationProp prop = {0};
+    CUmemGenericAllocationHandle handle = 0;
+    CUresult res;
+
+    log_utils_init();
+    cuda_library_entry[OVERRIDE_cuLaunchKernelEx].fn_ptr = stub_cuLaunchKernelEx;
+    cuda_library_entry[OVERRIDE_cuMemCreate].fn_ptr = stub_cuMemCreate;
+
+    /* 1. cuLaunchKernelEx(NULL, ...) forwards to driver without crashing. */
+    reset_counters();
+    g_launch_driver_result = CUDA_ERROR_INVALID_VALUE;
+    res = cuLaunchKernelEx(NULL, NULL, NULL, NULL);
+    check_eq("cuLaunchKernelEx(NULL) status", res, CUDA_ERROR_INVALID_VALUE);
+    check_eq("cuLaunchKernelEx(NULL) driver calls", g_launch_driver_calls, 1);
+    check_eq("cuLaunchKernelEx(NULL) pre_launch calls", g_pre_launch_calls, 0);
+    check_eq("cuLaunchKernelEx(NULL) rate_limiter calls", g_rate_limiter_calls, 0);
+
+    /* 2. cuLaunchKernelEx(NULL, ...) returns NOT_SUPPORTED if entry missing. */
+    reset_counters();
+    cuda_library_entry[OVERRIDE_cuLaunchKernelEx].fn_ptr = NULL;
+    res = cuLaunchKernelEx(NULL, NULL, NULL, NULL);
+    check_eq("cuLaunchKernelEx(NULL, missing) status", res,
+             CUDA_ERROR_NOT_SUPPORTED);
+    cuda_library_entry[OVERRIDE_cuLaunchKernelEx].fn_ptr = stub_cuLaunchKernelEx;
+
+    /* 3. cuLaunchKernelEx with valid config preserves rate limiting. */
+    reset_counters();
+    g_launch_driver_result = CUDA_SUCCESS;
+    cfg.gridDimX = 2;
+    cfg.gridDimY = 3;
+    cfg.gridDimZ = 4;
+    cfg.blockDimX = 5;
+    cfg.blockDimY = 6;
+    cfg.blockDimZ = 1;
+    res = cuLaunchKernelEx(&cfg, NULL, NULL, NULL);
+    check_eq("cuLaunchKernelEx(valid) status", res, CUDA_SUCCESS);
+    check_eq("cuLaunchKernelEx(valid) pre_launch calls", g_pre_launch_calls, 1);
+    check_eq("cuLaunchKernelEx(valid) rate_limiter calls", g_rate_limiter_calls, 1);
+    check_eq("cuLaunchKernelEx(valid) grid", g_last_grid, 24);
+    check_eq("cuLaunchKernelEx(valid) block", g_last_block, 30);
+    check_eq("cuLaunchKernelEx(valid) driver calls", g_launch_driver_calls, 1);
+    if (g_last_launch_config != &cfg) {
+        fprintf(stderr, "FAIL cuLaunchKernelEx(valid): config pointer mismatch\n");
+        failures++;
+    }
+
+    /* 4. cuMemCreate with NULL prop forwards to driver without crashing. */
+    reset_counters();
+    g_mem_create_driver_result = CUDA_ERROR_INVALID_VALUE;
+    res = cuMemCreate(&handle, 4096, NULL, 0);
+    check_eq("cuMemCreate(NULL prop) status", res, CUDA_ERROR_INVALID_VALUE);
+    check_eq("cuMemCreate(NULL prop) driver calls", g_mem_create_driver_calls, 1);
+    check_eq("cuMemCreate(NULL prop) reserve calls", g_reserve_calls, 0);
+    check_eq("cuMemCreate(NULL prop) add_chunk calls", g_add_chunk_calls, 0);
+    if (g_last_create_prop != NULL) {
+        fprintf(stderr, "FAIL cuMemCreate(NULL prop): expected NULL prop\n");
+        failures++;
+    }
+
+    /* 5. cuMemCreate with NULL handle forwards without dereferencing handle. */
+    reset_counters();
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = 0;
+    g_mem_create_driver_result = CUDA_ERROR_INVALID_VALUE;
+    res = cuMemCreate(NULL, 4096, &prop, 0);
+    check_eq("cuMemCreate(NULL handle) status", res, CUDA_ERROR_INVALID_VALUE);
+    check_eq("cuMemCreate(NULL handle) driver calls", g_mem_create_driver_calls, 1);
+    check_eq("cuMemCreate(NULL handle) reserve calls", g_reserve_calls, 0);
+    check_eq("cuMemCreate(NULL handle) add_chunk calls", g_add_chunk_calls, 0);
+    if (g_last_create_handle != NULL) {
+        fprintf(stderr, "FAIL cuMemCreate(NULL handle): expected NULL handle\n");
+        failures++;
+    }
+
+    /* 6. cuMemCreate with NULL prop returns NOT_SUPPORTED if entry missing. */
+    reset_counters();
+    cuda_library_entry[OVERRIDE_cuMemCreate].fn_ptr = NULL;
+    res = cuMemCreate(&handle, 4096, NULL, 0);
+    check_eq("cuMemCreate(NULL, missing) status", res, CUDA_ERROR_NOT_SUPPORTED);
+    cuda_library_entry[OVERRIDE_cuMemCreate].fn_ptr = stub_cuMemCreate;
+
+    /* 7. cuMemCreate with valid handle and prop preserves accounting. */
+    reset_counters();
+    handle = 0;
+    g_mem_create_driver_result = CUDA_SUCCESS;
+    res = cuMemCreate(&handle, 4096, &prop, 0);
+    check_eq("cuMemCreate(valid) status", res, CUDA_SUCCESS);
+    if (handle != 0x1234ULL) {
+        fprintf(stderr, "FAIL cuMemCreate(valid): unexpected handle\n");
+        failures++;
+    }
+    check_eq("cuMemCreate(valid) reserve calls", g_reserve_calls, 1);
+    check_eq("cuMemCreate(valid) driver calls", g_mem_create_driver_calls, 1);
+    check_eq("cuMemCreate(valid) add_chunk calls", g_add_chunk_calls, 1);
+    check_eq("cuMemCreate(valid) vmm_created calls", g_vmm_created_calls, 1);
+
+    if (failures != 0) {
+        fprintf(stderr, "%d cuda null-args assertion(s) failed\n", failures);
+        return 1;
+    }
+    puts("cuda null-args tests passed");
+    return 0;
+}

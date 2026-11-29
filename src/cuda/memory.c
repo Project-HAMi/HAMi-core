@@ -502,6 +502,12 @@ CUresult cuLaunchKernel ( CUfunction f, unsigned int  gridDimX, unsigned int  gr
 
 CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **kernelParams, void **extra) {
     ENSURE_RUNNING();
+    if (config == NULL) {
+        if (CUDA_FIND_ENTRY(cuda_library_entry, cuLaunchKernelEx) == NULL) {
+            return CUDA_ERROR_NOT_SUPPORTED;
+        }
+        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuLaunchKernelEx, config, f, kernelParams, extra);
+    }
     pre_launch_kernel();
     if (kernel_charged(config->hStream)){
         rate_limiter((int64_t)config->gridDimX * config->gridDimY * config->gridDimZ,
@@ -536,6 +542,15 @@ CUresult cuMemAddressReserve(CUdeviceptr* ptr, size_t size,
 }
 
 CUresult cuMemCreate ( CUmemGenericAllocationHandle* handle, size_t size, const CUmemAllocationProp* prop, unsigned long long flags ) {
+    if (prop == NULL || handle == NULL) {
+        LOG_INFO("cuMemCreate:%zu:null", size);
+        ENSURE_RUNNING();
+        if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemCreate) == NULL) {
+            return CUDA_ERROR_NOT_SUPPORTED;
+        }
+        return CUDA_OVERRIDE_CALL(cuda_library_entry,
+            cuMemCreate, handle, size, prop, flags);
+    }
     LOG_INFO("cuMemCreate:%lld:%d", size, prop->location.id);
     ENSURE_RUNNING();
     CUdevice dev;
