@@ -40,6 +40,8 @@ static CUresult g_mem_create_driver_result = CUDA_SUCCESS;
 
 void ensure_initialized(void) {}
 void ensure_hostpid(void) {}
+void memory_op_enter(void) {}
+void memory_op_leave(void) {}
 int is_gpu_core_limit_enabled(void) { return 0; }
 int wait_status_self(int status) { return status == 1; }
 
