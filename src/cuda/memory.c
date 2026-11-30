@@ -613,12 +613,15 @@ CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
 
 CUresult cuMemMap( CUdeviceptr ptr, size_t size, size_t offset, CUmemGenericAllocationHandle handle, unsigned long long flags ) {
     LOG_INFO("cuMemMap:%lld(%llx,%llx)", size, ptr, offset);
+    memory_op_enter();
     vmm_map_entry *m = NULL;
     if (vmm_map_begin(handle, &m) != 0) {
+        memory_op_leave();
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemMap,ptr,size,offset,handle,flags);
     vmm_map_end(m, ptr, res == CUDA_SUCCESS);
+    memory_op_leave();
     return res;
 }
 
