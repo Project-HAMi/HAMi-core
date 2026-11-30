@@ -14,7 +14,10 @@ int check_oom() {
 //    return 0;
     CUdevice dev;
     CHECK_DRV_API(cuCtxGetDevice(&dev));
-    return oom_check(dev,0);
+    memory_op_enter();
+    int ret = oom_check(dev, 0);
+    memory_op_leave();
+    return ret;
 }
 
 CUresult cuArray3DCreate_v2(CUarray* arr, const CUDA_ARRAY3D_DESCRIPTOR* desc) {
@@ -143,8 +146,12 @@ CUresult cuMemFree_v2(CUdeviceptr dptr) {
     if (dptr == 0) {  // NULL
         return CUDA_SUCCESS;
     }
+    module_graph_enter();
+    memory_op_enter();
     CUresult res = free_raw(dptr);
     if (res == CUDA_SUCCESS) graph_ptr_freed(dptr);
+    memory_op_leave();
+    module_graph_leave();
     LOG_INFO("after free_raw dptr=%p res=%d",(void *)dptr,res);
     return res;
 }
@@ -707,9 +714,13 @@ static CUresult graph_add_node(cuda_sym_t add, int edges, CUgraphNode *node, CUg
 #endif
     int charge = params != NULL && params->type == CU_GRAPH_NODE_TYPE_MEM_ALLOC &&
         params->alloc.poolProps.location.type == CU_MEM_LOCATION_TYPE_DEVICE;
+    int gated = charge;
+#if CUDA_VERSION >= 13000
+    if (child != NULL) gated = 1;
+#endif
     graph_charge_entry *entry = NULL;
+    if (gated) module_graph_enter();
     if (charge) {
-        module_graph_enter();
         cuuint64_t id = graph_capture_id_of(graph);
         CUresult res = graph_alloc_begin(graph, params->alloc.poolProps.location.id,
             params->alloc.bytesize, id, id != 0, &entry);
@@ -722,7 +733,8 @@ static CUresult graph_add_node(cuda_sym_t add, int edges, CUgraphNode *node, CUg
     if (child != NULL) {
         CUresult res = graph_child_begin(graph, child);
         if (res != CUDA_SUCCESS) {
-            if (charge) module_graph_leave();
+            graph_alloc_end(entry, 0, res);
+            module_graph_leave();
             return res;
         }
     }
@@ -733,7 +745,7 @@ static CUresult graph_add_node(cuda_sym_t add, int edges, CUgraphNode *node, CUg
     if (child != NULL) graph_child_end(graph, child, res);
 #endif
     graph_alloc_end(entry, res == CUDA_SUCCESS && charge ? params->alloc.dptr : 0, res);
-    if (charge) module_graph_leave();
+    if (gated) module_graph_leave();
     if (res == CUDA_SUCCESS && params != NULL && params->type == CU_GRAPH_NODE_TYPE_MEM_FREE)
         graph_mark_free(graph, params->free.dptr);
 #if CUDA_VERSION >= 12030

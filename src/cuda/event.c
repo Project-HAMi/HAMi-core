@@ -81,6 +81,9 @@ static CUresult finish_module_load(module_load_scope_t *scope,
         module_load_scope_cleanup(scope);
         return res;
     }
+    /* Keep post-load sampling and admission/rollback atomic under cancel so a
+     * loaded module cannot remain resident without a quota charge. */
+    allocator_no_cancel_enter();
     int64_t after = 0;
     size_t size = 0;
     if (sample_unaccounted_self_bytes(scope->dev, &after) == 0) {
@@ -107,10 +110,12 @@ static CUresult finish_module_load(module_load_scope_t *scope,
             }
             *module = NULL;
             module_load_scope_cleanup(scope);
+            allocator_no_cancel_leave();
             return admit_res;
         }
     }
     module_load_scope_cleanup(scope);
+    allocator_no_cancel_leave();
     return CUDA_SUCCESS;
 }
 
@@ -125,7 +130,7 @@ CUresult cuEventDestroy_v2 ( CUevent hEvent ){
 }
 
 CUresult cuModuleLoad(CUmodule *module, const char *fname) {
-    LOG_DEBUG("cuModuleLoad fname=%s", fname);
+    LOG_DEBUG("cuModuleLoad fname=%s", fname != NULL ? fname : "(null)");
     module_load_scope_t scope = {0};
     CUresult res;
     pthread_cleanup_push(module_load_scope_cleanup, &scope);

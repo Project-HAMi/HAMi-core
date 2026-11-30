@@ -233,6 +233,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/context.c
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/stream.c
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/graph.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/memory.c
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/allocator/allocator.c
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_memory_limit.c
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)

@@ -139,6 +139,8 @@ static int mem_op_sampling = 0;
  */
 static _Thread_local int no_cancel_depth = 0;
 static _Thread_local int no_cancel_saved = PTHREAD_CANCEL_ENABLE;
+static _Thread_local int mem_op_depth = 0;
+static _Thread_local int mod_graph_depth = 0;
 
 static void no_cancel_enter(void) {
     if (no_cancel_depth++ == 0) {
@@ -147,9 +149,17 @@ static void no_cancel_enter(void) {
 }
 
 static void no_cancel_leave(void) {
-    if (--no_cancel_depth == 0) {
+    if (no_cancel_depth > 0 && --no_cancel_depth == 0) {
         pthread_setcancelstate(no_cancel_saved, NULL);
     }
+}
+
+void allocator_no_cancel_enter(void) {
+    no_cancel_enter();
+}
+
+void allocator_no_cancel_leave(void) {
+    no_cancel_leave();
 }
 
 static pthread_mutex_t mod_graph_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -195,6 +205,10 @@ static void cancel_module_graph_quiesce_cleanup(void *unused) {
 }
 
 void memory_op_enter(void) {
+    if (mem_op_depth > 0) {
+        mem_op_depth++;
+        return;
+    }
     pthread_once(&mem_op_atfork_once, register_memory_ops_atfork);
     pthread_mutex_lock(&mem_op_mutex);
     pthread_cleanup_push(unlock_gate_mutex_cleanup, &mem_op_mutex);
@@ -204,12 +218,18 @@ void memory_op_enter(void) {
     /* No cancellation point between here and the count. */
     no_cancel_enter();
     mem_op_inflight++;
+    mem_op_depth = 1;
     pthread_cleanup_pop(1);
 }
 
 void memory_op_leave(void) {
+    if (mem_op_depth <= 0 || --mem_op_depth > 0) {
+        return;
+    }
     pthread_mutex_lock(&mem_op_mutex);
-    mem_op_inflight--;
+    if (mem_op_inflight > 0) {
+        mem_op_inflight--;
+    }
     if (mem_op_inflight == 0 && mem_op_sampling > 0) {
         pthread_cond_broadcast(&mem_op_cond);
     }
@@ -239,6 +259,10 @@ void memory_sampling_leave(void) {
 }
 
 void module_graph_enter(void) {
+    if (mod_graph_depth > 0) {
+        mod_graph_depth++;
+        return;
+    }
     pthread_once(&mem_op_atfork_once, register_memory_ops_atfork);
     pthread_mutex_lock(&mod_graph_mutex);
     pthread_cleanup_push(unlock_gate_mutex_cleanup, &mod_graph_mutex);
@@ -247,12 +271,18 @@ void module_graph_enter(void) {
     }
     no_cancel_enter();
     mod_graph_inflight++;
+    mod_graph_depth = 1;
     pthread_cleanup_pop(1);
 }
 
 void module_graph_leave(void) {
+    if (mod_graph_depth <= 0 || --mod_graph_depth > 0) {
+        return;
+    }
     pthread_mutex_lock(&mod_graph_mutex);
-    mod_graph_inflight--;
+    if (mod_graph_inflight > 0) {
+        mod_graph_inflight--;
+    }
     if (mod_graph_inflight == 0 && mod_graph_quiesced > 0) {
         pthread_cond_broadcast(&mod_graph_cond);
     }
@@ -2343,13 +2373,16 @@ CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
     if (handle == NULL || size == 0) {
         return CUDA_SUCCESS;
     }
+    no_cancel_enter();
     module_alloc_entry_t *entry = malloc(sizeof(*entry));
     if (entry == NULL) {
+        no_cancel_leave();
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     CUresult ret = reserve_module_memory(dev, size);
     if (ret != CUDA_SUCCESS) {
         free(entry);
+        no_cancel_leave();
         return ret;
     }
     entry->handle = handle;
@@ -2362,6 +2395,7 @@ CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
     entry->next = module_alloc_list;
     module_alloc_list = entry;
     pthread_mutex_unlock(&module_list_mutex);
+    no_cancel_leave();
     return CUDA_SUCCESS;
 }
 

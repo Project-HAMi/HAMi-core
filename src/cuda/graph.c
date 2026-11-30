@@ -807,6 +807,7 @@ CUresult cuStreamBeginCapture_v2(CUstream stream, CUstreamCaptureMode mode) {
 
 /** Release capture protection and finalize charges once native capture terminates. */
 static CUresult end_capture(cuda_sym_t end, CUstream stream, CUgraph *graph, int per_thread) {
+    module_graph_enter();
     pthread_mutex_lock(&mutex);
     CUstream accounting_stream = per_thread && stream == NULL ? CU_STREAM_PER_THREAD : stream;
     cuuint64_t id;
@@ -814,6 +815,7 @@ static CUresult end_capture(cuda_sym_t end, CUstream stream, CUgraph *graph, int
     CUresult lookup = graph_capture_resolve(accounting_stream, &id, &token);
     if (lookup != CUDA_SUCCESS) {
         pthread_mutex_unlock(&mutex);
+        module_graph_leave();
         return lookup;
     }
     CUresult res = end(stream, graph);
@@ -829,6 +831,7 @@ static CUresult end_capture(cuda_sym_t end, CUstream stream, CUgraph *graph, int
         graph_capture_end(id, res == CUDA_SUCCESS && graph != NULL ? *graph : NULL);
     }
     pthread_mutex_unlock(&mutex);
+    module_graph_leave();
     return res;
 }
 

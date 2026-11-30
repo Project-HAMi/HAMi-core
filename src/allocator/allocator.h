@@ -103,6 +103,8 @@ void module_graph_enter(void);
 void module_graph_leave(void);
 void module_graph_quiesce_enter(void);
 void module_graph_quiesce_leave(void);
+void allocator_no_cancel_enter(void);
+void allocator_no_cancel_leave(void);
 
 void module_load_lock(void);
 void module_load_unlock(void);

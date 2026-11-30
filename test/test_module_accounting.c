@@ -113,6 +113,31 @@ static int shrreg_wait_armed;
 static int shrreg_wait_entered;
 static int canceled_sync_done;
 static int gates_usable;
+static int post_load_hold_mem_op;
+static int post_load_mem_op_ready;
+static int post_load_mem_op_held;
+static int post_load_mem_op_release;
+static int post_load_admit_wait;
+static int post_load_nvml_calls;
+static int post_load_admit_armed;
+static int post_load_admit_locked;
+static int native_load_sleep_us;
+static int fake_capturing;
+static cuuint64_t fake_capture_id;
+static CUgraph fake_capture_graph;
+static size_t fake_graph_reserved;
+static CUdeviceptr fake_graph_alloc_ptr;
+static size_t fake_graph_alloc_size;
+static int b3_pause_in_refresh;
+static int b3_in_refresh;
+static int b6_pause_in_trim;
+static int b6_in_trim;
+static int spawn_end_capture_during_load;
+#if CUDA_VERSION >= 13000
+static int spawn_child_move_during_load;
+static CUgraph child_move_parent;
+static CUgraph child_move_child;
+#endif
 
 static void *inflight_reservation_worker(void *arg) {
     size_t alloc_size = *(const size_t *)arg;
@@ -286,6 +311,18 @@ int get_process_gpu_memory(pid_t hostpid, int cudadev, uint64_t *used) {
         return -1;
     }
     *used = fake_nvml_used;
+    pthread_mutex_lock(&inflight_gate);
+    if (post_load_admit_wait) {
+        post_load_nvml_calls++;
+        if (post_load_nvml_calls == 2) {
+            post_load_admit_armed = 1;
+            pthread_cond_broadcast(&inflight_cond);
+            while (!post_load_admit_locked) {
+                pthread_cond_wait(&inflight_cond, &inflight_gate);
+            }
+        }
+    }
+    pthread_mutex_unlock(&inflight_gate);
     return 0;
 }
 
@@ -314,6 +351,38 @@ static CUresult stub_ctx_get_id(CUcontext ctx, cuuint64_t *ctx_id) {
     }
     return CUDA_SUCCESS;
 }
+
+static void *midload_end_capture_worker(void *arg) {
+    (void)arg;
+    CUgraph out = NULL;
+    pthread_mutex_lock(&inflight_gate);
+    cancel_worker_ready = 1;
+    pthread_cond_broadcast(&inflight_cond);
+    pthread_mutex_unlock(&inflight_gate);
+    (void)cuStreamEndCapture((CUstream)(uintptr_t)0x1, &out);
+    return NULL;
+}
+
+#if CUDA_VERSION >= 13000
+static void *midload_child_move_worker(void *arg) {
+    (void)arg;
+    CUgraphNode node = NULL;
+    CUgraphNodeParams params;
+    memset(&params, 0, sizeof(params));
+    params.type = CU_GRAPH_NODE_TYPE_GRAPH;
+    params.graph.graph = child_move_child;
+    params.graph.ownership = CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE;
+    pthread_mutex_lock(&inflight_gate);
+    cancel_worker_ready = 1;
+    pthread_cond_broadcast(&inflight_cond);
+    pthread_mutex_unlock(&inflight_gate);
+    if (cuGraphAddNode(&node, child_move_parent, NULL, 0, &params) !=
+        CUDA_SUCCESS) {
+        return (void *)(uintptr_t)1;
+    }
+    return NULL;
+}
+#endif
 
 static CUresult alloc_fake_module(CUmodule *module) {
     if (concurrent_data_alloc_during_load > 0) {
@@ -387,6 +456,43 @@ static CUresult alloc_fake_module(CUmodule *module) {
             return CUDA_ERROR_UNKNOWN;
         }
     }
+    if (spawn_end_capture_during_load) {
+        pthread_mutex_lock(&inflight_gate);
+        cancel_worker_ready = 0;
+        pthread_mutex_unlock(&inflight_gate);
+        if (pthread_create(&midload_worker, NULL, midload_end_capture_worker,
+                           NULL) != 0) {
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        midload_worker_active = 1;
+        pthread_mutex_lock(&inflight_gate);
+        while (!cancel_worker_ready) {
+            pthread_cond_wait(&inflight_cond, &inflight_gate);
+        }
+        pthread_mutex_unlock(&inflight_gate);
+        usleep(30000);
+    }
+#if CUDA_VERSION >= 13000
+    if (spawn_child_move_during_load) {
+        pthread_mutex_lock(&inflight_gate);
+        cancel_worker_ready = 0;
+        pthread_mutex_unlock(&inflight_gate);
+        if (pthread_create(&midload_worker, NULL, midload_child_move_worker,
+                           NULL) != 0) {
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        midload_worker_active = 1;
+        pthread_mutex_lock(&inflight_gate);
+        while (!cancel_worker_ready) {
+            pthread_cond_wait(&inflight_cond, &inflight_gate);
+        }
+        pthread_mutex_unlock(&inflight_gate);
+        usleep(30000);
+    }
+#endif
+    if (native_load_sleep_us > 0) {
+        usleep((useconds_t)native_load_sleep_us);
+    }
     for (size_t i = 0; i < sizeof(fake_modules) / sizeof(fake_modules[0]); i++) {
         if (!fake_modules[i].live) {
             uintptr_t h = next_mod_handle++;
@@ -395,6 +501,15 @@ static CUresult alloc_fake_module(CUmodule *module) {
             fake_modules[i].live = 1;
             fake_nvml_used += next_module_size;
             *module = (CUmodule)h;
+            if (post_load_hold_mem_op) {
+                pthread_mutex_lock(&inflight_gate);
+                post_load_mem_op_ready = 1;
+                pthread_cond_broadcast(&inflight_cond);
+                while (!post_load_mem_op_held) {
+                    pthread_cond_wait(&inflight_cond, &inflight_gate);
+                }
+                pthread_mutex_unlock(&inflight_gate);
+            }
             return CUDA_SUCCESS;
         }
     }
@@ -546,8 +661,200 @@ static CUresult stub_mem_alloc_async(CUdeviceptr *dptr, size_t bytesize,
     (void)stream;
     *dptr = (CUdeviceptr)next_async_ptr;
     next_async_ptr += bytesize;
-    fake_nvml_used += bytesize;
-    fake_pool_reserved_high += bytesize;
+    if (!fake_capturing) {
+        fake_nvml_used += bytesize;
+        fake_pool_reserved_high += bytesize;
+    }
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_mem_free(CUdeviceptr dptr) {
+    if (dptr == fake_graph_alloc_ptr && fake_graph_alloc_size > 0) {
+        fake_nvml_used -= fake_graph_alloc_size;
+        fake_graph_reserved = 0;
+        fake_graph_alloc_size = 0;
+    }
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_mem_host_alloc(void **pp, size_t bytesize,
+                                    unsigned int flags) {
+    (void)bytesize;
+    (void)flags;
+    *pp = (void *)(uintptr_t)0x9000;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_mem_free_host(void *p) {
+    (void)p;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_graph_add_mem_alloc_node(
+    CUgraphNode *node, CUgraph graph, const CUgraphNode *deps, size_t num_deps,
+    CUDA_MEM_ALLOC_NODE_PARAMS *params) {
+    (void)graph;
+    (void)deps;
+    (void)num_deps;
+    params->dptr = (CUdeviceptr)next_async_ptr;
+    fake_graph_alloc_ptr = params->dptr;
+    fake_graph_alloc_size = params->bytesize;
+    next_async_ptr += params->bytesize;
+    if (node != NULL) {
+        *node = (CUgraphNode)(uintptr_t)0x1111;
+    }
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_graph_add_mem_free_node(
+    CUgraphNode *node, CUgraph graph, const CUgraphNode *deps, size_t num_deps,
+    CUdeviceptr dptr) {
+    (void)graph;
+    (void)deps;
+    (void)num_deps;
+    (void)dptr;
+    if (node != NULL) {
+        *node = (CUgraphNode)(uintptr_t)0x1112;
+    }
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_graph_add_node(CUgraphNode *node, CUgraph graph,
+                                    const CUgraphNode *deps, size_t count,
+                                    CUgraphNodeParams *params) {
+    (void)graph;
+    (void)deps;
+    (void)count;
+    (void)params;
+    if (node != NULL) {
+        *node = (CUgraphNode)(uintptr_t)0x1113;
+    }
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_graph_instantiate(CUgraphExec *exec, CUgraph graph,
+                                       CUgraphNode *err, char *log,
+                                       size_t buf_size) {
+    (void)graph;
+    (void)err;
+    (void)log;
+    (void)buf_size;
+    *exec = (CUgraphExec)(uintptr_t)0x2222;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_graph_get_nodes(CUgraph graph, CUgraphNode *nodes,
+                                     size_t *num_nodes) {
+    (void)graph;
+    (void)nodes;
+    if (num_nodes != NULL) {
+        *num_nodes = 0;
+    }
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_thread_exchange_capture_mode(CUstreamCaptureMode *mode) {
+    (void)mode;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_device_get_graph_mem_attr(CUdevice dev,
+                                               CUgraphMem_attribute attr,
+                                               void *value) {
+    (void)dev;
+    if (attr == CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT) {
+        *(cuuint64_t *)value = fake_graph_reserved;
+        int pause_now = 0;
+        pthread_mutex_lock(&inflight_gate);
+        if (b3_pause_in_refresh) {
+            b3_pause_in_refresh = 0;
+            b3_in_refresh = 1;
+            pause_now = 1;
+            pthread_cond_broadcast(&inflight_cond);
+        }
+        pthread_mutex_unlock(&inflight_gate);
+        if (pause_now) {
+            usleep(40000);
+        }
+        return CUDA_SUCCESS;
+    }
+    return CUDA_ERROR_INVALID_VALUE;
+}
+
+static CUresult stub_device_graph_mem_trim(CUdevice dev) {
+    (void)dev;
+    if (fake_graph_reserved > 0) {
+        fake_nvml_used -= fake_graph_reserved;
+        fake_graph_reserved = 0;
+    }
+    int pause_now = 0;
+    pthread_mutex_lock(&inflight_gate);
+    if (b6_pause_in_trim) {
+        b6_pause_in_trim = 0;
+        b6_in_trim = 1;
+        pause_now = 1;
+        pthread_cond_broadcast(&inflight_cond);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+    if (pause_now) {
+        usleep(40000);
+    }
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_stream_begin_capture(CUstream stream,
+                                          CUstreamCaptureMode mode) {
+    (void)stream;
+    (void)mode;
+    fake_capturing = 1;
+    fake_capture_id = 42;
+    fake_capture_graph = (CUgraph)(uintptr_t)0x3333;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_stream_end_capture(CUstream stream, CUgraph *graph) {
+    (void)stream;
+    fake_capturing = 0;
+    if (graph != NULL) {
+        *graph = NULL;
+    }
+    return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+}
+
+static CUresult stub_event_create(CUevent *phEvent, unsigned int flags) {
+    (void)flags;
+    *phEvent = (CUevent)(uintptr_t)0x8888;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_event_record(CUevent hEvent, CUstream hStream) {
+    (void)hEvent;
+    (void)hStream;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_event_query(CUevent hEvent) {
+    (void)hEvent;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_graph_destroy(CUgraph graph) {
+    (void)graph;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_graph_exec_destroy(CUgraphExec exec) {
+    (void)exec;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_device_get_count(int *count) {
+    *count = 1;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_event_destroy(CUevent hEvent) {
+    (void)hEvent;
     return CUDA_SUCCESS;
 }
 
@@ -580,9 +887,15 @@ static CUresult stub_stream_get_capture_info_v2(
     CUstream stream, CUstreamCaptureStatus *status_out, cuuint64_t *id_out,
     CUgraph *graph_out, const CUgraphNode **deps_out, size_t *num_deps_out) {
     (void)stream;
-    if (status_out != NULL) *status_out = CU_STREAM_CAPTURE_STATUS_NONE;
-    if (id_out != NULL) *id_out = 0;
-    if (graph_out != NULL) *graph_out = NULL;
+    if (fake_capturing) {
+        if (status_out != NULL) *status_out = CU_STREAM_CAPTURE_STATUS_ACTIVE;
+        if (id_out != NULL) *id_out = fake_capture_id;
+        if (graph_out != NULL) *graph_out = fake_capture_graph;
+    } else {
+        if (status_out != NULL) *status_out = CU_STREAM_CAPTURE_STATUS_NONE;
+        if (id_out != NULL) *id_out = 0;
+        if (graph_out != NULL) *graph_out = NULL;
+    }
     if (deps_out != NULL) *deps_out = NULL;
     if (num_deps_out != NULL) *num_deps_out = 0;
     return CUDA_SUCCESS;
@@ -644,6 +957,46 @@ static void init_stub_table(void) {
         (void *)stub_mempool_get_attr;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuStreamGetCaptureInfo_v2)].fn_ptr =
         (void *)stub_stream_get_capture_info_v2;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuMemFree_v2)].fn_ptr =
+        (void *)stub_mem_free;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuMemHostAlloc)].fn_ptr =
+        (void *)stub_mem_host_alloc;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuMemFreeHost)].fn_ptr =
+        (void *)stub_mem_free_host;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphAddMemAllocNode)].fn_ptr =
+        (void *)stub_graph_add_mem_alloc_node;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphAddMemFreeNode)].fn_ptr =
+        (void *)stub_graph_add_mem_free_node;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphAddNode)].fn_ptr =
+        (void *)stub_graph_add_node;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphInstantiate)].fn_ptr =
+        (void *)stub_graph_instantiate;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphGetNodes)].fn_ptr =
+        (void *)stub_graph_get_nodes;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuThreadExchangeStreamCaptureMode)].fn_ptr =
+        (void *)stub_thread_exchange_capture_mode;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGetGraphMemAttribute)].fn_ptr =
+        (void *)stub_device_get_graph_mem_attr;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGraphMemTrim)].fn_ptr =
+        (void *)stub_device_graph_mem_trim;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuStreamBeginCapture_v2)].fn_ptr =
+        (void *)stub_stream_begin_capture;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuStreamEndCapture)].fn_ptr =
+        (void *)stub_stream_end_capture;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuEventCreate)].fn_ptr =
+        (void *)stub_event_create;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuEventRecord)].fn_ptr =
+        (void *)stub_event_record;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuEventQuery)].fn_ptr =
+        (void *)stub_event_query;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuEventDestroy_v2)].fn_ptr =
+        (void *)stub_event_destroy;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGetCount)].fn_ptr =
+        (void *)stub_device_get_count;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphDestroy)].fn_ptr =
+        (void *)stub_graph_destroy;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphExecDestroy)].fn_ptr =
+        (void *)stub_graph_exec_destroy;
 }
 
 static int run_canceled_sync(void *(*sync_worker)(void *)) {
@@ -780,6 +1133,487 @@ static int run_gate_cancel_state(void) {
     memory_op_leave();
     REQUIRE(cancel_state_now(PTHREAD_CANCEL_ENABLE) == PTHREAD_CANCEL_ENABLE);
     cancel_state_now(saved);
+    return 0;
+}
+
+static int run_isolated_case(int (*fn)(void), const char *name) {
+    int status = 0;
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        alarm(4);
+        ensure_initialized();
+        ensure_hostpid();
+        int rc = fn();
+        fflush(NULL);
+        _exit(rc);
+    }
+    if (pid < 0 || waitpid(pid, &status, 0) != pid) {
+        fprintf(stderr, "FAIL %s: waitpid failed\n", name);
+        return 1;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL %s (status=%d sig=%d)\n", name,
+                WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+                WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+        return 1;
+    }
+    return 0;
+}
+
+static void *hold_mem_op_helper(void *arg) {
+    (void)arg;
+    memory_op_enter();
+    pthread_mutex_lock(&inflight_gate);
+    post_load_mem_op_held = 1;
+    pthread_cond_broadcast(&inflight_cond);
+    while (!post_load_mem_op_release) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+    memory_op_leave();
+    return NULL;
+}
+
+static CUmodule post_cancel_mod;
+static CUresult post_cancel_res;
+
+static void *canceled_module_load_worker(void *arg) {
+    (void)arg;
+    post_cancel_res = cuModuleLoadData(&post_cancel_mod, "ptx_post_cancel");
+    pthread_testcancel();
+    return NULL;
+}
+
+/* 11a (B1): Cancel during post-load memory_sampling_enter must not leave a
+ * resident module uncharged. */
+static int test_b1_post_load_sampling_cancel(void) {
+    pthread_t loader, helper;
+    void *loader_ret = NULL;
+
+    post_cancel_mod = NULL;
+    post_cancel_res = CUDA_ERROR_UNKNOWN;
+    next_module_size = 64 * MIB;
+    pthread_mutex_lock(&inflight_gate);
+    post_load_hold_mem_op = 1;
+    post_load_mem_op_ready = 0;
+    post_load_mem_op_held = 0;
+    post_load_mem_op_release = 0;
+    pthread_mutex_unlock(&inflight_gate);
+
+    REQUIRE(pthread_create(&loader, NULL, canceled_module_load_worker,
+                           NULL) == 0);
+    pthread_mutex_lock(&inflight_gate);
+    while (!post_load_mem_op_ready) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+
+    REQUIRE(pthread_create(&helper, NULL, hold_mem_op_helper, NULL) == 0);
+    pthread_mutex_lock(&inflight_gate);
+    while (!post_load_mem_op_held) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+
+    /* Wait until loader reaches post-load memory_sampling_enter(). */
+    usleep(25000);
+    REQUIRE(pthread_cancel(loader) == 0);
+    usleep(20000);
+
+    pthread_mutex_lock(&inflight_gate);
+    post_load_mem_op_release = 1;
+    pthread_cond_broadcast(&inflight_cond);
+    pthread_mutex_unlock(&inflight_gate);
+
+    REQUIRE(pthread_join(helper, NULL) == 0);
+    REQUIRE(pthread_join(loader, &loader_ret) == 0);
+    REQUIRE(loader_ret == PTHREAD_CANCELED);
+    REQUIRE(fake_nvml_used == 64 * MIB);
+    REQUIRE(current_module_size() == 64 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 64 * MIB);
+    REQUIRE(cuModuleUnload(post_cancel_mod) == CUDA_SUCCESS);
+    REQUIRE(current_module_size() == 0);
+    return 0;
+}
+
+/* 11b (B1): Cancel during post-load module_admit_loaded (lock_shrreg) must
+ * still charge the resident module. */
+static int test_b1_post_load_admission_cancel(void) {
+    pthread_t loader;
+    void *loader_ret = NULL;
+
+    post_cancel_mod = NULL;
+    next_module_size = 64 * MIB;
+    pthread_mutex_lock(&inflight_gate);
+    post_load_admit_wait = 1;
+    post_load_nvml_calls = 0;
+    post_load_admit_armed = 0;
+    post_load_admit_locked = 0;
+    pthread_mutex_unlock(&inflight_gate);
+
+    REQUIRE(pthread_create(&loader, NULL, canceled_module_load_worker,
+                           NULL) == 0);
+    pthread_mutex_lock(&inflight_gate);
+    while (!post_load_admit_armed) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+
+    /* Hold shrreg before post-load sample exits, so reserve_module_memory waits. */
+    lock_shrreg();
+    pthread_mutex_lock(&inflight_gate);
+    post_load_admit_locked = 1;
+    pthread_cond_broadcast(&inflight_cond);
+    pthread_mutex_unlock(&inflight_gate);
+
+    usleep(25000);
+    REQUIRE(pthread_cancel(loader) == 0);
+    usleep(20000);
+    unlock_shrreg();
+
+    REQUIRE(pthread_join(loader, &loader_ret) == 0);
+    REQUIRE(loader_ret == PTHREAD_CANCELED);
+    REQUIRE(fake_nvml_used == 64 * MIB);
+    REQUIRE(current_module_size() == 64 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 64 * MIB);
+    REQUIRE(cuModuleUnload(post_cancel_mod) == CUDA_SUCCESS);
+    REQUIRE(current_module_size() == 0);
+    return 0;
+}
+
+/* 11c (B1): Pre-load cancellation in begin_module_load must remain responsive. */
+static int test_b1_pre_load_cancel_responsive(void) {
+    pthread_t loader;
+    void *loader_ret = NULL;
+    CUmodule after_mod = NULL;
+
+    module_graph_enter();
+    next_module_size = 64 * MIB;
+    REQUIRE(pthread_create(&loader, NULL, canceled_module_load_worker,
+                           NULL) == 0);
+    usleep(20000);
+    REQUIRE(pthread_cancel(loader) == 0);
+    /* Must cancel immediately while module_graph_enter is still held. */
+    REQUIRE(pthread_join(loader, &loader_ret) == 0);
+    REQUIRE(loader_ret == PTHREAD_CANCELED);
+    module_graph_leave();
+
+    REQUIRE(fake_nvml_used == 0);
+    REQUIRE(current_module_size() == 0);
+    REQUIRE(cuModuleLoadData(&after_mod, "after_preload_cancel") == CUDA_SUCCESS);
+    REQUIRE(current_module_size() == 64 * MIB);
+    REQUIRE(cuModuleUnload(after_mod) == CUDA_SUCCESS);
+    return 0;
+}
+
+static int nested_in_outer;
+static int nested_proceed;
+static int nested_sampler_started;
+
+static void *nested_mem_op_worker(void *arg) {
+    (void)arg;
+    memory_op_enter();
+    pthread_mutex_lock(&inflight_gate);
+    nested_in_outer = 1;
+    pthread_cond_broadcast(&inflight_cond);
+    while (!nested_proceed) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+    memory_op_enter();
+    memory_op_leave();
+    memory_op_leave();
+    return NULL;
+}
+
+static void *waiting_sampler_worker(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&inflight_gate);
+    nested_sampler_started = 1;
+    pthread_cond_broadcast(&inflight_cond);
+    pthread_mutex_unlock(&inflight_gate);
+    memory_sampling_enter();
+    memory_sampling_leave();
+    return NULL;
+}
+
+/* 12a (B2): Nested memory_op_enter while a sampler waits must not deadlock. */
+static int test_b2_nested_mem_op_no_deadlock(void) {
+    pthread_t worker, sampler;
+    nested_in_outer = 0;
+    nested_proceed = 0;
+    nested_sampler_started = 0;
+
+    REQUIRE(pthread_create(&worker, NULL, nested_mem_op_worker, NULL) == 0);
+    pthread_mutex_lock(&inflight_gate);
+    while (!nested_in_outer) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+
+    REQUIRE(pthread_create(&sampler, NULL, waiting_sampler_worker, NULL) == 0);
+    pthread_mutex_lock(&inflight_gate);
+    while (!nested_sampler_started) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+    usleep(20000);
+
+    pthread_mutex_lock(&inflight_gate);
+    nested_proceed = 1;
+    pthread_cond_broadcast(&inflight_cond);
+    pthread_mutex_unlock(&inflight_gate);
+
+    REQUIRE(pthread_join(worker, NULL) == 0);
+    REQUIRE(pthread_join(sampler, NULL) == 0);
+    return 0;
+}
+
+static void *nested_mod_graph_worker(void *arg) {
+    (void)arg;
+    module_graph_enter();
+    pthread_mutex_lock(&inflight_gate);
+    nested_in_outer = 1;
+    pthread_cond_broadcast(&inflight_cond);
+    while (!nested_proceed) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+    module_graph_enter();
+    module_graph_leave();
+    module_graph_leave();
+    return NULL;
+}
+
+static void *waiting_quiescer_worker(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&inflight_gate);
+    nested_sampler_started = 1;
+    pthread_cond_broadcast(&inflight_cond);
+    pthread_mutex_unlock(&inflight_gate);
+    module_graph_quiesce_enter();
+    module_graph_quiesce_leave();
+    return NULL;
+}
+
+/* 12b (B2): Nested module_graph_enter while a quiescer waits must not deadlock. */
+static int test_b2_nested_mod_graph_no_deadlock(void) {
+    pthread_t worker, quiescer;
+    nested_in_outer = 0;
+    nested_proceed = 0;
+    nested_sampler_started = 0;
+
+    REQUIRE(pthread_create(&worker, NULL, nested_mod_graph_worker, NULL) == 0);
+    pthread_mutex_lock(&inflight_gate);
+    while (!nested_in_outer) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+
+    REQUIRE(pthread_create(&quiescer, NULL, waiting_quiescer_worker, NULL) == 0);
+    pthread_mutex_lock(&inflight_gate);
+    while (!nested_sampler_started) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+    usleep(20000);
+
+    pthread_mutex_lock(&inflight_gate);
+    nested_proceed = 1;
+    pthread_cond_broadcast(&inflight_cond);
+    pthread_mutex_unlock(&inflight_gate);
+
+    REQUIRE(pthread_join(worker, NULL) == 0);
+    REQUIRE(pthread_join(quiescer, NULL) == 0);
+    return 0;
+}
+
+static void *mem_free_worker(void *arg) {
+    CUdeviceptr ptr = *(const CUdeviceptr *)arg;
+    (void)cuMemFree_v2(ptr);
+    return NULL;
+}
+
+/* 13 (B3): cuMemFree_v2 on a persistent graph pointer must not split nvml drop
+ * from graph_ptr_freed across a module load sample. */
+static int test_b3_mem_free_persistent_graph_atomic(void) {
+    CUgraph graph = (CUgraph)(uintptr_t)0x501;
+    CUgraphNode node = NULL;
+    CUgraphExec exec = NULL;
+    CUmodule mod = NULL;
+    CUDA_MEM_ALLOC_NODE_PARAMS params;
+    pthread_t worker;
+
+    memset(&params, 0, sizeof(params));
+    params.poolProps.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+    params.poolProps.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    params.poolProps.location.id = TEST_DEV;
+    params.bytesize = 128 * MIB;
+    REQUIRE(cuGraphAddMemAllocNode(&node, graph, NULL, 0, &params) ==
+            CUDA_SUCCESS);
+    CUdeviceptr gptr = params.dptr;
+    REQUIRE(cuGraphInstantiate(&exec, graph, NULL, NULL, 0) == CUDA_SUCCESS);
+    graph_launch_nvml_bytes = 128 * MIB;
+    fake_graph_reserved = 128 * MIB;
+    REQUIRE(cuGraphLaunch(exec, (CUstream)(uintptr_t)0x2) == CUDA_SUCCESS);
+    graph_launch_nvml_bytes = 0;
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 128 * MIB);
+    REQUIRE(fake_nvml_used == 128 * MIB);
+
+    pthread_mutex_lock(&inflight_gate);
+    b3_pause_in_refresh = 1;
+    b3_in_refresh = 0;
+    pthread_mutex_unlock(&inflight_gate);
+    REQUIRE(pthread_create(&worker, NULL, mem_free_worker, &gptr) == 0);
+    pthread_mutex_lock(&inflight_gate);
+    while (!b3_in_refresh) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+
+    next_module_size = 64 * MIB;
+    native_load_sleep_us = 60000;
+    CUresult res = cuModuleLoadData(&mod, "b3_mod");
+    native_load_sleep_us = 0;
+    REQUIRE(pthread_join(worker, NULL) == 0);
+    REQUIRE(res == CUDA_SUCCESS);
+    REQUIRE(current_module_size() == 64 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 64 * MIB);
+    REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
+    return 0;
+}
+
+/* 14 (B4): Invalidated cuStreamEndCapture during module load must be gated so
+ * its pending-capture refund does not inflate the module charge. */
+static int test_b4_end_capture_gated(void) {
+    CUstream stream = (CUstream)(uintptr_t)0x1;
+    CUdeviceptr ptr = 0;
+    CUmodule mod = NULL;
+
+    REQUIRE(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) ==
+            CUDA_SUCCESS);
+    REQUIRE(allocate_async_raw(&ptr, 128 * MIB, stream) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 128 * MIB);
+    REQUIRE(fake_nvml_used == 0);
+
+    next_module_size = 64 * MIB;
+    spawn_end_capture_during_load = 1;
+    midload_worker_active = 0;
+    CUresult res = cuModuleLoadData(&mod, "b4_mod");
+    spawn_end_capture_during_load = 0;
+    REQUIRE(midload_worker_active == 1);
+    REQUIRE(pthread_join(midload_worker, NULL) == 0);
+    midload_worker_active = 0;
+    REQUIRE(res == CUDA_SUCCESS);
+    REQUIRE(current_module_size() == 64 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 64 * MIB);
+    REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
+    return 0;
+}
+
+#if CUDA_VERSION >= 13000
+/* 15 (B5): CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE during module load must be
+ * gated so its combined-reservation jump does not mask the module charge. */
+static int test_b5_child_graph_move_gated(void) {
+    CUgraph parent = (CUgraph)(uintptr_t)0x601;
+    CUgraph child = (CUgraph)(uintptr_t)0x602;
+    CUgraphNode n1 = NULL, n2 = NULL;
+    CUmodule mod = NULL;
+    CUDA_MEM_ALLOC_NODE_PARAMS params;
+
+    memset(&params, 0, sizeof(params));
+    params.poolProps.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+    params.poolProps.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    params.poolProps.location.id = TEST_DEV;
+    params.bytesize = 128 * MIB;
+    REQUIRE(cuGraphAddMemAllocNode(&n1, parent, NULL, 0, &params) ==
+            CUDA_SUCCESS);
+    REQUIRE(cuGraphAddMemAllocNode(&n2, child, NULL, 0, &params) ==
+            CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 128 * MIB);
+    REQUIRE(fake_nvml_used == 0);
+
+    child_move_parent = parent;
+    child_move_child = child;
+    next_module_size = 64 * MIB;
+    spawn_child_move_during_load = 1;
+    midload_worker_active = 0;
+    CUresult res = cuModuleLoadData(&mod, "b5_mod");
+    spawn_child_move_during_load = 0;
+    REQUIRE(midload_worker_active == 1);
+    REQUIRE(pthread_join(midload_worker, NULL) == 0);
+    midload_worker_active = 0;
+    REQUIRE(res == CUDA_SUCCESS);
+    REQUIRE(current_module_size() == 64 * MIB);
+    REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
+    return 0;
+}
+#endif
+
+static void *mem_host_alloc_worker(void *arg) {
+    (void)arg;
+    void *hp = NULL;
+    (void)cuMemHostAlloc(&hp, 4096, 0);
+    return NULL;
+}
+
+/* 16 (B6): check_oom() trimming retained graph pool must stay inside
+ * memory_op_enter so trim and rebalance cannot split across a module sample. */
+static int test_b6_check_oom_trim_atomic(void) {
+    CUgraph graph = (CUgraph)(uintptr_t)0x701;
+    CUgraphNode n1 = NULL, n2 = NULL;
+    CUgraphExec exec = NULL;
+    CUmodule mod = NULL;
+    CUDA_MEM_ALLOC_NODE_PARAMS params;
+    pthread_t worker;
+
+    memset(&params, 0, sizeof(params));
+    params.poolProps.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+    params.poolProps.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    params.poolProps.location.id = TEST_DEV;
+    params.bytesize = 128 * MIB;
+    REQUIRE(cuGraphAddMemAllocNode(&n1, graph, NULL, 0, &params) ==
+            CUDA_SUCCESS);
+    REQUIRE(cuGraphAddMemFreeNode(&n2, graph, &n1, 1, params.dptr) ==
+            CUDA_SUCCESS);
+    REQUIRE(cuGraphInstantiate(&exec, graph, NULL, NULL, 0) == CUDA_SUCCESS);
+    graph_launch_nvml_bytes = 128 * MIB;
+    fake_graph_reserved = 128 * MIB;
+    REQUIRE(cuGraphLaunch(exec, (CUstream)(uintptr_t)0x2) == CUDA_SUCCESS);
+    graph_launch_nvml_bytes = 0;
+    /* Destroy graph/exec so only retained driver pool backing remains (128 MiB). */
+    REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+    REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 128 * MIB);
+
+    /* Push usage over 512 MiB so check_oom() trims the 128 MiB graph pool. */
+    add_gpu_device_memory_usage(getpid(), TEST_DEV, 400 * MIB, 2);
+    fake_nvml_used += 400 * MIB;
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 528 * MIB);
+
+    pthread_mutex_lock(&inflight_gate);
+    b6_pause_in_trim = 1;
+    b6_in_trim = 0;
+    pthread_mutex_unlock(&inflight_gate);
+    REQUIRE(pthread_create(&worker, NULL, mem_host_alloc_worker, NULL) == 0);
+    pthread_mutex_lock(&inflight_gate);
+    while (!b6_in_trim) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+
+    /* 400 MiB data + 64 MiB module = 464 MiB <= 512 MiB; an ungated trim
+     * inflates the sample to 192 MiB and causes a spurious OOM. */
+    next_module_size = 64 * MIB;
+    native_load_sleep_us = 60000;
+    CUresult res = cuModuleLoadData(&mod, "b6_mod");
+    native_load_sleep_us = 0;
+    REQUIRE(pthread_join(worker, NULL) == 0);
+    REQUIRE(res == CUDA_SUCCESS);
+    REQUIRE(current_module_size() == 64 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 464 * MIB);
+    REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
     return 0;
 }
 
@@ -1079,6 +1913,31 @@ static int run_tests(void) {
 
     /* 10. A cancel during the unload refund still gives the quota back. */
     REQUIRE(run_canceled_unload_isolated() == 0);
+
+    /* 11-16. Post-load cancel, nested gate reentrancy, and remaining graph/oom
+     *        sampling boundaries (run all isolated so every case reports). */
+    int extra_fails = 0;
+    extra_fails += run_isolated_case(test_b1_post_load_sampling_cancel,
+                                     "b1_post_load_sampling_cancel");
+    extra_fails += run_isolated_case(test_b1_post_load_admission_cancel,
+                                     "b1_post_load_admission_cancel");
+    extra_fails += run_isolated_case(test_b1_pre_load_cancel_responsive,
+                                     "b1_pre_load_cancel_responsive");
+    extra_fails += run_isolated_case(test_b2_nested_mem_op_no_deadlock,
+                                     "b2_nested_mem_op_no_deadlock");
+    extra_fails += run_isolated_case(test_b2_nested_mod_graph_no_deadlock,
+                                     "b2_nested_mod_graph_no_deadlock");
+    extra_fails += run_isolated_case(test_b3_mem_free_persistent_graph_atomic,
+                                     "b3_mem_free_persistent_graph_atomic");
+    extra_fails += run_isolated_case(test_b4_end_capture_gated,
+                                     "b4_end_capture_gated");
+#if CUDA_VERSION >= 13000
+    extra_fails += run_isolated_case(test_b5_child_graph_move_gated,
+                                     "b5_child_graph_move_gated");
+#endif
+    extra_fails += run_isolated_case(test_b6_check_oom_trim_atomic,
+                                     "b6_check_oom_trim_atomic");
+    REQUIRE(extra_fails == 0);
 
     return 0;
 }
