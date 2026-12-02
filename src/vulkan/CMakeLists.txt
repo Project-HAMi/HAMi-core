@@ -24,8 +24,6 @@ add_library(vulkan_mod OBJECT
     dispatch.c
     hooks_memory.c
     hooks_alloc.c
-    hooks_submit.c
-    throttle_adapter.c
     budget.c
     physdev_index.c
 )

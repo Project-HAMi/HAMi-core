@@ -11,10 +11,6 @@ size_t hami_budget_of(int dev) { (void)dev; return 1ull << 30; /* 1 GiB */ }
 int    hami_budget_reserve(int dev, size_t size) { (void)dev; (void)size; return 1; }
 void   hami_budget_release(int dev, size_t size) { (void)dev; (void)size; }
 
-/* Throttle stub — hooks_submit.c references it, but this test does not
- * exercise the submit path. */
-void hami_vulkan_throttle(int dev) { (void)dev; }
-
 /* Stub the NVML UUID resolver — the real version calls into NVML/Vulkan
  * which aren't available in this unit test harness. Always report device 0. */
 int hami_vk_physdev_index(VkPhysicalDevice p) { (void)p; return 0; }

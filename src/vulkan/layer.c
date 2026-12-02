@@ -137,36 +137,6 @@ hami_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator) {
     hami_device_unregister(device);
 }
 
-extern void hami_vk_register_queue(VkQueue q, VkDevice d);
-
-static VKAPI_ATTR void VKAPI_CALL
-hami_vkGetDeviceQueue(VkDevice device, uint32_t family, uint32_t index, VkQueue *pQueue) {
-    hami_device_dispatch_t *d = hami_device_lookup(device);
-    if (!d) {
-        *pQueue = VK_NULL_HANDLE;
-        return;
-    }
-    PFN_vkGetDeviceQueue next = (PFN_vkGetDeviceQueue)d->next_gdpa(device, "vkGetDeviceQueue");
-    next(device, family, index, pQueue);
-    if (*pQueue) {
-        hami_vk_register_queue(*pQueue, device);
-    }
-}
-
-static VKAPI_ATTR void VKAPI_CALL
-hami_vkGetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2 *pInfo, VkQueue *pQueue) {
-    hami_device_dispatch_t *d = hami_device_lookup(device);
-    if (!d) {
-        *pQueue = VK_NULL_HANDLE;
-        return;
-    }
-    PFN_vkGetDeviceQueue2 next = (PFN_vkGetDeviceQueue2)d->next_gdpa(device, "vkGetDeviceQueue2");
-    next(device, pInfo, pQueue);
-    if (*pQueue) {
-        hami_vk_register_queue(*pQueue, device);
-    }
-}
-
 /* GIPA / GDPA: return our wrappers for hooked names, next-layer for the rest. */
 
 /* Hooked functions implemented in other TUs; declarations here. */
@@ -178,12 +148,6 @@ VKAPI_ATTR VkResult VKAPI_CALL hami_vkAllocateMemory(
     VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory*);
 VKAPI_ATTR void VKAPI_CALL hami_vkFreeMemory(
     VkDevice, VkDeviceMemory, const VkAllocationCallbacks*);
-VKAPI_ATTR VkResult VKAPI_CALL hami_vkQueueSubmit(
-    VkQueue, uint32_t, const VkSubmitInfo*, VkFence);
-#if defined(VK_VERSION_1_3)
-VKAPI_ATTR VkResult VKAPI_CALL hami_vkQueueSubmit2(
-    VkQueue, uint32_t, const VkSubmitInfo2*, VkFence);
-#endif
 
 /* Vulkan layer name advertised in /etc/vulkan/implicit_layer.d/hami.json. */
 #define HAMI_LAYER_NAME "VK_LAYER_HAMI_vgpu"
@@ -363,13 +327,6 @@ hami_vkGetDeviceProcAddr(VkDevice device, const char *pName) {
     HAMI_HOOK(GetDeviceProcAddr);
     HAMI_HOOK(AllocateMemory);
     HAMI_HOOK(FreeMemory);
-    HAMI_HOOK(QueueSubmit);
-#if defined(VK_VERSION_1_3)
-    HAMI_HOOK(QueueSubmit2);
-    HAMI_HOOK_KHR_ALIAS(QueueSubmit2);
-#endif
-    HAMI_HOOK(GetDeviceQueue);
-    HAMI_HOOK(GetDeviceQueue2);
 
     hami_device_dispatch_t *d = hami_device_lookup(device);
     if (d) return d->next_gdpa(device, pName);

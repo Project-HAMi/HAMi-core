@@ -34,11 +34,6 @@ uint64_t hami_core_get_memory_limit(int dev);
  * Returns -1 when the device is not visible to CUDA. */
 int hami_core_nvml_to_cuda(unsigned int nvml_index);
 
-/* Consumes one rate-limiter token (claim size = 1*1) on CUDA device
- * `dev`. A negative `dev` falls back to the current CUDA context's
- * device, as the CUDA hooks do. */
-void hami_core_throttle(int dev);
-
 #ifdef __cplusplus
 }
 #endif
