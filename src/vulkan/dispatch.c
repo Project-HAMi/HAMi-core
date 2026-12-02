@@ -17,7 +17,9 @@ static void *resolve(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, const char
 
 hami_instance_dispatch_t *hami_instance_register(VkInstance inst, PFN_vkGetInstanceProcAddr gipa) {
     hami_instance_dispatch_t *d = calloc(1, sizeof(*d));
+    if (!d) return NULL;
     d->handle = inst;
+    d->key = hami_dispatch_key(inst);
     d->next_gipa = gipa;
     d->DestroyInstance =
         (PFN_vkDestroyInstance)resolve(gipa, inst, "vkDestroyInstance");
@@ -39,12 +41,13 @@ hami_instance_dispatch_t *hami_instance_register(VkInstance inst, PFN_vkGetInsta
     return d;
 }
 
-int hami_instance_snapshot(int (*want)(const hami_instance_dispatch_t *),
-                           hami_instance_dispatch_t *out) {
+int hami_instance_snapshot_for(VkPhysicalDevice phys, hami_instance_dispatch_t *out) {
+    void *key = hami_dispatch_key(phys);
     int found = -1;
+    if (!key) return -1;
     pthread_mutex_lock(&g_lock);
     for (hami_instance_dispatch_t *p = g_inst_head; p; p = p->next) {
-        if (want == NULL || want(p)) {
+        if (p->key == key) {
             *out = *p;
             out->next = NULL;
             found = 0;

@@ -210,14 +210,6 @@ hami_vkEnumerateInstanceLayerProperties(uint32_t *pPropertyCount,
     return VK_SUCCESS;
 }
 
-static int has_enum_dev_ext(const hami_instance_dispatch_t *d) {
-    return d->EnumerateDeviceExtensionProperties != NULL;
-}
-
-static int has_enum_dev_layer(const hami_instance_dispatch_t *d) {
-    return d->EnumerateDeviceLayerProperties != NULL;
-}
-
 static VKAPI_ATTR VkResult VKAPI_CALL
 hami_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
                                           const char *pLayerName,
@@ -233,7 +225,7 @@ hami_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
      * otherwise the NVIDIA driver's vkCreateDevice fails extension
      * validation ("ERROR_LAYER_NOT_PRESENT" propagated up the chain). */
     hami_instance_dispatch_t d;
-    if (hami_instance_snapshot(has_enum_dev_ext, &d) == 0) {
+    if (hami_instance_snapshot_for(physicalDevice, &d) == 0 && d.EnumerateDeviceExtensionProperties) {
         return d.EnumerateDeviceExtensionProperties(
             physicalDevice, pLayerName, pPropertyCount, pProperties);
     }
@@ -249,7 +241,7 @@ hami_vkEnumerateDeviceLayerProperties(VkPhysicalDevice physicalDevice,
                                       VkLayerProperties *pProperties) {
     /* Deprecated since Vulkan 1.0.13; forward when possible, else 0. */
     hami_instance_dispatch_t d;
-    if (hami_instance_snapshot(has_enum_dev_layer, &d) == 0) {
+    if (hami_instance_snapshot_for(physicalDevice, &d) == 0 && d.EnumerateDeviceLayerProperties) {
         return d.EnumerateDeviceLayerProperties(
             physicalDevice, pPropertyCount, pProperties);
     }

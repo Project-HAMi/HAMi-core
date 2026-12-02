@@ -143,17 +143,13 @@ static int nvml_index_for_uuid(const uint8_t vk_uuid[16]) {
     return transient ? HAMI_VK_TRANSIENT : HAMI_VK_NO_MATCH;
 }
 
-static int has_next_gipa(const hami_instance_dispatch_t *d) {
-    return d->next_gipa != NULL;
-}
-
 static int resolve_via_vulkan_props(VkPhysicalDevice p, uint8_t out_uuid[16]) {
-    /* Use a registered instance's next-layer GetPhysicalDeviceProperties2
-     * to read the deviceUUID. The dispatch is copied under the registry
-     * lock, so a concurrent vkDestroyInstance cannot free it under us. */
+    /* Read the deviceUUID through the owning instance's next-layer
+     * GetPhysicalDeviceProperties2. The dispatch is copied under the
+     * registry lock, so destroying another instance meanwhile is safe. */
     hami_instance_dispatch_t inst;
-    if (hami_instance_snapshot(has_next_gipa, &inst) != 0) {
-        HAMI_TRACE("resolve_via_vulkan_props: no instance registered");
+    if (hami_instance_snapshot_for(p, &inst) != 0 || !inst.next_gipa) {
+        HAMI_TRACE("resolve_via_vulkan_props: owning instance not registered");
         return -1;
     }
     PFN_vkGetPhysicalDeviceProperties2 get2 =
