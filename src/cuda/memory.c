@@ -46,6 +46,12 @@ CUresult cuMemoryAllocate(CUdeviceptr* dptr, size_t bytesize, void* data) {
 CUresult cuMemAlloc_v2(CUdeviceptr* dptr, size_t bytesize) {
     LOG_INFO("into cuMemAllocing_v2 dptr=%p bytesize=%ld",dptr,bytesize);
     ENSURE_RUNNING();
+    /* Forward NULL/invalid args to the real driver so error codes match
+     * non-HAMi behavior. NVIDIA OptiX/Aftermath internals can call us with
+     * NULL during early init paths; dereferencing would SegFault. */
+    if (dptr == NULL) {
+        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemAlloc_v2, dptr, bytesize);
+    }
     CUresult res = allocate_raw(dptr,bytesize);
     if (res!=CUDA_SUCCESS)
         return res;
@@ -70,6 +76,13 @@ CUresult cuMemAllocHost_v2(void** hptr, size_t bytesize) {
 CUresult cuMemAllocManaged(CUdeviceptr* dptr, size_t bytesize, unsigned int flags) {
     LOG_DEBUG("cuMemAllocManaged dptr=%p bytesize=%ld",dptr,bytesize);
     ENSURE_RUNNING();
+    /* Forward NULL dptr to the real driver so callers see the driver's
+     * defined CUDA_ERROR_INVALID_VALUE instead of HAMi's
+     * CUDA_ERROR_OUT_OF_MEMORY when oom_check would trip first. Pattern
+     * matches cuMemAlloc_v2 and cuMemGetInfo_v2. */
+    if (dptr == NULL) {
+        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemAllocManaged, dptr, bytesize, flags);
+    }
     CUdevice dev;
     CHECK_DRV_API(cuCtxGetDevice(&dev));
     memory_op_enter();
@@ -92,9 +105,18 @@ CUresult cuMemAllocManaged(CUdeviceptr* dptr, size_t bytesize, unsigned int flag
     return res;
 }
 
-CUresult cuMemAllocPitch_v2(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInBytes, 
+CUresult cuMemAllocPitch_v2(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInBytes,
                                       size_t Height, unsigned int ElementSizeBytes) {
     LOG_DEBUG("cuMemAllocPitch_v2 dptr=%p (%ld,%ld)",dptr,WidthInBytes,Height);
+    /* Forward NULL dptr/pPitch to the real driver so callers see
+     * CUDA_ERROR_INVALID_VALUE instead of HAMi's CUDA_ERROR_OUT_OF_MEMORY
+     * when oom_check would trip. Also avoids dereferencing *dptr in
+     * add_chunk_only on the success path. Pattern matches cuMemAlloc_v2
+     * and cuMemAllocManaged. */
+    if (dptr == NULL || pPitch == NULL) {
+        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemAllocPitch_v2,
+                                   dptr, pPitch, WidthInBytes, Height, ElementSizeBytes);
+    }
     size_t guess_pitch = (ElementSizeBytes == 0 || WidthInBytes == 0) ? 0 :
         (((WidthInBytes - 1) / ElementSizeBytes) + 1) * ElementSizeBytes;
     size_t bytesize = guess_pitch * Height;
@@ -182,6 +204,13 @@ CUresult cuMemHostAlloc(void** hptr, size_t bytesize, unsigned int flags) {
 CUresult cuMemHostRegister_v2(void* hptr, size_t bytesize, unsigned int flags) {
     // TODO: process flags properly
     LOG_DEBUG("cuMemHostRegister_v2 hptr=%p bytesize=%ld",hptr,bytesize);
+    /* Drop the vestigial cuCtxGetDevice() — its result was ignored and
+     * `dev` was never used. Forward-first to the real driver so NULL hptr
+     * surfaces CUDA_ERROR_INVALID_VALUE exactly as without HAMi. Pattern
+     * matches cuMemAlloc_v2. */
+    if (hptr == NULL) {
+        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemHostRegister_v2, hptr, bytesize, flags);
+    }
     ENSURE_RUNNING();
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemHostRegister_v2, hptr, bytesize, flags);
     LOG_DEBUG("cuMemHostRegister_v2 returned :%d(%p:%ld)",res,hptr,bytesize);
