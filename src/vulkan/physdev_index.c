@@ -105,6 +105,12 @@ static int nvml_index_for_uuid(const uint8_t vk_uuid[16]) {
                    "-> single-GPU fallback idx=0");
         return 0;
     }
+    if (is_zero_uuid(vk_uuid)) {
+        /* No reliable mapping with several GPUs. Reporting "no match"
+         * would be cached and let allocations bypass the limit. */
+        HAMI_TRACE("nvml_index_for_uuid: vk_uuid all-zero + NVML count=%u -> transient", count);
+        return HAMI_VK_TRANSIENT;
+    }
 
     int transient = 0;
     for (unsigned int i = 0; i < count; i++) {
