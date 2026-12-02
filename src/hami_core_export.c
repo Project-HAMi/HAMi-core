@@ -46,7 +46,11 @@ HAMI_EXPORT uint64_t hami_core_get_memory_limit(int dev) {
 
 HAMI_EXPORT int hami_core_nvml_to_cuda(unsigned int nvml_index) {
     /* The map is valid only after a successful cuInit. */
-    if (hami_core_init() != 0) return -1;
+    if (hami_core_init() != 0) return -2;
+    /* nvml_to_cuda_map reports an NVML error and an unmapped device the
+     * same way; check NVML first so only a real miss returns -1. */
+    unsigned int count = 0;
+    if (nvmlDeviceGetCount_v2(&count) != NVML_SUCCESS) return -2;
     unsigned int cuda = nvml_to_cuda_map(nvml_index);
     if (cuda >= CUDA_DEVICE_MAX_COUNT) return -1;
     return (int)cuda;

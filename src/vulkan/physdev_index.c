@@ -208,8 +208,10 @@ static int resolve(VkPhysicalDevice p) {
      * orders differ when CUDA_VISIBLE_DEVICES reorders or hides GPUs. */
     int cuda = hami_core_nvml_to_cuda((unsigned int)nvml);
     HAMI_TRACE("physdev_index nvml=%d -> cuda=%d", nvml, cuda);
-    /* An unmapped device may be an NVML error, so retry it next time. */
-    return cuda >= 0 ? cuda : HAMI_VK_TRANSIENT;
+    if (cuda >= 0) return cuda;
+    /* -1: a GPU hidden from CUDA in this process, which HAMi-core keeps
+     * no limit for; -2: not initialized or NVML failed, retry later. */
+    return cuda == -1 ? HAMI_VK_NO_MATCH : HAMI_VK_TRANSIENT;
 }
 
 int hami_vk_physdev_index(VkPhysicalDevice p) {

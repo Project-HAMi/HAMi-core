@@ -32,8 +32,9 @@ void hami_core_release_memory(int dev, size_t size);
 uint64_t hami_core_get_memory_limit(int dev);
 
 /* Maps an NVML device index to the CUDA ordinal of this process.
- * Returns -1 when the device is not visible to CUDA or HAMi-core is not
- * initialized yet. */
+ * Returns -1 when the device is not visible to CUDA (for example hidden by
+ * CUDA_VISIBLE_DEVICES), and -2 when the answer is not known yet because
+ * HAMi-core is not initialized or NVML failed. */
 int hami_core_nvml_to_cuda(unsigned int nvml_index);
 
 #ifdef __cplusplus
