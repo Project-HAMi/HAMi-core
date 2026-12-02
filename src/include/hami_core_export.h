@@ -15,9 +15,10 @@ extern "C" {
  * picks them up via DT_NEEDED link at dlopen() time.
  * Every `dev` below is a CUDA device ordinal. */
 
-/* Runs HAMi-core's cuInit path once (shared region, device maps).
- * Vulkan-only processes never call cuInit themselves. */
-void hami_core_init(void);
+/* Runs HAMi-core's cuInit path (shared region, device maps) until it
+ * succeeds once. Vulkan-only processes never call cuInit themselves.
+ * Returns 0 once initialized, -1 while cuInit keeps failing. */
+int hami_core_init(void);
 
 /* Checks the limit and records `size` bytes on `dev` as one operation
  * under the shared-region lock. Returns 0 on success, non-zero when the
@@ -31,7 +32,8 @@ void hami_core_release_memory(int dev, size_t size);
 uint64_t hami_core_get_memory_limit(int dev);
 
 /* Maps an NVML device index to the CUDA ordinal of this process.
- * Returns -1 when the device is not visible to CUDA. */
+ * Returns -1 when the device is not visible to CUDA or HAMi-core is not
+ * initialized yet. */
 int hami_core_nvml_to_cuda(unsigned int nvml_index);
 
 #ifdef __cplusplus
