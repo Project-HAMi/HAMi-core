@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
@@ -43,12 +44,12 @@ static void VKAPI_CALL next_b(VkPhysicalDevice p, VkPhysicalDeviceMemoryProperti
 extern VKAPI_ATTR void VKAPI_CALL
 hami_vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice p, VkPhysicalDeviceMemoryProperties *out);
 
-static volatile int g_stop = 0;
+static atomic_int g_stop = 0;
 
 /* Creates and destroys the unrelated instance B while A is queried. */
 static void *churn_b(void *arg) {
     (void)arg;
-    while (!g_stop) {
+    while (!atomic_load(&g_stop)) {
         hami_instance_dispatch_t *d = hami_instance_register((VkInstance)&inst_b, NULL);
         d->GetPhysicalDeviceMemoryProperties = next_b;
         hami_instance_unregister((VkInstance)&inst_b);
@@ -77,7 +78,7 @@ int main(void) {
         hami_vkGetPhysicalDeviceMemoryProperties((VkPhysicalDevice)&phys_a, &props);
         assert(props.memoryHeaps[0].size == (1ull << 30));
     }
-    g_stop = 1;
+    atomic_store(&g_stop, 1);
     pthread_join(t, NULL);
     assert(g_calls_a == 200001 && g_calls_b == 0);
     printf("ok: queries stay on instance A while B is created and destroyed\n");
