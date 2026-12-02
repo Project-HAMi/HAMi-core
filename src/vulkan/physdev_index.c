@@ -138,7 +138,9 @@ static int nvml_index_for_uuid(const uint8_t vk_uuid[16]) {
     return transient ? HAMI_VK_TRANSIENT : HAMI_VK_NO_MATCH;
 }
 
-static int resolve_via_vulkan_props(VkPhysicalDevice p, uint8_t out_uuid[16]) {
+#define HAMI_VK_VENDOR_NVIDIA 0x10DEu
+
+static int resolve_via_vulkan_props(VkPhysicalDevice p, uint8_t out_uuid[16], uint32_t *vendor) {
     /* Read the deviceUUID through the owning instance's next-layer
      * GetPhysicalDeviceProperties2. The dispatch is copied under the
      * registry lock, so destroying another instance meanwhile is safe. */
@@ -168,6 +170,7 @@ static int resolve_via_vulkan_props(VkPhysicalDevice p, uint8_t out_uuid[16]) {
     };
     get2(p, &props);
     memcpy(out_uuid, id.deviceUUID, 16);
+    *vendor = props.properties.vendorID;
     return 0;
 }
 
@@ -184,7 +187,15 @@ static int cache_find(VkPhysicalDevice p, int *idx) {
 
 static int resolve(VkPhysicalDevice p) {
     uint8_t vk_uuid[16];
-    if (resolve_via_vulkan_props(p, vk_uuid) != 0) return HAMI_VK_TRANSIENT;
+    uint32_t vendor = 0;
+    if (resolve_via_vulkan_props(p, vk_uuid, &vendor) != 0) return HAMI_VK_TRANSIENT;
+    /* A software renderer or another vendor's GPU is never one HAMi
+     * tracks. Decide that before NVML, which may fail on such a node and
+     * would otherwise make the device look transient. */
+    if (vendor != HAMI_VK_VENDOR_NVIDIA) {
+        HAMI_TRACE("physdev_index vendor=0x%x is not NVIDIA -> no match", vendor);
+        return HAMI_VK_NO_MATCH;
+    }
     int nvml = nvml_index_for_uuid(vk_uuid);
     if (nvml < 0) return nvml;
     /* HAMi-core's limits and usage are indexed by CUDA ordinal. The two
