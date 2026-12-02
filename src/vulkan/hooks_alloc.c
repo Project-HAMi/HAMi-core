@@ -36,8 +36,16 @@ static pthread_mutex_t g_mem_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int device_to_index(VkDevice d) {
     hami_device_dispatch_t *dd = hami_device_lookup(d);
-    if (!dd) return -1;
+    if (!dd) return HAMI_VK_NO_MATCH;
     return hami_vk_physdev_index(dd->physical);
+}
+
+static void warn_unresolved_once(void) {
+    static int warned = 0;
+    if (__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED)) return;
+    fprintf(stderr, "HAMi Vulkan layer: the GPU of a vkAllocateMemory call is not "
+                    "resolved yet (NVML or CUDA not ready); failing the allocation "
+                    "instead of leaving it uncharged\n");
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -58,6 +66,13 @@ hami_vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pInfo,
 
     int idx = device_to_index(device);
     HAMI_TRACE("hami_vkAllocateMemory: device_to_index -> idx=%d", idx);
+    if (idx == HAMI_VK_TRANSIENT) {
+        /* An allocation made now would never be charged, even after the
+         * device resolves later, so it could take memory past the limit. */
+        warn_unresolved_once();
+        free(e);
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     if (idx >= 0 && !hami_budget_reserve(idx, pInfo->allocationSize)) {
         HAMI_TRACE("hami_vkAllocateMemory: budget reserve REJECTED idx=%d size=%" PRIu64,
                    idx, (uint64_t)pInfo->allocationSize);

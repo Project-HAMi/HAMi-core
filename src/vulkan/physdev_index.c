@@ -79,11 +79,6 @@ static int is_zero_uuid(const uint8_t u[16]) {
     return 1;
 }
 
-/* Outcomes of one resolution attempt. A device that is simply not there is
- * cached; anything that may succeed on a later call (no instance yet, NVML
- * not ready) is not, so the next allocation retries. */
-#define HAMI_VK_NO_MATCH  (-1)
-#define HAMI_VK_TRANSIENT (-2)
 
 static int nvml_index_for_uuid(const uint8_t vk_uuid[16]) {
     if (!g_nvml_initialized) {
@@ -209,7 +204,7 @@ int hami_vk_physdev_index(VkPhysicalDevice p) {
 
     idx = resolve(p);
     HAMI_TRACE("physdev_index physDev=%p -> %d", (void *)p, idx);
-    if (idx == HAMI_VK_TRANSIENT) return -1;
+    if (idx == HAMI_VK_TRANSIENT) return HAMI_VK_TRANSIENT;
 
     pthread_mutex_lock(&g_cache_lock);
     int cached;

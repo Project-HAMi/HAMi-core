@@ -20,12 +20,15 @@ int hami_budget_reserve(int dev, size_t size) {
 }
 void hami_budget_release(int dev, size_t size) { (void)dev; g_used -= size; }
 
-/* Stub the NVML UUID resolver — always report device 0. */
-int hami_vk_physdev_index(VkPhysicalDevice p) { (void)p; return 0; }
+/* Stub the NVML UUID resolver: device 0 unless a test changes it. */
+static int g_index = 0;
+int hami_vk_physdev_index(VkPhysicalDevice p) { (void)p; return g_index; }
 
+static int g_driver_allocs = 0;
 static VkResult VKAPI_CALL fake_alloc(VkDevice d, const VkMemoryAllocateInfo *i,
                                       const VkAllocationCallbacks *a, VkDeviceMemory *m) {
     (void)d;
+    g_driver_allocs++;
     (void)a;
     *m = (VkDeviceMemory)(uintptr_t)(i->allocationSize);
     return VK_SUCCESS;
@@ -60,5 +63,18 @@ int main(void) {
     hami_vkFreeMemory(dev, m1, NULL);
     assert(hami_vkAllocateMemory(dev, &info, NULL, &m3) == VK_SUCCESS);
     printf("ok: allocate/free budget enforced\n");
+
+    /* Not resolvable yet: the allocation fails before the driver is called,
+     * because it could never be charged once the device resolves. */
+    int before = g_driver_allocs;
+    size_t used = g_used;
+    g_index = -2;  /* HAMI_VK_TRANSIENT */
+    assert(hami_vkAllocateMemory(dev, &info, NULL, &m1) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(g_driver_allocs == before && g_used == used);
+    /* A device HAMi does not track is allocated without a charge. */
+    g_index = -1;  /* HAMI_VK_NO_MATCH */
+    assert(hami_vkAllocateMemory(dev, &info, NULL, &m1) == VK_SUCCESS);
+    assert(g_driver_allocs == before + 1 && g_used == used);
+    printf("ok: unresolved device fails, untracked device is not charged\n");
     return 0;
 }
