@@ -23,5 +23,6 @@ static const struct timespec g_idle_wait = {
 
 
 void rate_limiter(int64_t grids, int64_t blocks);
+void rate_limiter_on_device(int device_id, int64_t grids, int64_t blocks);
 void init_utilization_watcher();
 void* utilization_watcher();

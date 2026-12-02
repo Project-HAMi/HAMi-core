@@ -2,7 +2,9 @@
 #define SRC_VULKAN_BUDGET_H_
 #include <stddef.h>
 
-/* Reserve `size` bytes on device `dev` for a Vulkan allocation.
+/* `dev` is a CUDA device ordinal (see hami_vk_physdev_index).
+ *
+ * Reserve `size` bytes on device `dev` for a Vulkan allocation.
  * Returns 1 when the allocation fits the pod budget and the usage
  * counter has been incremented; 0 when the request would exceed the
  * budget (caller must return VK_ERROR_OUT_OF_DEVICE_MEMORY). If the

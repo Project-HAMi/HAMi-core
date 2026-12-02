@@ -34,10 +34,13 @@ hami_instance_dispatch_t *hami_instance_lookup(VkInstance inst);
 hami_instance_dispatch_t *hami_instance_register(VkInstance inst, PFN_vkGetInstanceProcAddr gipa);
 void hami_instance_unregister(VkInstance inst);
 
-/* Helper for layer Enumerate hooks: returns the first registered instance
- * dispatch (suitable for forwarding NULL-pLayerName Enumerate* queries to
- * the next layer/ICD). NULL when no instance is registered yet. */
-hami_instance_dispatch_t *hami_instance_first(void);
+/* Copies the first registered instance dispatch for which `want` returns
+ * non-zero (any instance when `want` is NULL) into *out while holding the
+ * registry lock. Returns 0 when one was found, -1 otherwise. Callers use
+ * the copy, never a list node, so another thread may destroy that
+ * instance meanwhile. out->next is cleared. */
+int hami_instance_snapshot(int (*want)(const hami_instance_dispatch_t *),
+                           hami_instance_dispatch_t *out);
 
 hami_device_dispatch_t *hami_device_lookup(VkDevice dev);
 hami_device_dispatch_t *hami_device_register(VkDevice dev, VkPhysicalDevice phys, PFN_vkGetDeviceProcAddr gdpa);

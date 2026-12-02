@@ -7,6 +7,7 @@
 #include <stdlib.h>
 
 #include "vulkan/dispatch.h"
+#include "include/hami_core_export.h"
 
 static int hami_vk_trace_enabled_local(void) {
     static int cached = -1;
@@ -78,17 +79,23 @@ static int is_zero_uuid(const uint8_t u[16]) {
     return 1;
 }
 
+/* Outcomes of one resolution attempt. A device that is simply not there is
+ * cached; anything that may succeed on a later call (no instance yet, NVML
+ * not ready) is not, so the next allocation retries. */
+#define HAMI_VK_NO_MATCH  (-1)
+#define HAMI_VK_TRANSIENT (-2)
+
 static int nvml_index_for_uuid(const uint8_t vk_uuid[16]) {
     if (!g_nvml_initialized) {
         nvmlReturn_t r = nvmlInit_v2();
         HAMI_TRACE("nvmlInit_v2 -> %d", (int)r);
-        if (r != NVML_SUCCESS) return -1;
+        if (r != NVML_SUCCESS) return HAMI_VK_TRANSIENT;
         g_nvml_initialized = 1;
     }
     unsigned int count = 0;
     nvmlReturn_t rc = nvmlDeviceGetCount_v2(&count);
     HAMI_TRACE("nvmlDeviceGetCount_v2 -> rc=%d count=%u", (int)rc, count);
-    if (rc != NVML_SUCCESS) return -1;
+    if (rc != NVML_SUCCESS) return HAMI_VK_TRANSIENT;
     hami_log_uuid("vk_uuid (target)", vk_uuid);
 
     /* Fallback: if Vulkan returned a zero deviceUUID (observed on certain
@@ -104,17 +111,20 @@ static int nvml_index_for_uuid(const uint8_t vk_uuid[16]) {
         return 0;
     }
 
+    int transient = 0;
     for (unsigned int i = 0; i < count; i++) {
         nvmlDevice_t dev = NULL;
         nvmlReturn_t rh = nvmlDeviceGetHandleByIndex_v2(i, &dev);
         if (rh != NVML_SUCCESS) {
             HAMI_TRACE("nvmlDeviceGetHandleByIndex_v2[%u] -> rc=%d (skip)", i, (int)rh);
+            transient = 1;
             continue;
         }
         char uuid_str[96] = {0};
         nvmlReturn_t ru = nvmlDeviceGetUUID(dev, uuid_str, sizeof(uuid_str));
         if (ru != NVML_SUCCESS) {
             HAMI_TRACE("nvmlDeviceGetUUID[%u] -> rc=%d (skip)", i, (int)ru);
+            transient = 1;
             continue;
         }
         HAMI_TRACE("nvml[%u] uuid_str='%s'", i, uuid_str);
@@ -129,74 +139,88 @@ static int nvml_index_for_uuid(const uint8_t vk_uuid[16]) {
             return (int)i;
         }
     }
-    HAMI_TRACE("nvml_index_for_uuid: NO MATCH -> -1");
-    return -1;
+    HAMI_TRACE("nvml_index_for_uuid: NO MATCH (transient=%d)", transient);
+    return transient ? HAMI_VK_TRANSIENT : HAMI_VK_NO_MATCH;
 }
 
-/* Defined in dispatch.c (non-static, exported to sibling TUs). */
-extern hami_instance_dispatch_t *g_inst_head;
+static int has_next_gipa(const hami_instance_dispatch_t *d) {
+    return d->next_gipa != NULL;
+}
 
 static int resolve_via_vulkan_props(VkPhysicalDevice p, uint8_t out_uuid[16]) {
-    /* Walk registered instance dispatches and use whichever next-layer
-     * GetPhysicalDeviceProperties2 is available to read the deviceUUID. */
-    int n = 0;
-    for (hami_instance_dispatch_t *it = g_inst_head; it; it = it->next) {
-        n++;
-        if (!it->next_gipa) {
-            HAMI_TRACE("resolve_via_vulkan_props inst[%d] NO next_gipa (skip)", n);
-            continue;
-        }
-        PFN_vkGetPhysicalDeviceProperties2 get2 =
-            (PFN_vkGetPhysicalDeviceProperties2)
-                it->next_gipa(it->handle, "vkGetPhysicalDeviceProperties2");
-        if (!get2) {
-            get2 = (PFN_vkGetPhysicalDeviceProperties2)
-                it->next_gipa(it->handle, "vkGetPhysicalDeviceProperties2KHR");
-        }
-        if (!get2) {
-            HAMI_TRACE("resolve_via_vulkan_props inst[%d] NO get2 (skip)", n);
-            continue;
-        }
-        VkPhysicalDeviceIDProperties id = {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
-            .pNext = NULL,
-        };
-        VkPhysicalDeviceProperties2 props = {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-            .pNext = &id,
-        };
-        get2(p, &props);
-        memcpy(out_uuid, id.deviceUUID, 16);
-        HAMI_TRACE("resolve_via_vulkan_props inst[%d] OK", n);
-        return 0;
+    /* Use a registered instance's next-layer GetPhysicalDeviceProperties2
+     * to read the deviceUUID. The dispatch is copied under the registry
+     * lock, so a concurrent vkDestroyInstance cannot free it under us. */
+    hami_instance_dispatch_t inst;
+    if (hami_instance_snapshot(has_next_gipa, &inst) != 0) {
+        HAMI_TRACE("resolve_via_vulkan_props: no instance registered");
+        return -1;
     }
-    HAMI_TRACE("resolve_via_vulkan_props walked %d insts, NO match", n);
-    return -1;
+    PFN_vkGetPhysicalDeviceProperties2 get2 =
+        (PFN_vkGetPhysicalDeviceProperties2)
+            inst.next_gipa(inst.handle, "vkGetPhysicalDeviceProperties2");
+    if (!get2) {
+        get2 = (PFN_vkGetPhysicalDeviceProperties2)
+            inst.next_gipa(inst.handle, "vkGetPhysicalDeviceProperties2KHR");
+    }
+    if (!get2) {
+        HAMI_TRACE("resolve_via_vulkan_props: no vkGetPhysicalDeviceProperties2");
+        return -1;
+    }
+    VkPhysicalDeviceIDProperties id = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+        .pNext = NULL,
+    };
+    VkPhysicalDeviceProperties2 props = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = &id,
+    };
+    get2(p, &props);
+    memcpy(out_uuid, id.deviceUUID, 16);
+    return 0;
+}
+
+/* Looks `p` up in the cache. Caller holds g_cache_lock. */
+static int cache_find(VkPhysicalDevice p, int *idx) {
+    for (int i = 0; i < g_cache_fill; i++) {
+        if (g_cache[i].handle == p) {
+            *idx = g_cache[i].index;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int resolve(VkPhysicalDevice p) {
+    uint8_t vk_uuid[16];
+    if (resolve_via_vulkan_props(p, vk_uuid) != 0) return HAMI_VK_TRANSIENT;
+    int nvml = nvml_index_for_uuid(vk_uuid);
+    if (nvml < 0) return nvml;
+    /* HAMi-core's limits and usage are indexed by CUDA ordinal. The two
+     * orders differ when CUDA_VISIBLE_DEVICES reorders or hides GPUs. */
+    int cuda = hami_core_nvml_to_cuda((unsigned int)nvml);
+    HAMI_TRACE("physdev_index nvml=%d -> cuda=%d", nvml, cuda);
+    /* An unmapped device may be an NVML error, so retry it next time. */
+    return cuda >= 0 ? cuda : HAMI_VK_TRANSIENT;
 }
 
 int hami_vk_physdev_index(VkPhysicalDevice p) {
+    int idx;
     pthread_mutex_lock(&g_cache_lock);
-    for (int i = 0; i < g_cache_fill; i++) {
-        if (g_cache[i].handle == p) {
-            int idx = g_cache[i].index;
-            pthread_mutex_unlock(&g_cache_lock);
-            HAMI_TRACE("physdev_index CACHE HIT physDev=%p -> idx=%d", (void *)p, idx);
-            return idx;
-        }
-    }
+    int hit = cache_find(p, &idx);
     pthread_mutex_unlock(&g_cache_lock);
+    if (hit) return idx;
 
-    uint8_t vk_uuid[16];
-    int idx = -1;
-    int rv = resolve_via_vulkan_props(p, vk_uuid);
-    HAMI_TRACE("physdev_index resolve_via_vulkan_props physDev=%p -> rc=%d", (void *)p, rv);
-    if (rv == 0) {
-        idx = nvml_index_for_uuid(vk_uuid);
-    }
-    HAMI_TRACE("physdev_index physDev=%p -> idx=%d", (void *)p, idx);
+    idx = resolve(p);
+    HAMI_TRACE("physdev_index physDev=%p -> %d", (void *)p, idx);
+    if (idx == HAMI_VK_TRANSIENT) return -1;
 
     pthread_mutex_lock(&g_cache_lock);
-    if (g_cache_fill < HAMI_VK_UUID_CACHE_SIZE) {
+    int cached;
+    if (cache_find(p, &cached)) {
+        /* Another thread resolved it first; keep one entry. */
+        idx = cached;
+    } else if (g_cache_fill < HAMI_VK_UUID_CACHE_SIZE) {
         g_cache[g_cache_fill].handle = p;
         g_cache[g_cache_fill].index = idx;
         g_cache_fill++;

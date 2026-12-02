@@ -22,7 +22,7 @@ void hami_budget_release(int dev, size_t size) { (void)dev; g_used -= size; }
 
 /* Throttle stub — hooks_submit.c references it, but this test does not
  * exercise the submit path. */
-void hami_vulkan_throttle(void) {}
+void hami_vulkan_throttle(int dev) { (void)dev; }
 
 /* Stub the NVML UUID resolver — always report device 0. */
 int hami_vk_physdev_index(VkPhysicalDevice p) { (void)p; return 0; }

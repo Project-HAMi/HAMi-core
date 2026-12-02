@@ -4,8 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-hami_instance_dispatch_t *g_inst_head = NULL;
-hami_device_dispatch_t   *g_dev_head  = NULL;
+static hami_instance_dispatch_t *g_inst_head = NULL;
+static hami_device_dispatch_t   *g_dev_head  = NULL;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void *resolve(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, const char *name) {
@@ -39,11 +39,20 @@ hami_instance_dispatch_t *hami_instance_register(VkInstance inst, PFN_vkGetInsta
     return d;
 }
 
-hami_instance_dispatch_t *hami_instance_first(void) {
+int hami_instance_snapshot(int (*want)(const hami_instance_dispatch_t *),
+                           hami_instance_dispatch_t *out) {
+    int found = -1;
     pthread_mutex_lock(&g_lock);
-    hami_instance_dispatch_t *p = g_inst_head;
+    for (hami_instance_dispatch_t *p = g_inst_head; p; p = p->next) {
+        if (want == NULL || want(p)) {
+            *out = *p;
+            out->next = NULL;
+            found = 0;
+            break;
+        }
+    }
     pthread_mutex_unlock(&g_lock);
-    return p;
+    return found;
 }
 
 hami_instance_dispatch_t *hami_instance_lookup(VkInstance inst) {
@@ -84,6 +93,10 @@ hami_device_dispatch_t *hami_device_register(VkDevice dev, VkPhysicalDevice phys
     d->QueueSubmit = (PFN_vkQueueSubmit)resolve_dev(gdpa, dev, "vkQueueSubmit");
 #if defined(VK_VERSION_1_3)
     d->QueueSubmit2 = (PFN_vkQueueSubmit2)resolve_dev(gdpa, dev, "vkQueueSubmit2");
+    if (!d->QueueSubmit2) {
+        /* Devices below 1.3 expose it only through VK_KHR_synchronization2. */
+        d->QueueSubmit2 = (PFN_vkQueueSubmit2)resolve_dev(gdpa, dev, "vkQueueSubmit2KHR");
+    }
 #endif
 
     pthread_mutex_lock(&g_lock);

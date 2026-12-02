@@ -49,23 +49,26 @@ static void clamp_heaps(VkPhysicalDevice p, uint32_t *count, VkMemoryHeap *heaps
     }
 }
 
+static int has_memprops(const hami_instance_dispatch_t *d) {
+    return d->GetPhysicalDeviceMemoryProperties != NULL;
+}
+
+static int has_memprops2(const hami_instance_dispatch_t *d) {
+    return d->GetPhysicalDeviceMemoryProperties2 != NULL;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hami_vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice p,
                                          VkPhysicalDeviceMemoryProperties *out) {
     HAMI_TRACE("hami_vkGetPhysicalDeviceMemoryProperties physDev=%p", (void *)p);
-    extern hami_instance_dispatch_t *g_inst_head;
-    int n = 0;
-    for (hami_instance_dispatch_t *it = g_inst_head; it; it = it->next) {
-        n++;
-        if (it->GetPhysicalDeviceMemoryProperties) {
-            it->GetPhysicalDeviceMemoryProperties(p, out);
-            clamp_heaps(p, &out->memoryHeapCount, out->memoryHeaps);
-            HAMI_TRACE("hami_vkGetPhysicalDeviceMemoryProperties: clamped via dispatch %d", n);
-            return;
-        }
+    hami_instance_dispatch_t d;
+    if (hami_instance_snapshot(has_memprops, &d) != 0) {
+        HAMI_TRACE("hami_vkGetPhysicalDeviceMemoryProperties: no instance dispatch"
+                   " -> out unmodified");
+        return;
     }
-    HAMI_TRACE("hami_vkGetPhysicalDeviceMemoryProperties: g_inst_head walked %d entries,"
-               " no match -> out unmodified", n);
+    d.GetPhysicalDeviceMemoryProperties(p, out);
+    clamp_heaps(p, &out->memoryHeapCount, out->memoryHeaps);
 }
 
 /* Make Carbonite/Kit's "X used / Y available" overlay reflect the pod's
@@ -128,18 +131,14 @@ static void clamp_budget_pnext(VkPhysicalDevice p,
 VKAPI_ATTR void VKAPI_CALL
 hami_vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice p,
                                           VkPhysicalDeviceMemoryProperties2 *out) {
-    extern hami_instance_dispatch_t *g_inst_head;
-    for (hami_instance_dispatch_t *it = g_inst_head; it; it = it->next) {
-        if (it->GetPhysicalDeviceMemoryProperties2) {
-            it->GetPhysicalDeviceMemoryProperties2(p, out);
-            clamp_heaps(p, &out->memoryProperties.memoryHeapCount,
-                        out->memoryProperties.memoryHeaps);
-            clamp_budget_pnext(p, out->memoryProperties.memoryHeaps,
-                               out->memoryProperties.memoryHeapCount,
-                               out->pNext);
-            return;
-        }
-    }
+    hami_instance_dispatch_t d;
+    if (hami_instance_snapshot(has_memprops2, &d) != 0) return;
+    d.GetPhysicalDeviceMemoryProperties2(p, out);
+    clamp_heaps(p, &out->memoryProperties.memoryHeapCount,
+                out->memoryProperties.memoryHeaps);
+    clamp_budget_pnext(p, out->memoryProperties.memoryHeaps,
+                       out->memoryProperties.memoryHeapCount,
+                       out->pNext);
 }
 
 void hami_vk_hook_instance(hami_instance_dispatch_t *d) { (void)d; }

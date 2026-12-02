@@ -40,6 +40,15 @@ void rate_limiter(int64_t grids, int64_t blocks) {
   CUdevice current_device;
   CUresult res = cuCtxGetDevice(&current_device);
   int device_id = (res == CUDA_SUCCESS) ? (int)current_device : 0;
+  rate_limiter_on_device(device_id, grids, blocks);
+}
+
+/* Same as rate_limiter, for a caller that knows the CUDA device and has no
+ * current context to read it from (the Vulkan queue-submit hook). */
+void rate_limiter_on_device(int device_id, int64_t grids, int64_t blocks) {
+  if (device_id < 0 || device_id >= CUDA_DEVICE_MAX_COUNT) {
+      return;
+  }
 
   int64_t before_cuda_cores = 0;
   int64_t after_cuda_cores = 0;
