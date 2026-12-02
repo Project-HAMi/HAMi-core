@@ -21,7 +21,7 @@ target_compile_options(${LIBVGPU} PUBLIC ${LIBRARY_COMPILE_FLAGS})
 target_link_libraries(${LIBVGPU} PUBLIC -lcuda -lnvidia-ml -lpthread)
 
 # libvgpu_vk.so: Vulkan implicit-layer code. Activated via
-# /etc/vulkan/implicit_layer.d/hami.json (see share/hami/hami.json).
+# /etc/vulkan/implicit_layer.d/hami.json (see etc/vulkan/implicit_layer.d/hami.json).
 # DT_NEEDED links libvgpu.so so the loader resolves the hami_core_*
 # wrappers when the Vulkan loader dlopen()s us.
 set(LIBVGPU_VK vgpu_vk)
