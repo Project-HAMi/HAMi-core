@@ -12,11 +12,22 @@ add_subdirectory(multiprocess)
 add_subdirectory(allocator)
 add_subdirectory(cuda)
 add_subdirectory(nvml)
+add_subdirectory(vulkan)
 
 set(LIBVGPU vgpu)
-add_library(${LIBVGPU} SHARED libvgpu.c dlsym_entry.S utils.c log_utils.c hostpid_broker.c hostpid_fallback_lock.c $<TARGET_OBJECTS:nvml_mod> $<TARGET_OBJECTS:cuda_mod> $<TARGET_OBJECTS:allocator_mod> $<TARGET_OBJECTS:multiprocess_mod>)
+# libvgpu.so: HAMi-core only. Vulkan layer code lives in libvgpu_vk.so.
+add_library(${LIBVGPU} SHARED libvgpu.c dlsym_entry.S utils.c log_utils.c hostpid_broker.c hostpid_fallback_lock.c hami_core_export.c $<TARGET_OBJECTS:nvml_mod> $<TARGET_OBJECTS:cuda_mod> $<TARGET_OBJECTS:allocator_mod> $<TARGET_OBJECTS:multiprocess_mod>)
 target_compile_options(${LIBVGPU} PUBLIC ${LIBRARY_COMPILE_FLAGS})
 target_link_libraries(${LIBVGPU} PUBLIC -lcuda -lnvidia-ml -lpthread)
+
+# libvgpu_vk.so: Vulkan implicit-layer code. Activated via
+# /etc/vulkan/implicit_layer.d/hami.json (see share/hami/hami.json).
+# DT_NEEDED links libvgpu.so so the loader resolves the hami_core_*
+# wrappers when the Vulkan loader dlopen()s us.
+set(LIBVGPU_VK vgpu_vk)
+add_library(${LIBVGPU_VK} SHARED $<TARGET_OBJECTS:vulkan_mod>)
+target_compile_options(${LIBVGPU_VK} PUBLIC ${LIBRARY_COMPILE_FLAGS})
+target_link_libraries(${LIBVGPU_VK} PUBLIC ${LIBVGPU} -lpthread)
 
 if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
 set(LIBVGPU_VERSION_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/libvgpu.map)
@@ -24,5 +35,6 @@ target_link_options(${LIBVGPU} PRIVATE -Wl,--version-script=${LIBVGPU_VERSION_SC
 set_property(TARGET ${LIBVGPU} APPEND PROPERTY LINK_DEPENDS ${LIBVGPU_VERSION_SCRIPT})
 add_custom_target(strip_symbol ALL
     COMMAND strip -x ${CMAKE_BINARY_DIR}/lib${LIBVGPU}.so
-    DEPENDS ${LIBVGPU})
+    COMMAND strip -x ${CMAKE_BINARY_DIR}/lib${LIBVGPU_VK}.so
+    DEPENDS ${LIBVGPU} ${LIBVGPU_VK})
 endif()

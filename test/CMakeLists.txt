@@ -19,6 +19,9 @@ add_library(broker_nvml_fixture SHARED ${BROKER_NVML_FIXTURE_SOURCE})
 set_target_properties(broker_nvml_fixture PROPERTIES
     OUTPUT_NAME "nvidia-ml" SOVERSION 1
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/broker_nvml_fixture")
+# Vulkan unit tests link against vulkan_mod (not CUDA) and have their own
+# build harness; exclude them from this CUDA-test glob.
+list(FILTER TEST_SCRIPTS EXCLUDE REGEX "/vulkan/")
 foreach(TEST_SCRIPT ${TEST_SCRIPTS}) 
     file(RELATIVE_PATH RELATIVE_TEST_PATH ${TEST_CPP_SOURCE_DIR} ${TEST_SCRIPT})
     get_filename_component(TEST_TARGET_DIR ${RELATIVE_TEST_PATH} DIRECTORY)

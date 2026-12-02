@@ -11,6 +11,8 @@
     vgpu_hostpid_found;
     cu[A-Z]*;
     nvml[A-Z]*;
+    /* HAMi-core contract consumed by libvgpu_vk.so (src/include/hami_core_export.h). */
+    hami_core_*;
   local:
     /* Allocator helpers, not CUDA driver API functions. */
     cuMemoryAllocate;
