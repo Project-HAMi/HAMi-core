@@ -24,6 +24,7 @@ static int hami_vk_trace_enabled_local(void) {
 } while (0)
 
 typedef struct mem_entry {
+    VkDevice device;
     VkDeviceMemory handle;
     size_t size;
     int dev_idx;
@@ -50,11 +51,17 @@ hami_vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pInfo,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
+    /* Allocate the tracking record first: once the driver has handed out
+     * memory, every allocation must be tracked so vkFreeMemory releases it. */
+    mem_entry_t *e = calloc(1, sizeof(*e));
+    if (!e) return VK_ERROR_OUT_OF_HOST_MEMORY;
+
     int idx = device_to_index(device);
     HAMI_TRACE("hami_vkAllocateMemory: device_to_index -> idx=%d", idx);
     if (idx >= 0 && !hami_budget_reserve(idx, pInfo->allocationSize)) {
         HAMI_TRACE("hami_vkAllocateMemory: budget reserve REJECTED idx=%d size=%" PRIu64,
                    idx, (uint64_t)pInfo->allocationSize);
+        free(e);
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     if (idx < 0) {
@@ -64,10 +71,11 @@ hami_vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pInfo,
     VkResult r = d->AllocateMemory(device, pInfo, pAlloc, pMem);
     if (r != VK_SUCCESS) {
         if (idx >= 0) hami_budget_release(idx, pInfo->allocationSize);
+        free(e);
         return r;
     }
 
-    mem_entry_t *e = calloc(1, sizeof(*e));
+    e->device = device;
     e->handle = *pMem;
     e->size   = pInfo->allocationSize;
     e->dev_idx = idx;
@@ -81,21 +89,27 @@ hami_vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pInfo,
 
 VKAPI_ATTR void VKAPI_CALL
 hami_vkFreeMemory(VkDevice device, VkDeviceMemory mem, const VkAllocationCallbacks *pAlloc) {
+    /* Detach the record before the driver frees the handle: right after
+     * FreeMemory another thread may get the same handle value back from
+     * vkAllocateMemory and insert its own record. Non-dispatchable handles
+     * are only unique per device, so match the device too. */
+    mem_entry_t *victim = NULL;
+    pthread_mutex_lock(&g_mem_lock);
+    mem_entry_t **pp = &g_mem_head;
+    while (*pp && ((*pp)->handle != mem || (*pp)->device != device)) pp = &(*pp)->next;
+    if (*pp) {
+        victim = *pp;
+        *pp = victim->next;
+    }
+    pthread_mutex_unlock(&g_mem_lock);
+
     hami_device_dispatch_t *d = hami_device_lookup(device);
     if (d && d->FreeMemory) d->FreeMemory(device, mem, pAlloc);
 
-    pthread_mutex_lock(&g_mem_lock);
-    mem_entry_t **pp = &g_mem_head;
-    while (*pp && (*pp)->handle != mem) pp = &(*pp)->next;
-    if (*pp) {
-        mem_entry_t *victim = *pp;
-        *pp = victim->next;
-        pthread_mutex_unlock(&g_mem_lock);
+    if (victim) {
         if (victim->dev_idx >= 0) hami_budget_release(victim->dev_idx, victim->size);
         free(victim);
-        return;
     }
-    pthread_mutex_unlock(&g_mem_lock);
 }
 
 void hami_vk_hook_device(hami_device_dispatch_t *d) { (void)d; }
