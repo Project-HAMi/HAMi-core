@@ -8,6 +8,10 @@ RUN dnf install -y cmake git && \
 
 RUN bash ./build.sh
 
-# Ship Vulkan implicit layer manifest so HAMI_VULKAN_ENABLE=1 activates the layer.
-RUN install -D -m 0644 /libvgpu/etc/vulkan/implicit_layer.d/hami.json \
+# Ship the Vulkan implicit layer where its manifest points, so
+# HAMI_VULKAN_ENABLE=1 activates it. libvgpu_vk.so finds libvgpu.so next to
+# it through its $ORIGIN runpath.
+RUN install -D -m 0755 /libvgpu/build/libvgpu.so /usr/local/vgpu/libvgpu.so && \
+    install -D -m 0755 /libvgpu/build/libvgpu_vk.so /usr/local/vgpu/libvgpu_vk.so && \
+    install -D -m 0644 /libvgpu/etc/vulkan/implicit_layer.d/hami.json \
         /etc/vulkan/implicit_layer.d/hami.json

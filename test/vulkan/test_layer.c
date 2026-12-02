@@ -7,7 +7,7 @@
 typedef VkResult (VKAPI_PTR *PFN_vkNegotiateLoaderLayerInterfaceVersion)(VkNegotiateLayerInterface*);
 
 int main(void) {
-    void *h = dlopen("./libvgpu.so", RTLD_NOW);
+    void *h = dlopen("./libvgpu_vk.so", RTLD_NOW);
     assert(h != NULL);
     PFN_vkNegotiateLoaderLayerInterfaceVersion fn =
         (PFN_vkNegotiateLoaderLayerInterfaceVersion)

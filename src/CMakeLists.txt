@@ -28,6 +28,9 @@ set(LIBVGPU_VK vgpu_vk)
 add_library(${LIBVGPU_VK} SHARED $<TARGET_OBJECTS:vulkan_mod>)
 target_compile_options(${LIBVGPU_VK} PUBLIC ${LIBRARY_COMPILE_FLAGS})
 target_link_libraries(${LIBVGPU_VK} PUBLIC ${LIBVGPU} -lpthread)
+# The Vulkan loader dlopen()s libvgpu_vk.so by the manifest's path; resolve
+# its libvgpu.so dependency from the same directory.
+set_target_properties(${LIBVGPU_VK} PROPERTIES BUILD_RPATH "\$ORIGIN")
 
 if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
 set(LIBVGPU_VERSION_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/libvgpu.map)
