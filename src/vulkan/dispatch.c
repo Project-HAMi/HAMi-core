@@ -87,6 +87,7 @@ static void *resolve_dev(PFN_vkGetDeviceProcAddr gdpa, VkDevice dev, const char 
 
 hami_device_dispatch_t *hami_device_register(VkDevice dev, VkPhysicalDevice phys, PFN_vkGetDeviceProcAddr gdpa) {
     hami_device_dispatch_t *d = calloc(1, sizeof(*d));
+    if (!d) return NULL;
     d->handle   = dev;
     d->physical = phys;
     d->next_gdpa = gdpa;

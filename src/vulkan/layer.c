@@ -92,6 +92,15 @@ hami_vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     }
 
     hami_instance_dispatch_t *d = hami_instance_register(*pInstance, next_gipa);
+    if (!d) {
+        /* Without a dispatch record the layer cannot forward calls for this
+         * instance, including its destruction, so undo the creation. */
+        PFN_vkDestroyInstance destroy =
+            (PFN_vkDestroyInstance)next_gipa(*pInstance, "vkDestroyInstance");
+        if (destroy) destroy(*pInstance, pAllocator);
+        *pInstance = VK_NULL_HANDLE;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     hami_vk_hook_instance(d);
     HAMI_TRACE("hami_vkCreateInstance: registered instance=%p dispatch=%p",
                (void *)*pInstance, (void *)d);
@@ -126,6 +135,13 @@ hami_vkCreateDevice(VkPhysicalDevice physicalDevice,
     if (r != VK_SUCCESS) return r;
 
     hami_device_dispatch_t *d = hami_device_register(*pDevice, physicalDevice, next_gdpa);
+    if (!d) {
+        PFN_vkDestroyDevice destroy =
+            (PFN_vkDestroyDevice)next_gdpa(*pDevice, "vkDestroyDevice");
+        if (destroy) destroy(*pDevice, pAllocator);
+        *pDevice = VK_NULL_HANDLE;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     hami_vk_hook_device(d);
     return VK_SUCCESS;
 }
