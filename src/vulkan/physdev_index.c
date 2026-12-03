@@ -10,12 +10,16 @@
 #include "include/hami_core_export.h"
 
 static int hami_vk_trace_enabled_local(void) {
+    /* Hooks run on many threads; read and fill the cache atomically so the
+     * first concurrent calls are not a data race. getenv() is idempotent. */
     static int cached = -1;
-    if (cached < 0) {
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
         const char *e = getenv("HAMI_VK_TRACE");
-        cached = (e && e[0] == '1') ? 1 : 0;
+        v = (e && e[0] == '1') ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
-    return cached;
+    return v;
 }
 #define HAMI_TRACE(fmt, ...) do {                                              \
     if (hami_vk_trace_enabled_local()) {                                        \
@@ -191,6 +195,21 @@ static int resolve_via_vulkan_props(VkPhysicalDevice p, uint8_t out_uuid[16], ui
         HAMI_TRACE("resolve_via_vulkan_props: owning instance not registered");
         return -1;
     }
+    /* Read the vendor with the Vulkan 1.0 query first. Another vendor's GPU
+     * or a software renderer needs no UUID, and some of them crash when
+     * Properties2 is called on an instance that did not enable it. */
+    PFN_vkGetPhysicalDeviceProperties get1 =
+        (PFN_vkGetPhysicalDeviceProperties)
+            inst.next_gipa(inst.handle, "vkGetPhysicalDeviceProperties");
+    if (!get1) {
+        HAMI_TRACE("resolve_via_vulkan_props: no vkGetPhysicalDeviceProperties");
+        return -1;
+    }
+    VkPhysicalDeviceProperties base;
+    get1(p, &base);
+    *vendor = base.vendorID;
+    if (base.vendorID != HAMI_VK_VENDOR_NVIDIA) return 0;
+
     PFN_vkGetPhysicalDeviceProperties2 get2 =
         (PFN_vkGetPhysicalDeviceProperties2)
             inst.next_gipa(inst.handle, "vkGetPhysicalDeviceProperties2");

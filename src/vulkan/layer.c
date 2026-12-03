@@ -11,12 +11,16 @@
  * because it's behind a runtime flag. */
 #define HAMI_VK_TRACE_ENV "HAMI_VK_TRACE"
 static int hami_vk_trace_enabled(void) {
+    /* Hooks run on many threads; read and fill the cache atomically so the
+     * first concurrent calls are not a data race. getenv() is idempotent. */
     static int cached = -1;
-    if (cached < 0) {
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
         const char *e = getenv(HAMI_VK_TRACE_ENV);
-        cached = (e && e[0] == '1') ? 1 : 0;
+        v = (e && e[0] == '1') ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
-    return cached;
+    return v;
 }
 #define HAMI_TRACE(fmt, ...) do {                                              \
     if (hami_vk_trace_enabled()) {                                              \
@@ -78,6 +82,21 @@ static VkLayerDeviceCreateInfo *find_dev_chain_info(const VkDeviceCreateInfo *pC
     return NULL;
 }
 
+#define HAMI_PROPS2_EXT "VK_KHR_get_physical_device_properties2"
+
+/* True for a Vulkan 1.0 instance that did not enable
+ * VK_KHR_get_physical_device_properties2 itself. */
+static int needs_props2_ext(const VkInstanceCreateInfo *ci) {
+    uint32_t api = (ci->pApplicationInfo && ci->pApplicationInfo->apiVersion)
+                       ? ci->pApplicationInfo->apiVersion
+                       : VK_API_VERSION_1_0;
+    if (api >= VK_API_VERSION_1_1) return 0;
+    for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
+        if (strcmp(ci->ppEnabledExtensionNames[i], HAMI_PROPS2_EXT) == 0) return 0;
+    }
+    return 1;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 hami_vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo,
                       const VkAllocationCallbacks *pAllocator,
@@ -102,9 +121,28 @@ hami_vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     PFN_vkCreateInstance next_create =
         (PFN_vkCreateInstance)next_gipa(VK_NULL_HANDLE, "vkCreateInstance");
     HAMI_TRACE("hami_vkCreateInstance: next_create=%p", (void *)next_create);
+    /* The device mapping (physdev_index.c) reads each GPU's deviceUUID with
+     * vkGetPhysicalDeviceProperties2. A Vulkan 1.0 instance may call it only
+     * with VK_KHR_get_physical_device_properties2 enabled, so enable that
+     * extension below the application when it did not. The loader implements
+     * it for every driver, and the application's own view does not change. */
+    VkInstanceCreateInfo ci = *pCreateInfo;
+    const char **exts = NULL;
+    if (needs_props2_ext(pCreateInfo)) {
+        uint32_t n = pCreateInfo->enabledExtensionCount;
+        exts = malloc((n + 1) * sizeof(*exts));
+        if (exts) {
+            for (uint32_t i = 0; i < n; i++) exts[i] = pCreateInfo->ppEnabledExtensionNames[i];
+            exts[n] = HAMI_PROPS2_EXT;
+            ci.enabledExtensionCount = n + 1;
+            ci.ppEnabledExtensionNames = exts;
+            HAMI_TRACE("hami_vkCreateInstance: Vulkan 1.0 instance, enabling " HAMI_PROPS2_EXT);
+        }
+    }
     t_pending_next_gipa = next_gipa;
-    VkResult r = next_create(pCreateInfo, pAllocator, pInstance);
+    VkResult r = next_create(&ci, pAllocator, pInstance);
     t_pending_next_gipa = NULL;
+    free(exts);
     if (r != VK_SUCCESS) {
         HAMI_TRACE("hami_vkCreateInstance: next_create failed r=%d", r);
         return r;
@@ -178,6 +216,12 @@ hami_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator) {
     if (d) d->DestroyDevice(device, pAllocator);
     hami_device_unregister(device);
 }
+
+/* Implemented in hooks_memory.c. */
+VKAPI_ATTR void VKAPI_CALL hami_vkGetPhysicalDeviceMemoryProperties(
+    VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*);
+VKAPI_ATTR void VKAPI_CALL hami_vkGetPhysicalDeviceMemoryProperties2(
+    VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2*);
 
 /* Vulkan layer name advertised in /etc/vulkan/implicit_layer.d/hami.json. */
 #define HAMI_LAYER_NAME "VK_LAYER_HAMI_vgpu"
@@ -275,6 +319,20 @@ hami_vkEnumerateDeviceLayerProperties(VkPhysicalDevice physicalDevice,
     }                                                                              \
 } while (0)
 
+/* Same hook function, matched against the KHR-suffixed alias. The
+ * `*2KHR` names are the original extension form (VK_KHR_get_physical_
+ * device_properties2) that many engines still query through
+ * vkGetInstanceProcAddr even though Vulkan 1.1 promoted them to core.
+ * Without this alias, the loader returns the next layer's pointer for
+ * the KHR name and our hook is bypassed — observed in Carbonite/Kit
+ * where vkGetPhysicalDeviceMemoryProperties2KHR was reading the
+ * unclamped 45 GiB heap and 32 GiB budget straight from the ICD. */
+#define HAMI_HOOK_KHR_ALIAS(name) do {                                             \
+    if (strcmp(pName, "vk" #name "KHR") == 0) {                                    \
+        return (PFN_vkVoidFunction)hami_vk##name;                                  \
+    }                                                                              \
+} while (0)
+
 PFN_vkVoidFunction VKAPI_CALL
 hami_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
     HAMI_TRACE("hami_vkGetInstanceProcAddr instance=%p name=%s", (void *)instance, pName);
@@ -284,6 +342,9 @@ hami_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
     HAMI_HOOK(DestroyDevice);
     HAMI_HOOK(GetDeviceProcAddr);
     HAMI_HOOK(GetInstanceProcAddr);
+    HAMI_HOOK(GetPhysicalDeviceMemoryProperties);
+    HAMI_HOOK(GetPhysicalDeviceMemoryProperties2);
+    HAMI_HOOK_KHR_ALIAS(GetPhysicalDeviceMemoryProperties2);
     /* Spec-required global entry points that the loader queries with
      * instance=NULL during layer initialization. Returning NULL here
      * caused libcarb.graphics-vulkan to SegFault while assembling the

@@ -664,3 +664,14 @@ target_link_libraries(test_vulkan_layer vulkan_headers -ldl)
 add_test(NAME vulkan_layer
     COMMAND test_vulkan_layer $<TARGET_FILE:vgpu_vk>)
 set_tests_properties(vulkan_layer PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
+
+# Links the production memory-properties hook and registry; budget and
+# device lookup are stubbed in the test, so it needs no GPU.
+add_executable(test_vulkan_memprops
+    ${TEST_CPP_SOURCE_DIR}/vulkan/test_memprops.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/vulkan/hooks_memory.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/vulkan/dispatch.c)
+target_include_directories(test_vulkan_memprops PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(test_vulkan_memprops vulkan_headers -lpthread)
+add_test(NAME vulkan_memprops COMMAND test_vulkan_memprops)
+set_tests_properties(vulkan_memprops PROPERTIES TIMEOUT 30)
