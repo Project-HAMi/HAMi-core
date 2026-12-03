@@ -26,7 +26,7 @@ add_library(${LIBVGPU_VK} SHARED $<TARGET_OBJECTS:vulkan_mod>)
 target_compile_options(${LIBVGPU_VK} PUBLIC ${LIBRARY_COMPILE_FLAGS})
 # Links libvgpu.so for the hami_core_* functions; the loader opens
 # libvgpu_vk.so by the manifest path, so look for libvgpu.so next to it.
-target_link_libraries(${LIBVGPU_VK} PUBLIC ${LIBVGPU} -lpthread)
+target_link_libraries(${LIBVGPU_VK} PUBLIC ${LIBVGPU} -lpthread -ldl)
 set_target_properties(${LIBVGPU_VK} PROPERTIES BUILD_RPATH "\$ORIGIN")
 
 if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug")

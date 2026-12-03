@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <time.h>
 #include <vulkan/vulkan.h>
 
 #include "../../src/vulkan/dispatch.h"
@@ -19,8 +20,11 @@
         }                                         \
     } while (0)
 
-/* Budget stub; the real one in src/vulkan/budget.c asks HAMi-core. */
+/* Budget stubs; the real ones in src/vulkan/budget.c ask HAMi-core. */
 size_t hami_budget_of(int dev) { (void)dev; return 1ull << 30; /* 1 GiB */ }
+/* The pod's other processes already use 256 MiB of the limit. */
+static uint64_t g_others = 256ull << 20;
+uint64_t hami_budget_used_by_others(int dev) { (void)dev; return g_others; }
 
 /* Stub the NVML UUID resolver — the real version calls into NVML/Vulkan
  * which aren't available in this unit test harness. Always report device 0. */
@@ -112,9 +116,17 @@ int main(void) {
     };
     hami_vkGetPhysicalDeviceMemoryProperties2((VkPhysicalDevice)&phys_a, &props2);
     CHECK(props2.memoryProperties.memoryHeaps[0].size == (1ull << 30), "heap clamped to 1 GiB (Properties2)");
-    CHECK(bud.heapBudget[0] == (1ull << 30), "heapBudget clamped to the reported heap size");
+    CHECK(bud.heapBudget[0] == (768ull << 20), "heapBudget is the limit minus what other processes use");
     CHECK(bud.heapUsage[0] == (512ull << 20), "heapUsage passed through unchanged");
-    printf("ok: heapBudget clamped to the 1 GiB heap, heapUsage unchanged\n");
+    printf("ok: heapBudget is 1 GiB limit minus 256 MiB used by others, heapUsage unchanged\n");
+
+    /* Other processes already use the whole limit: the budget must stay
+     * nonzero (VK_EXT_memory_budget), so a 1 MiB floor is reported. */
+    g_others = 2ull << 30;
+    hami_vkGetPhysicalDeviceMemoryProperties2((VkPhysicalDevice)&phys_a, &props2);
+    CHECK(bud.heapBudget[0] == (1ull << 20), "heapBudget keeps a nonzero 1 MiB floor when the limit is used up");
+    g_others = 256ull << 20;
+    printf("ok: heapBudget stays nonzero when other processes use the whole limit\n");
 
     hami_instance_unregister((VkInstance)&inst_b);
     pthread_t t;
@@ -124,15 +136,27 @@ int main(void) {
     for (int spin = 0; atomic_load(&g_churn_cycles) == 0 && spin < 5000; spin++) usleep(1000);
     CHECK(atomic_load(&g_churn_cycles) > 0, "churn thread started within 5 s");
     int churn_before = atomic_load(&g_churn_cycles);
-    for (int i = 0; i < 200000; i++) {
+    /* Keep querying until B has been churned at least a few times while A is
+     * queried, with a deadline, so a busy CI runner cannot make this flaky. */
+    struct timespec t0, now;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int calls_before = __atomic_load_n(&g_calls_a, __ATOMIC_RELAXED);
+    long queries = 0;
+    for (int i = 0;; i++) {
         hami_vkGetPhysicalDeviceMemoryProperties((VkPhysicalDevice)&phys_a, &props);
+        queries++;
         CHECK(props.memoryHeaps[0].size == (1ull << 30), "heap stays clamped during churn");
+        if (i >= 200000 && atomic_load(&g_churn_cycles) - churn_before >= 100) break;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        CHECK(now.tv_sec - t0.tv_sec < 20, "churn made progress within 20 s");
     }
     int churn_during = atomic_load(&g_churn_cycles) - churn_before;
     atomic_store(&g_stop, 1);
     pthread_join(t, NULL);
     CHECK(churn_during > 0, "instance B was created and destroyed while A was queried");
-    CHECK(g_calls_a == 200001 && g_calls_b == 0, "all queries stay on instance A");
+    CHECK(g_calls_b == 0, "no query went to instance B");
+    CHECK(__atomic_load_n(&g_calls_a, __ATOMIC_RELAXED) - calls_before == queries,
+          "every query reached instance A once");
     printf("ok: queries stay on instance A while B is created and destroyed\n");
     return 0;
 }

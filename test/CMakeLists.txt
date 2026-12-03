@@ -675,3 +675,14 @@ target_include_directories(test_vulkan_memprops PRIVATE ${CMAKE_CURRENT_SOURCE_D
 target_link_libraries(test_vulkan_memprops vulkan_headers -lpthread)
 add_test(NAME vulkan_memprops COMMAND test_vulkan_memprops)
 set_tests_properties(vulkan_memprops PROPERTIES TIMEOUT 30)
+
+# Links the production allocation hook and registry; budget and device
+# lookup are stubbed in the test, so it needs no GPU.
+add_executable(test_vulkan_alloc
+    ${TEST_CPP_SOURCE_DIR}/vulkan/test_alloc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/vulkan/hooks_alloc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/vulkan/dispatch.c)
+target_include_directories(test_vulkan_alloc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(test_vulkan_alloc vulkan_headers -lpthread -ldl)
+add_test(NAME vulkan_alloc COMMAND test_vulkan_alloc)
+set_tests_properties(vulkan_alloc PROPERTIES TIMEOUT 10)

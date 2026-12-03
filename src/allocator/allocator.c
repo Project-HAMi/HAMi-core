@@ -81,9 +81,23 @@ static int reserve_device_memory_impl(CUdevice dev, size_t size) {
 }
 
 /** Refresh graph backing before atomically reserving ordinary device quota. */
+/* Set by the Vulkan layer: releases charges that are no longer held (an
+ * exported fd the application has closed), so a reservation can succeed
+ * without another Vulkan call in this process. */
+static void (*g_reclaim_hook)(void) = NULL;
+
+void allocator_set_reclaim_hook(void (*hook)(void)) {
+    __atomic_store_n(&g_reclaim_hook, hook, __ATOMIC_RELEASE);
+}
+
 int reserve_device_memory(CUdevice dev, size_t size) {
     graph_reclaim(0);
     int ret = reserve_device_memory_impl(dev, size);
+    void (*hook)(void) = __atomic_load_n(&g_reclaim_hook, __ATOMIC_ACQUIRE);
+    if (ret != CUDA_SUCCESS && hook) {
+        hook();
+        ret = reserve_device_memory_impl(dev, size);
+    }
     if (ret != CUDA_SUCCESS) {
         unsigned int trim_mask = graph_trim_mask(dev, size);
         if (trim_mask != 0) graph_reclaim(trim_mask);
