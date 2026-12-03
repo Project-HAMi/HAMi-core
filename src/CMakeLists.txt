@@ -9,6 +9,7 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 #set(CUDA_FILES libcuda_hook.c libcuda_context.c libcuda_device.c libcuda_stream.c libcuda_memory.c)
 
 add_subdirectory(multiprocess)
+add_subdirectory(vulkan)
 add_subdirectory(allocator)
 add_subdirectory(cuda)
 add_subdirectory(nvml)
@@ -18,11 +19,19 @@ add_library(${LIBVGPU} SHARED libvgpu.c dlsym_entry.S utils.c log_utils.c hostpi
 target_compile_options(${LIBVGPU} PUBLIC ${LIBRARY_COMPILE_FLAGS})
 target_link_libraries(${LIBVGPU} PUBLIC -lcuda -lnvidia-ml -lpthread)
 
+# libvgpu_vk.so: the Vulkan implicit layer. The loader opens it through
+# etc/vulkan/implicit_layer.d/hami.json only when HAMI_VULKAN_ENABLE=1.
+set(LIBVGPU_VK vgpu_vk)
+add_library(${LIBVGPU_VK} SHARED $<TARGET_OBJECTS:vulkan_mod>)
+target_compile_options(${LIBVGPU_VK} PUBLIC ${LIBRARY_COMPILE_FLAGS})
+target_link_libraries(${LIBVGPU_VK} PUBLIC -lpthread)
+
 if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
 set(LIBVGPU_VERSION_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/libvgpu.map)
 target_link_options(${LIBVGPU} PRIVATE -Wl,--version-script=${LIBVGPU_VERSION_SCRIPT})
 set_property(TARGET ${LIBVGPU} APPEND PROPERTY LINK_DEPENDS ${LIBVGPU_VERSION_SCRIPT})
 add_custom_target(strip_symbol ALL
     COMMAND strip -x ${CMAKE_BINARY_DIR}/lib${LIBVGPU}.so
-    DEPENDS ${LIBVGPU})
+    COMMAND strip -x ${CMAKE_BINARY_DIR}/lib${LIBVGPU_VK}.so
+    DEPENDS ${LIBVGPU} ${LIBVGPU_VK})
 endif()
