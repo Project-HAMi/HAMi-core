@@ -26,6 +26,19 @@ static int hami_vk_trace_enabled_local(void) {
 
 #include "include/hami_core_export.h"
 
+int hami_budget_reserve(int dev, size_t size) {
+    /* One locked check-and-add, the same path cuMemAlloc takes, so two
+     * concurrent allocations cannot both pass the limit. An unlimited
+     * device (limit 0) still gets its usage counted for the monitor. */
+    int rc = hami_core_reserve_memory(dev, size);
+    HAMI_TRACE("budget_reserve dev=%d size=%zu -> %s", dev, size, rc == 0 ? "OK" : "REJECTED");
+    return rc == 0;
+}
+
+void hami_budget_release(int dev, size_t size) {
+    hami_core_release_memory(dev, size);
+}
+
 size_t hami_budget_of(int dev) {
     uint64_t v = hami_core_get_memory_limit(dev);
     HAMI_TRACE("budget_of dev=%d -> limit=%" PRIu64, dev, (uint64_t)v);

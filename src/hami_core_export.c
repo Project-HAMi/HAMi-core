@@ -9,6 +9,7 @@
 
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
+#include "allocator/allocator.h"
 #include "multiprocess/multiprocess_memory_limit.h"
 
 #define HAMI_EXPORT __attribute__((visibility("default")))
@@ -68,6 +69,38 @@ HAMI_EXPORT int hami_core_init(void) {
     }
     pthread_cleanup_pop(1);  /* unlocks g_core_lock */
     return core_state_result(__atomic_load_n(&g_core_ready, __ATOMIC_ACQUIRE));
+}
+
+HAMI_EXPORT int hami_core_reserve_memory(int dev, size_t size) {
+    hami_core_init();
+    return reserve_device_memory((CUdevice)dev, size);
+}
+
+HAMI_EXPORT void hami_core_release_memory(int dev, size_t size) {
+    release_device_memory((CUdevice)dev, size);
+}
+
+HAMI_EXPORT void hami_core_get_memory_usage(int dev, uint64_t *pod_total,
+                                           uint64_t *self_total) {
+    hami_core_init();
+    /* Same device index the cuMemGetInfo hook uses for the pod total. */
+    *pod_total = get_current_device_memory_usage(cuda_to_nvml_map((unsigned int)dev));
+    uint64_t self = 0;
+    /* A process that has charged nothing yet has no slot; its usage is 0. */
+    if (get_self_device_memory_usage(dev, &self) != 0) self = 0;
+    *self_total = self;
+}
+
+HAMI_EXPORT void hami_core_set_reclaim_hook(void (*hook)(void)) {
+    allocator_set_reclaim_hook(hook);
+}
+
+HAMI_EXPORT void hami_core_memory_op_enter(void) {
+    memory_op_enter();
+}
+
+HAMI_EXPORT void hami_core_memory_op_leave(void) {
+    memory_op_leave();
 }
 
 HAMI_EXPORT uint64_t hami_core_get_memory_limit(int dev) {

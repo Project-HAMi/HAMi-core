@@ -505,7 +505,9 @@ size_t get_gpu_memory_usage(const int dev) {
     return sum_gpu_memory_usage(dev, 0, NULL);
 }
 
-int get_self_device_memory_snapshot(int cudadev, int32_t *hostpid, uint64_t *used_total) {
+/* Reads this process's slot: its host PID (0 when not known yet) and the
+ * bytes it has charged on CUDA device `cudadev`. Returns 0 on success. */
+static int read_self_device_slot(int cudadev, int32_t *hostpid, uint64_t *used_total) {
     if (hostpid == NULL || used_total == NULL) {
         return -1;
     }
@@ -549,12 +551,29 @@ int get_self_device_memory_snapshot(int cudadev, int32_t *hostpid, uint64_t *use
     } while (seq1 != seq2);
     unlock_shrreg();
 
-    if (hpid <= 0) {
+    *hostpid = hpid;
+    *used_total = total;
+    return 0;
+}
+
+int get_self_device_memory_snapshot(int cudadev, int32_t *hostpid, uint64_t *used_total) {
+    if (hostpid == NULL || used_total == NULL) {
+        return -1;
+    }
+    int32_t hpid = 0;
+    uint64_t total = 0;
+    if (read_self_device_slot(cudadev, &hpid, &total) != 0 || hpid <= 0) {
         return -1;
     }
     *hostpid = hpid;
     *used_total = total;
     return 0;
+}
+
+int get_self_device_memory_usage(int cudadev, uint64_t *used_total) {
+    int32_t hpid = 0;
+    if (used_total == NULL) return -1;
+    return read_self_device_slot(cudadev, &hpid, used_total);
 }
 
 // Lock-free memory monitor update

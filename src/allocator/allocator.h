@@ -97,6 +97,8 @@ CUresult reserve_module_memory(CUdevice dev, size_t size);
 void release_module_memory(CUdevice dev, size_t size);
 void memory_op_enter(void);
 void memory_op_leave(void);
+/* Called by reserve_device_memory() after a failed check, before retrying. */
+void allocator_set_reclaim_hook(void (*hook)(void));
 void memory_sampling_enter(void);
 void memory_sampling_leave(void);
 void module_graph_enter(void);
