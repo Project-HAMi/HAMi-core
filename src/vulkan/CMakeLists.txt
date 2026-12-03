@@ -22,6 +22,8 @@ endif()
 add_library(vulkan_mod OBJECT
     layer.c
     dispatch.c
+    hooks_memory.c
+    budget.c
     physdev_index.c
 )
 

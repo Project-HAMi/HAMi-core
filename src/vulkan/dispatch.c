@@ -23,6 +23,17 @@ hami_instance_dispatch_t *hami_instance_register(VkInstance inst, PFN_vkGetInsta
     d->next_gipa = gipa;
     d->DestroyInstance =
         (PFN_vkDestroyInstance)resolve(gipa, inst, "vkDestroyInstance");
+    d->GetPhysicalDeviceMemoryProperties =
+        (PFN_vkGetPhysicalDeviceMemoryProperties)resolve(gipa, inst, "vkGetPhysicalDeviceMemoryProperties");
+    d->GetPhysicalDeviceMemoryProperties2 =
+        (PFN_vkGetPhysicalDeviceMemoryProperties2)resolve(gipa, inst, "vkGetPhysicalDeviceMemoryProperties2");
+    if (!d->GetPhysicalDeviceMemoryProperties2) {
+        /* A Vulkan 1.0 instance that enables
+         * VK_KHR_get_physical_device_properties2 may expose only the KHR
+         * name; the hook serves both names. */
+        d->GetPhysicalDeviceMemoryProperties2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)
+            resolve(gipa, inst, "vkGetPhysicalDeviceMemoryProperties2KHR");
+    }
     d->EnumerateDeviceExtensionProperties =
         (PFN_vkEnumerateDeviceExtensionProperties)resolve(gipa, inst, "vkEnumerateDeviceExtensionProperties");
     d->EnumerateDeviceLayerProperties =

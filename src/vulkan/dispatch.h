@@ -17,6 +17,8 @@ typedef struct hami_instance_dispatch {
     void *key;  /* hami_dispatch_key(handle) */
     PFN_vkGetInstanceProcAddr next_gipa;
     PFN_vkDestroyInstance DestroyInstance;
+    PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
+    PFN_vkGetPhysicalDeviceMemoryProperties2 GetPhysicalDeviceMemoryProperties2;
     PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties;
     PFN_vkEnumerateDeviceLayerProperties EnumerateDeviceLayerProperties;
     struct hami_instance_dispatch *next;
