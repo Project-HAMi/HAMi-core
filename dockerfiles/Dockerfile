@@ -7,3 +7,8 @@ RUN dnf install -y cmake git && \
     dnf clean all
 
 RUN bash ./build.sh
+
+# Install the Vulkan layer where its manifest points.
+RUN install -D -m 0755 /libvgpu/build/libvgpu_vk.so /usr/local/vgpu/libvgpu_vk.so && \
+    install -D -m 0644 /libvgpu/etc/vulkan/implicit_layer.d/hami.json \
+        /etc/vulkan/implicit_layer.d/hami.json
