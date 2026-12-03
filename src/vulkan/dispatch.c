@@ -71,7 +71,8 @@ hami_instance_dispatch_t *hami_instance_lookup(VkInstance inst) {
     return p;
 }
 
-void hami_instance_unregister(VkInstance inst) {
+int hami_instance_unregister(VkInstance inst) {
+    int left = 0;
     pthread_mutex_lock(&g_lock);
     hami_instance_dispatch_t **pp = &g_inst_head;
     while (*pp && (*pp)->handle != inst) pp = &(*pp)->next;
@@ -80,7 +81,9 @@ void hami_instance_unregister(VkInstance inst) {
         *pp = victim->next;
         free(victim);
     }
+    for (hami_instance_dispatch_t *p = g_inst_head; p; p = p->next) left++;
     pthread_mutex_unlock(&g_lock);
+    return left;
 }
 
 static void *resolve_dev(PFN_vkGetDeviceProcAddr gdpa, VkDevice dev, const char *name) {
@@ -90,12 +93,19 @@ static void *resolve_dev(PFN_vkGetDeviceProcAddr gdpa, VkDevice dev, const char 
     return (void *)gdpa(dev, name);
 }
 
-hami_device_dispatch_t *hami_device_register(VkDevice dev, PFN_vkGetDeviceProcAddr gdpa) {
+hami_device_dispatch_t *hami_device_register(VkDevice dev, VkPhysicalDevice phys, PFN_vkGetDeviceProcAddr gdpa) {
     hami_device_dispatch_t *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
     d->handle = dev;
+    d->physical = phys;
+    d->group_count = 1;
+    d->group[0] = phys;
+    d->vram_type_mask = ~0u;  /* charge every type until CreateDevice narrows it */
     d->next_gdpa = gdpa;
     d->DestroyDevice = (PFN_vkDestroyDevice)resolve_dev(gdpa, dev, "vkDestroyDevice");
+    d->AllocateMemory = (PFN_vkAllocateMemory)resolve_dev(gdpa, dev, "vkAllocateMemory");
+    d->FreeMemory = (PFN_vkFreeMemory)resolve_dev(gdpa, dev, "vkFreeMemory");
+    d->GetMemoryFdKHR = (PFN_vkGetMemoryFdKHR)resolve_dev(gdpa, dev, "vkGetMemoryFdKHR");
 
     pthread_mutex_lock(&g_lock);
     d->next = g_dev_head;

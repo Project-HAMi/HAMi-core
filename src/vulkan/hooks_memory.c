@@ -70,31 +70,46 @@ hami_vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice p,
     clamp_heaps(p, &out->memoryHeapCount, out->memoryHeaps);
 }
 
-/* Keeps each heapBudget within the heap size reported for it, as
- * VK_EXT_memory_budget requires. clamp_heaps() has already lowered the
- * device-local heaps to the pod limit, so a budget the ICD computed for the
- * whole GPU would otherwise exceed the reported heap. heapUsage is this
- * process's real usage and is left unchanged. Heaps clamp_heaps() did not
- * touch keep the ICD's consistent values. */
-static void clamp_budget_pnext(const VkMemoryHeap *heaps,
+/* Reports the memory budget of a limited device as what this process can
+ * still use under the pod limit: the limit minus what the pod's other
+ * processes already use, and never more than the ICD's own budget.
+ * heapUsage is this process's real usage and is left unchanged. Every
+ * heapBudget also stays within the heap size reported for it, as
+ * VK_EXT_memory_budget requires. */
+static void clamp_budget_pnext(VkPhysicalDevice p,
+                               const VkMemoryHeap *heaps,
                                uint32_t heap_count,
                                void *pnext_chain) {
     VkBaseOutStructure *cur = (VkBaseOutStructure *)pnext_chain;
-    while (cur) {
-        if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
-            VkPhysicalDeviceMemoryBudgetPropertiesEXT *bud =
-                (VkPhysicalDeviceMemoryBudgetPropertiesEXT *)cur;
-            for (uint32_t i = 0; i < heap_count && i < VK_MAX_MEMORY_HEAPS; ++i) {
-                if (bud->heapBudget[i] > heaps[i].size) {
-                    HAMI_TRACE("clamp_budget_pnext[%u] heapBudget %" PRIu64 " -> %" PRIu64,
-                               (unsigned)i, (uint64_t)bud->heapBudget[i],
-                               (uint64_t)heaps[i].size);
-                    bud->heapBudget[i] = heaps[i].size;
-                }
-            }
-            break;
-        }
+    while (cur && cur->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
         cur = (VkBaseOutStructure *)cur->pNext;
+    }
+    if (!cur) return;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT *bud =
+        (VkPhysicalDeviceMemoryBudgetPropertiesEXT *)cur;
+
+    int dev = hami_vk_physdev_index(p);
+    size_t limit = dev >= 0 ? hami_budget_of(dev) : 0;
+    VkDeviceSize pod_budget = 0;
+    if (limit > 0) {
+        uint64_t others = hami_budget_used_by_others(dev);
+        pod_budget = others < limit ? (VkDeviceSize)(limit - others) : 0;
+    }
+    for (uint32_t i = 0; i < heap_count && i < VK_MAX_MEMORY_HEAPS; ++i) {
+        VkDeviceSize b = bud->heapBudget[i];
+        if (limit > 0 && (heaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && b > pod_budget) {
+            b = pod_budget;
+        }
+        if (b > heaps[i].size) b = heaps[i].size;
+        /* VK_EXT_memory_budget requires a nonzero budget for every heap.
+         * When other processes already use the whole limit, report a small
+         * floor; allocations are still refused by the reservation path. */
+        if (b == 0) b = heaps[i].size < (1ull << 20) ? heaps[i].size : (1ull << 20);
+        if (b != bud->heapBudget[i]) {
+            HAMI_TRACE("clamp_budget_pnext[%u] heapBudget %" PRIu64 " -> %" PRIu64,
+                       (unsigned)i, (uint64_t)bud->heapBudget[i], (uint64_t)b);
+            bud->heapBudget[i] = b;
+        }
     }
 }
 
@@ -106,7 +121,7 @@ hami_vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice p,
     d.GetPhysicalDeviceMemoryProperties2(p, out);
     clamp_heaps(p, &out->memoryProperties.memoryHeapCount,
                 out->memoryProperties.memoryHeaps);
-    clamp_budget_pnext(out->memoryProperties.memoryHeaps,
+    clamp_budget_pnext(p, out->memoryProperties.memoryHeaps,
                        out->memoryProperties.memoryHeapCount,
                        out->pNext);
 }

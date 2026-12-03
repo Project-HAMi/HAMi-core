@@ -23,6 +23,7 @@ add_library(vulkan_mod OBJECT
     layer.c
     dispatch.c
     hooks_memory.c
+    hooks_alloc.c
     budget.c
     physdev_index.c
 )

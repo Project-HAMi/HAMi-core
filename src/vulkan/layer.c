@@ -1,5 +1,6 @@
 #include "vulkan/layer.h"
 
+#include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -84,17 +85,55 @@ static VkLayerDeviceCreateInfo *find_dev_chain_info(const VkDeviceCreateInfo *pC
 
 #define HAMI_PROPS2_EXT "VK_KHR_get_physical_device_properties2"
 
-/* True for a Vulkan 1.0 instance that did not enable
- * VK_KHR_get_physical_device_properties2 itself. */
-static int needs_props2_ext(const VkInstanceCreateInfo *ci) {
+#define HAMI_EXTMEM_CAPS_EXT "VK_KHR_external_memory_capabilities"
+
+static int is_vulkan_1_0(const VkInstanceCreateInfo *ci) {
     uint32_t api = (ci->pApplicationInfo && ci->pApplicationInfo->apiVersion)
                        ? ci->pApplicationInfo->apiVersion
                        : VK_API_VERSION_1_0;
-    if (api >= VK_API_VERSION_1_1) return 0;
+    return api < VK_API_VERSION_1_1;
+}
+
+static int ext_enabled(const VkInstanceCreateInfo *ci, const char *name) {
     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
-        if (strcmp(ci->ppEnabledExtensionNames[i], HAMI_PROPS2_EXT) == 0) return 0;
+        if (strcmp(ci->ppEnabledExtensionNames[i], name) == 0) return 1;
     }
-    return 1;
+    return 0;
+}
+
+/* Whether the layers and drivers below advertise instance extension `name`.
+ * Enabling one they do not advertise would make instance creation fail. */
+static int ext_available(PFN_vkGetInstanceProcAddr next_gipa, const char *name) {
+    /* Ask the loader the application uses: it lists the extensions of every
+     * driver and implicit layer. The next element is only a fallback, since
+     * inside vkCreateInstance it may return nothing for a null instance, or
+     * a layer's own enumerator that rejects a null layer name. If neither
+     * works, the extension is not enabled. */
+    PFN_vkEnumerateInstanceExtensionProperties enumerate =
+        (PFN_vkEnumerateInstanceExtensionProperties)dlsym(
+            RTLD_DEFAULT, "vkEnumerateInstanceExtensionProperties");
+    if (!enumerate) {
+        enumerate = (PFN_vkEnumerateInstanceExtensionProperties)next_gipa(
+            VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
+    }
+    /* The list can grow between the count and the fill (VK_INCOMPLETE);
+     * count again a few times rather than miss the extension. */
+    int found = 0;
+    for (int attempt = 0; enumerate && attempt < 3 && !found; attempt++) {
+        uint32_t n = 0;
+        VkResult rc = enumerate(NULL, &n, NULL);
+        HAMI_TRACE("ext_available(%s): enumerate=%p rc=%d count=%u", name, (void *)enumerate, rc, n);
+        if (rc != VK_SUCCESS || n == 0) return 0;
+        VkExtensionProperties *props = malloc(n * sizeof(*props));
+        if (!props) return 0;
+        VkResult r = enumerate(NULL, &n, props);
+        for (uint32_t i = 0; (r == VK_SUCCESS || r == VK_INCOMPLETE) && i < n && !found; i++) {
+            found = strcmp(props[i].extensionName, name) == 0;
+        }
+        free(props);
+        if (r != VK_INCOMPLETE) break;
+    }
+    return found;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -122,21 +161,35 @@ hami_vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo,
         (PFN_vkCreateInstance)next_gipa(VK_NULL_HANDLE, "vkCreateInstance");
     HAMI_TRACE("hami_vkCreateInstance: next_create=%p", (void *)next_create);
     /* The device mapping (physdev_index.c) reads each GPU's deviceUUID with
-     * vkGetPhysicalDeviceProperties2. A Vulkan 1.0 instance may call it only
-     * with VK_KHR_get_physical_device_properties2 enabled, so enable that
-     * extension below the application when it did not. The loader implements
-     * it for every driver, and the application's own view does not change. */
+     * vkGetPhysicalDeviceProperties2 and VkPhysicalDeviceIDProperties. On a
+     * Vulkan 1.0 instance those are valid only with
+     * VK_KHR_get_physical_device_properties2 and
+     * VK_KHR_external_memory_capabilities, so enable whichever of them the
+     * application did not, below the application; the second one only when
+     * it is advertised. The loader implements the first for every driver,
+     * and the application's own view does not change. */
     VkInstanceCreateInfo ci = *pCreateInfo;
+    const char *extra[2];
+    uint32_t n_extra = 0;
+    if (is_vulkan_1_0(pCreateInfo)) {
+        if (!ext_enabled(pCreateInfo, HAMI_PROPS2_EXT)) extra[n_extra++] = HAMI_PROPS2_EXT;
+        if (!ext_enabled(pCreateInfo, HAMI_EXTMEM_CAPS_EXT) &&
+            ext_available(next_gipa, HAMI_EXTMEM_CAPS_EXT)) {
+            extra[n_extra++] = HAMI_EXTMEM_CAPS_EXT;
+        }
+    }
     const char **exts = NULL;
-    if (needs_props2_ext(pCreateInfo)) {
+    if (n_extra > 0) {
         uint32_t n = pCreateInfo->enabledExtensionCount;
-        exts = malloc((n + 1) * sizeof(*exts));
+        exts = malloc((n + n_extra) * sizeof(*exts));
         if (exts) {
             for (uint32_t i = 0; i < n; i++) exts[i] = pCreateInfo->ppEnabledExtensionNames[i];
-            exts[n] = HAMI_PROPS2_EXT;
-            ci.enabledExtensionCount = n + 1;
+            for (uint32_t i = 0; i < n_extra; i++) {
+                exts[n + i] = extra[i];
+                HAMI_TRACE("hami_vkCreateInstance: Vulkan 1.0 instance, enabling %s", extra[i]);
+            }
+            ci.enabledExtensionCount = n + n_extra;
             ci.ppEnabledExtensionNames = exts;
-            HAMI_TRACE("hami_vkCreateInstance: Vulkan 1.0 instance, enabling " HAMI_PROPS2_EXT);
         }
     }
     t_pending_next_gipa = next_gipa;
@@ -163,11 +216,14 @@ hami_vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     return VK_SUCCESS;
 }
 
+/* Implemented in hooks_alloc.c. */
+void hami_vk_prune_closed_exports(void);
+
 static VKAPI_ATTR void VKAPI_CALL
 hami_vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks *pAllocator) {
     hami_instance_dispatch_t *d = hami_instance_lookup(instance);
     if (d) d->DestroyInstance(instance, pAllocator);
-    hami_instance_unregister(instance);
+    if (hami_instance_unregister(instance) == 0) hami_vk_prune_closed_exports();
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -199,7 +255,7 @@ hami_vkCreateDevice(VkPhysicalDevice physicalDevice,
     VkResult r = next_create(physicalDevice, pCreateInfo, pAllocator, pDevice);
     if (r != VK_SUCCESS) return r;
 
-    hami_device_dispatch_t *d = hami_device_register(*pDevice, next_gdpa);
+    hami_device_dispatch_t *d = hami_device_register(*pDevice, physicalDevice, next_gdpa);
     if (!d) {
         PFN_vkDestroyDevice destroy =
             (PFN_vkDestroyDevice)next_gdpa(*pDevice, "vkDestroyDevice");
@@ -207,21 +263,67 @@ hami_vkCreateDevice(VkPhysicalDevice physicalDevice,
         *pDevice = VK_NULL_HANDLE;
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
+    /* Only memory types backed by a device-local heap count toward the pod
+     * limit, the same as cuMemAlloc; a host-memory type is system RAM. The
+     * device is not handed to the application yet, so no allocation can
+     * read the mask before it is set. */
+    if (owner.GetPhysicalDeviceMemoryProperties) {
+        VkPhysicalDeviceMemoryProperties mp;
+        owner.GetPhysicalDeviceMemoryProperties(physicalDevice, &mp);
+        uint32_t mask = 0;
+        for (uint32_t i = 0; i < mp.memoryTypeCount && i < 32; i++) {
+            uint32_t heap = mp.memoryTypes[i].heapIndex;
+            if (heap >= mp.memoryHeapCount) continue;
+            if (mp.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) mask |= 1u << i;
+        }
+        d->vram_type_mask = mask;
+        HAMI_TRACE("hami_vkCreateDevice: device=%p vram_type_mask=0x%x", (void *)*pDevice, mask);
+    }
+    /* A device group spans several GPUs; an allocation is charged on every
+     * member. The list is used only when it names the creating
+     * physical device, which shows its handles are the ones the layer sees. */
+    for (const VkBaseInStructure *s = (const VkBaseInStructure *)pCreateInfo->pNext; s; s = s->pNext) {
+        if (s->sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO) continue;
+        const VkDeviceGroupDeviceCreateInfo *g = (const VkDeviceGroupDeviceCreateInfo *)s;
+        int names_creator = 0;
+        for (uint32_t i = 0; i < g->physicalDeviceCount; i++) {
+            if (g->pPhysicalDevices[i] == physicalDevice) names_creator = 1;
+        }
+        if (names_creator && g->physicalDeviceCount > 1) {
+            uint32_t n = g->physicalDeviceCount < HAMI_VK_MAX_GROUP ? g->physicalDeviceCount : HAMI_VK_MAX_GROUP;
+            for (uint32_t i = 0; i < n; i++) d->group[i] = g->pPhysicalDevices[i];
+            d->group_count = n;
+            HAMI_TRACE("hami_vkCreateDevice: device=%p spans a group of %u GPUs", (void *)*pDevice, n);
+        }
+        break;
+    }
     return VK_SUCCESS;
 }
+
+/* Implemented in hooks_alloc.c. */
+void hami_vk_release_device_memory(VkDevice device);
 
 static VKAPI_ATTR void VKAPI_CALL
 hami_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator) {
     hami_device_dispatch_t *d = hami_device_lookup(device);
     if (d) d->DestroyDevice(device, pAllocator);
+    /* The driver has freed everything the device still held; release the
+     * charges of allocations the application did not free itself. */
+    hami_vk_release_device_memory(device);
     hami_device_unregister(device);
 }
 
-/* Implemented in hooks_memory.c. */
+/* Implemented in hooks_memory.c and hooks_alloc.c. */
 VKAPI_ATTR void VKAPI_CALL hami_vkGetPhysicalDeviceMemoryProperties(
     VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*);
 VKAPI_ATTR void VKAPI_CALL hami_vkGetPhysicalDeviceMemoryProperties2(
     VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2*);
+VKAPI_ATTR VkResult VKAPI_CALL hami_vkAllocateMemory(
+    VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory*);
+VKAPI_ATTR void VKAPI_CALL hami_vkFreeMemory(
+    VkDevice, VkDeviceMemory, const VkAllocationCallbacks*);
+VKAPI_ATTR VkResult VKAPI_CALL hami_vkGetMemoryFdKHR(
+    VkDevice, const VkMemoryGetFdInfoKHR*, int*);
 
 /* Vulkan layer name advertised in /etc/vulkan/implicit_layer.d/hami.json. */
 #define HAMI_LAYER_NAME "VK_LAYER_HAMI_vgpu"
@@ -345,6 +447,11 @@ hami_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
     HAMI_HOOK(GetPhysicalDeviceMemoryProperties);
     HAMI_HOOK(GetPhysicalDeviceMemoryProperties2);
     HAMI_HOOK_KHR_ALIAS(GetPhysicalDeviceMemoryProperties2);
+    /* Device commands can also be looked up through vkGetInstanceProcAddr;
+     * return the accounting hooks there too so that path cannot bypass the
+     * limit or leave a reservation unreleased. */
+    HAMI_HOOK(AllocateMemory);
+    HAMI_HOOK(FreeMemory);
     /* Spec-required global entry points that the loader queries with
      * instance=NULL during layer initialization. Returning NULL here
      * caused libcarb.graphics-vulkan to SegFault while assembling the
@@ -386,8 +493,15 @@ PFN_vkVoidFunction VKAPI_CALL
 hami_vkGetDeviceProcAddr(VkDevice device, const char *pName) {
     HAMI_HOOK(DestroyDevice);
     HAMI_HOOK(GetDeviceProcAddr);
+    HAMI_HOOK(AllocateMemory);
+    HAMI_HOOK(FreeMemory);
 
     hami_device_dispatch_t *d = hami_device_lookup(device);
+    /* Only when the device enabled VK_KHR_external_memory_fd; otherwise the
+     * command must stay unavailable. */
+    if (d && d->GetMemoryFdKHR && strcmp(pName, "vkGetMemoryFdKHR") == 0) {
+        return (PFN_vkVoidFunction)hami_vkGetMemoryFdKHR;
+    }
     if (d) return d->next_gdpa(device, pName);
     PFN_vkGetDeviceProcAddr first_gdpa =
         __atomic_load_n(&g_first_next_gdpa, __ATOMIC_ACQUIRE);

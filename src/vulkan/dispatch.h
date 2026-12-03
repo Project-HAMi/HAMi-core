@@ -24,16 +24,32 @@ typedef struct hami_instance_dispatch {
     struct hami_instance_dispatch *next;
 } hami_instance_dispatch_t;
 
+/* Most GPUs a logical device of a device group can span (VK_MAX_DEVICE_GROUP_SIZE). */
+#define HAMI_VK_MAX_GROUP 32
+
 typedef struct hami_device_dispatch {
     VkDevice handle;
+    VkPhysicalDevice physical;
+    /* The physical devices the logical device spans: just `physical`, or the
+     * members of VkDeviceGroupDeviceCreateInfo. Allocations are charged on
+     * every member. */
+    uint32_t group_count;
+    VkPhysicalDevice group[HAMI_VK_MAX_GROUP];
+    /* Bit i set: memory type i lives in a device-local heap (VRAM) and is
+     * charged against the pod limit. Host-memory types are system RAM. */
+    uint32_t vram_type_mask;
     PFN_vkGetDeviceProcAddr next_gdpa;
     PFN_vkDestroyDevice DestroyDevice;
+    PFN_vkAllocateMemory AllocateMemory;
+    PFN_vkFreeMemory FreeMemory;
+    PFN_vkGetMemoryFdKHR GetMemoryFdKHR;  /* NULL unless VK_KHR_external_memory_fd is enabled */
     struct hami_device_dispatch *next;
 } hami_device_dispatch_t;
 
 hami_instance_dispatch_t *hami_instance_lookup(VkInstance inst);
 hami_instance_dispatch_t *hami_instance_register(VkInstance inst, PFN_vkGetInstanceProcAddr gipa);
-void hami_instance_unregister(VkInstance inst);
+/* Returns how many instances are still registered afterwards. */
+int hami_instance_unregister(VkInstance inst);
 
 /* Copies the dispatch of the instance that owns physical device `phys`
  * into *out under the registry lock. Instance-level function pointers may
@@ -43,7 +59,7 @@ void hami_instance_unregister(VkInstance inst);
 int hami_instance_snapshot_for(VkPhysicalDevice phys, hami_instance_dispatch_t *out);
 
 hami_device_dispatch_t *hami_device_lookup(VkDevice dev);
-hami_device_dispatch_t *hami_device_register(VkDevice dev, PFN_vkGetDeviceProcAddr gdpa);
+hami_device_dispatch_t *hami_device_register(VkDevice dev, VkPhysicalDevice phys, PFN_vkGetDeviceProcAddr gdpa);
 void hami_device_unregister(VkDevice dev);
 
 #endif  // SRC_VULKAN_DISPATCH_H_

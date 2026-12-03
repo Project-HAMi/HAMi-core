@@ -39,6 +39,24 @@ void hami_budget_release(int dev, size_t size) {
     hami_core_release_memory(dev, size);
 }
 
+void hami_budget_op_enter(void) {
+    hami_core_memory_op_enter();
+}
+
+void hami_budget_op_leave(void) {
+    hami_core_memory_op_leave();
+}
+
+void hami_budget_set_reclaim_hook(void (*hook)(void)) {
+    hami_core_set_reclaim_hook(hook);
+}
+
+uint64_t hami_budget_used_by_others(int dev) {
+    uint64_t pod = 0, self = 0;
+    hami_core_get_memory_usage(dev, &pod, &self);
+    return pod > self ? pod - self : 0;
+}
+
 size_t hami_budget_of(int dev) {
     uint64_t v = hami_core_get_memory_limit(dev);
     HAMI_TRACE("budget_of dev=%d -> limit=%" PRIu64, dev, (uint64_t)v);
