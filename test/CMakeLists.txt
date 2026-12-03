@@ -663,4 +663,4 @@ add_executable(test_vulkan_layer ${TEST_CPP_SOURCE_DIR}/vulkan/test_layer.c)
 target_link_libraries(test_vulkan_layer vulkan_headers -ldl)
 add_test(NAME vulkan_layer
     COMMAND test_vulkan_layer $<TARGET_FILE:vgpu_vk>)
-set_tests_properties(vulkan_layer PROPERTIES TIMEOUT 10)
+set_tests_properties(vulkan_layer PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)

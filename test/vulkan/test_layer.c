@@ -19,6 +19,11 @@ typedef VkResult (VKAPI_PTR *PFN_negotiate)(VkNegotiateLayerInterface *);
  * negotiates interface version 2 and hands back both proc-address hooks. */
 int main(int argc, char **argv) {
     CHECK(argc == 2, "usage: test_layer <layer .so>");
+    /* The layer links libvgpu.so, which needs the NVIDIA driver library. */
+    if (!dlopen("libcuda.so.1", RTLD_LAZY)) {
+        printf("skip: no NVIDIA driver\n");
+        return 77;
+    }
     void *h = dlopen(argv[1], RTLD_NOW);
     CHECK(h != NULL, "dlopen layer");
     PFN_negotiate fn =
