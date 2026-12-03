@@ -22,6 +22,7 @@ endif()
 add_library(vulkan_mod OBJECT
     layer.c
     dispatch.c
+    physdev_index.c
 )
 
 target_include_directories(vulkan_mod PRIVATE

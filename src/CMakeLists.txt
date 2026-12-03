@@ -15,7 +15,7 @@ add_subdirectory(cuda)
 add_subdirectory(nvml)
 
 set(LIBVGPU vgpu)
-add_library(${LIBVGPU} SHARED libvgpu.c dlsym_entry.S utils.c log_utils.c hostpid_broker.c hostpid_fallback_lock.c $<TARGET_OBJECTS:nvml_mod> $<TARGET_OBJECTS:cuda_mod> $<TARGET_OBJECTS:allocator_mod> $<TARGET_OBJECTS:multiprocess_mod>)
+add_library(${LIBVGPU} SHARED libvgpu.c dlsym_entry.S utils.c log_utils.c hostpid_broker.c hostpid_fallback_lock.c hami_core_export.c $<TARGET_OBJECTS:nvml_mod> $<TARGET_OBJECTS:cuda_mod> $<TARGET_OBJECTS:allocator_mod> $<TARGET_OBJECTS:multiprocess_mod>)
 target_compile_options(${LIBVGPU} PUBLIC ${LIBRARY_COMPILE_FLAGS})
 target_link_libraries(${LIBVGPU} PUBLIC -lcuda -lnvidia-ml -lpthread)
 
@@ -24,7 +24,10 @@ target_link_libraries(${LIBVGPU} PUBLIC -lcuda -lnvidia-ml -lpthread)
 set(LIBVGPU_VK vgpu_vk)
 add_library(${LIBVGPU_VK} SHARED $<TARGET_OBJECTS:vulkan_mod>)
 target_compile_options(${LIBVGPU_VK} PUBLIC ${LIBRARY_COMPILE_FLAGS})
-target_link_libraries(${LIBVGPU_VK} PUBLIC -lpthread)
+# Links libvgpu.so for the hami_core_* functions; the loader opens
+# libvgpu_vk.so by the manifest path, so look for libvgpu.so next to it.
+target_link_libraries(${LIBVGPU_VK} PUBLIC ${LIBVGPU} -lpthread)
+set_target_properties(${LIBVGPU_VK} PROPERTIES BUILD_RPATH "\$ORIGIN")
 
 if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
 set(LIBVGPU_VERSION_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/libvgpu.map)
