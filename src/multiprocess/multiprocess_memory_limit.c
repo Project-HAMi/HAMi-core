@@ -398,9 +398,10 @@ static int proc_slot_exited(int32_t pid) {
 
 // Lock-free memory usage aggregation with seqlock for consistent snapshots
 static size_t sum_gpu_memory_usage(const int dev, int skip_exited,
-                                   int *exited_seen) {
+                                   int *exited_seen, uint64_t *self_usage) {
     int i=0;
     size_t total=0;
+    int32_t self_pid = self_usage != NULL ? getpid() : 0;
 
     // Lock-free read with acquire semantics for proc_num
     int proc_num = atomic_load_explicit(&region_info.shared_region->proc_num, memory_order_acquire);
@@ -490,6 +491,9 @@ static size_t sum_gpu_memory_usage(const int dev, int skip_exited,
 
         LOG_INFO("dev=%d pid=%d host pid=%d i=%lu", dev, pid, hostpid, proc_usage);
         total+=proc_usage;
+        if (self_usage != NULL && pid == self_pid) {
+            *self_usage = proc_usage;
+        }
     }
 
     return total;
@@ -502,7 +506,7 @@ size_t get_gpu_memory_usage(const int dev) {
         LOG_ERROR("Illegal device id: %d", dev);
         return 0;
     }
-    return sum_gpu_memory_usage(dev, 0, NULL);
+    return sum_gpu_memory_usage(dev, 0, NULL, NULL);
 }
 
 /* Reads this process's slot: its host PID (0 when not known yet) and the
@@ -570,11 +574,6 @@ int get_self_device_memory_snapshot(int cudadev, int32_t *hostpid, uint64_t *use
     return 0;
 }
 
-int get_self_device_memory_usage(int cudadev, uint64_t *used_total) {
-    int32_t hpid = 0;
-    if (used_total == NULL) return -1;
-    return read_self_device_slot(cudadev, &hpid, used_total);
-}
 
 // Lock-free memory monitor update
 int set_gpu_device_memory_monitor(int32_t pid,int dev,size_t monitor){
@@ -1725,8 +1724,19 @@ static void reap_exited_proc_slots(void) {
 
 // Reporting path for nvmlDeviceGetMemoryInfo and cuMemGetInfo.
 uint64_t get_current_device_memory_usage(const int dev) {
+    return get_current_device_memory_usage_with_self(dev, NULL);
+}
+
+/* The pod total on device `dev` and, when `self_usage` is not NULL, this
+ * process's share of it, read in the same pass over the process slots so a
+ * concurrent allocation or free cannot make the share disagree with the
+ * total. The share is 0 when the process has no slot. */
+uint64_t get_current_device_memory_usage_with_self(const int dev, uint64_t *self_usage) {
     clock_t start,finish;
     uint64_t result;
+    if (self_usage != NULL) {
+        *self_usage = 0;
+    }
     int exited_seen = 0;
     start = clock();
     ensure_initialized();
@@ -1734,7 +1744,16 @@ uint64_t get_current_device_memory_usage(const int dev) {
         LOG_ERROR("Illegal device id: %d", dev);
         return 0;
     }
-    result = sum_gpu_memory_usage(dev, 1, &exited_seen);
+    if (self_usage == NULL) {
+        result = sum_gpu_memory_usage(dev, 1, &exited_seen, NULL);
+    } else {
+        /* Slots are moved only with the region lock held (compaction copies
+         * a slot, its seqlock included, to a lower index), so hold it while
+         * the share is matched to this process by PID. */
+        lock_shrreg();
+        result = sum_gpu_memory_usage(dev, 1, &exited_seen, self_usage);
+        unlock_shrreg();
+    }
     if (exited_seen) {
         reap_exited_proc_slots();
     }
