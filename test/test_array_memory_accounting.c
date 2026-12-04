@@ -15,6 +15,9 @@ CUresult cuArrayDestroy(CUarray arr);
 CUresult cuMipmappedArrayCreate(CUmipmappedArray *handle, const CUDA_ARRAY3D_DESCRIPTOR *desc,
                                 unsigned int levels);
 CUresult cuMipmappedArrayDestroy(CUmipmappedArray handle);
+void array_context_destroyed(CUcontext ctx, cuuint64_t id);
+void array_primary_context(CUdevice dev, CUcontext ctx);
+void array_primary_context_released(CUdevice dev, int reset);
 
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
 
@@ -26,6 +29,9 @@ static CUresult mip_create_result = CUDA_SUCCESS;
 static int mip_create_calls;
 static int mip_destroy_calls;
 static int oom_result;
+/* The current context and the generation graph_context_id reports for it. */
+static CUcontext current_ctx = (CUcontext)0x100;
+static cuuint64_t current_ctx_id = 7;
 /* Memory-op gate depth, and the depth the last driver call ran at. */
 static int op_depth;
 static int driver_depth = -1;
@@ -60,6 +66,15 @@ static uintptr_t next_array = 0x1000;
 void ensure_initialized(void) {}
 void memory_op_enter(void) { op_depth++; }
 void memory_op_leave(void) { op_depth--; }
+cuuint64_t graph_context_id(CUcontext ctx) {
+    return ctx == current_ctx ? current_ctx_id : 0;
+}
+
+static CUresult driver_ctx_get_current(CUcontext *ctx) {
+    *ctx = current_ctx;
+    return CUDA_SUCCESS;
+}
+
 int oom_check(const int dev, size_t addon) {
     (void)dev;
     (void)addon;
@@ -148,6 +163,8 @@ static void reset_calls(void) {
     mip_create_calls = 0;
     mip_destroy_calls = 0;
     oom_result = 0;
+    current_ctx = (CUcontext)0x100;
+    current_ctx_id = 7;
     driver_depth = -1;
 }
 
@@ -441,12 +458,95 @@ static void test_forked_child_drops_parent_arrays(void) {
     expect_accounting(32, 1, 1);
 }
 
+static void test_block_formats_check_channels(void) {
+    CUDA_ARRAY_DESCRIPTOR bc1_wrong = {64, 64, CU_AD_FORMAT_BC1_UNORM, 1};
+    CUDA_ARRAY_DESCRIPTOR bc4 = {8, 8, CU_AD_FORMAT_BC4_UNORM, 1};
+    CUDA_ARRAY_DESCRIPTOR bc5 = {8, 8, CU_AD_FORMAT_BC5_UNORM, 2};
+    CUDA_ARRAY_DESCRIPTOR bc6h = {8, 8, CU_AD_FORMAT_BC6H_UF16, 3};
+    CUarray array = NULL;
+
+    /* A wrong channel count reaches the driver, not the quota check. */
+    reset_calls();
+    reserve_result = CUDA_ERROR_OUT_OF_MEMORY;
+    create_result = CUDA_ERROR_INVALID_VALUE;
+    EXPECT(cuArrayCreate_v2(&array, &bc1_wrong) == CUDA_ERROR_INVALID_VALUE);
+    EXPECT(create_calls == 1);
+    expect_accounting(0, 0, 0);
+
+    /* Each block format is charged with its own channel count. */
+    expect_charged_2d(&bc4, 2 * 2 * 8);
+    expect_charged_2d(&bc5, 2 * 2 * 16);
+    expect_charged_2d(&bc6h, 2 * 2 * 16);
+}
+
+static void test_context_destroy_refunds_its_arrays(void) {
+    CUDA_ARRAY_DESCRIPTOR desc = {4, 2, CU_AD_FORMAT_UNSIGNED_INT16, 2};
+    CUDA_ARRAY3D_DESCRIPTOR mip = {8, 4, 0, CU_AD_FORMAT_FLOAT, 1, 0};
+    CUarray kept = NULL, freed = NULL;
+    CUmipmappedArray freed_mip = NULL;
+
+    reset_calls();
+    current_ctx = (CUcontext)0x200;
+    current_ctx_id = 9;
+    EXPECT_CREATED(cuArrayCreate_v2(&kept, &desc));
+    current_ctx = (CUcontext)0x100;
+    current_ctx_id = 7;
+    EXPECT_CREATED(cuArrayCreate_v2(&freed, &desc));
+    EXPECT_CREATED(cuMipmappedArrayCreate(&freed_mip, &mip, 1));
+
+    /* A failed teardown or another generation of the handle keeps the charge. */
+    array_context_destroyed((CUcontext)0x100, 8);
+    array_context_destroyed(NULL, 7);
+    EXPECT(release_calls == 0);
+
+    /* Destroying the context refunds its two arrays, but not the other one. */
+    array_context_destroyed((CUcontext)0x100, 7);
+    EXPECT(release_calls == 2);
+    EXPECT(op_depth == 0);
+
+    /* The arrays are gone, so a later destroy does not refund them again. */
+    EXPECT(cuArrayDestroy(freed) == CUDA_SUCCESS);
+    EXPECT(cuMipmappedArrayDestroy(freed_mip) == CUDA_SUCCESS);
+    EXPECT(release_calls == 2);
+
+    EXPECT(cuArrayDestroy(kept) == CUDA_SUCCESS);
+    EXPECT(release_calls == 3);
+}
+
+static void test_primary_context_release_refunds_its_arrays(void) {
+    CUDA_ARRAY_DESCRIPTOR desc = {4, 2, CU_AD_FORMAT_UNSIGNED_INT16, 2};
+    CUarray array = NULL;
+
+    /* A reset destroys the arrays and keeps the handle for the next generation. */
+    reset_calls();
+    array_primary_context(3, current_ctx);
+    EXPECT_CREATED(cuArrayCreate_v2(&array, &desc));
+    array_primary_context_released(3, 1);
+    expect_accounting(32, 1, 1);
+
+    current_ctx_id = 8;
+    array_primary_context(3, current_ctx);
+    EXPECT_CREATED(cuArrayCreate_v2(&array, &desc));
+    /* The final release refunds what the new generation created. */
+    array_primary_context_released(3, 0);
+    EXPECT(release_calls == 2);
+    /* After the final release nothing is left to refund. */
+    array_primary_context_released(3, 0);
+    EXPECT(release_calls == 2);
+
+    /* Out-of-range devices are ignored. */
+    array_primary_context(-1, current_ctx);
+    array_primary_context_released(CUDA_DEVICE_MAX_COUNT, 0);
+    EXPECT(op_depth == 0);
+}
+
 int main(void) {
     log_utils_init();
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuArrayCreate_v2)].fn_ptr = driver_array_create;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuArray3DCreate_v2)].fn_ptr = driver_array_3d_create;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuArrayDestroy)].fn_ptr = driver_array_destroy;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuMipmappedArrayCreate)].fn_ptr = driver_mipmapped_create;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxGetCurrent)].fn_ptr = driver_ctx_get_current;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuMipmappedArrayDestroy)].fn_ptr = driver_mipmapped_destroy;
 
     test_array_create_and_destroy();
@@ -461,6 +561,9 @@ int main(void) {
     test_normalized_format_checks_channels();
     test_mipmapped_level_count_is_clamped();
     test_forked_child_drops_parent_arrays();
+    test_block_formats_check_channels();
+    test_context_destroy_refunds_its_arrays();
+    test_primary_context_release_refunds_its_arrays();
 
     printf("CUDA array accounting: %d failures\n", failures);
     return failures != 0;

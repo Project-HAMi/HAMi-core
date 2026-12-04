@@ -1,4 +1,5 @@
 #include <dirent.h>
+#include <string.h>
 #include <time.h>
 
 #include "allocator/allocator.h"
@@ -22,6 +23,8 @@ int check_oom() {
 
 typedef struct array_allocation_struct {
     const void *handle;  /* A CUarray or a CUmipmappedArray. */
+    CUcontext ctx;       /* The context that owns it, and its generation. */
+    cuuint64_t ctx_id;
     CUdevice device;
     size_t bytes;
     struct array_allocation_struct *next;
@@ -30,6 +33,8 @@ typedef struct array_allocation_struct {
 static array_allocation_t *array_allocations;
 static pthread_mutex_t array_allocations_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t array_allocations_atfork_once = PTHREAD_ONCE_INIT;
+static CUcontext array_primary_ctx[CUDA_DEVICE_MAX_COUNT];
+static cuuint64_t array_primary_ctx_id[CUDA_DEVICE_MAX_COUNT];
 
 /*
  * A forked child cannot use the parent's arrays, and the lock may have been
@@ -43,6 +48,8 @@ static void reset_array_allocations_after_fork(void) {
         free(array_allocations);
         array_allocations = next;
     }
+    memset(array_primary_ctx, 0, sizeof(array_primary_ctx));
+    memset(array_primary_ctx_id, 0, sizeof(array_primary_ctx_id));
 }
 
 static void register_array_allocations_atfork(void) {
@@ -73,6 +80,7 @@ static CUresult array_alloc_bytes(CUarray_format format, unsigned int channels,
                                   size_t *bytes) {
     size_t element = 0;
     size_t block = 0;
+    unsigned int block_channels = 0;
     size_t result;
     CUresult res;
 
@@ -121,23 +129,35 @@ static CUresult array_alloc_bytes(CUarray_format format, unsigned int channels,
         element = 8;
         break;
     /* Block-compressed formats store 4x4 texel blocks. */
+    /* Each block format also fixes its channel count. */
     case CU_AD_FORMAT_BC1_UNORM:
     case CU_AD_FORMAT_BC1_UNORM_SRGB:
+        block = 8;
+        block_channels = 4;
+        break;
     case CU_AD_FORMAT_BC4_UNORM:
     case CU_AD_FORMAT_BC4_SNORM:
         block = 8;
+        block_channels = 1;
         break;
     case CU_AD_FORMAT_BC2_UNORM:
     case CU_AD_FORMAT_BC2_UNORM_SRGB:
     case CU_AD_FORMAT_BC3_UNORM:
     case CU_AD_FORMAT_BC3_UNORM_SRGB:
-    case CU_AD_FORMAT_BC5_UNORM:
-    case CU_AD_FORMAT_BC5_SNORM:
-    case CU_AD_FORMAT_BC6H_UF16:
-    case CU_AD_FORMAT_BC6H_SF16:
     case CU_AD_FORMAT_BC7_UNORM:
     case CU_AD_FORMAT_BC7_UNORM_SRGB:
         block = 16;
+        block_channels = 4;
+        break;
+    case CU_AD_FORMAT_BC5_UNORM:
+    case CU_AD_FORMAT_BC5_SNORM:
+        block = 16;
+        block_channels = 2;
+        break;
+    case CU_AD_FORMAT_BC6H_UF16:
+    case CU_AD_FORMAT_BC6H_SF16:
+        block = 16;
+        block_channels = 3;
         break;
 #endif
     default:
@@ -149,6 +169,9 @@ static CUresult array_alloc_bytes(CUarray_format format, unsigned int channels,
     height = height == 0 ? 1 : height;
     depth = depth == 0 ? 1 : depth;
     if (block != 0) {
+        if (channels != block_channels) {
+            return CUDA_SUCCESS;
+        }
         width = width / 4 + (width % 4 != 0);
         height = height / 4 + (height % 4 != 0);
         result = block;
@@ -299,6 +322,10 @@ static CUresult begin_array_allocation(size_t bytes, array_allocation_t **alloca
     }
     new_allocation->device = device;
     new_allocation->bytes = bytes;
+    if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetCurrent, &new_allocation->ctx) == CUDA_SUCCESS &&
+        new_allocation->ctx != NULL) {
+        new_allocation->ctx_id = graph_context_id(new_allocation->ctx);
+    }
     *allocation = new_allocation;
     return CUDA_SUCCESS;
 }
@@ -354,6 +381,79 @@ static void forget_array_allocation(CUresult res, const void *handle) {
         release_device_memory(device, bytes);
     }
     memory_op_leave();
+}
+
+/*
+ * CUDA frees a context's arrays when the context is destroyed, so refund the
+ * ones that context created. Called only after a successful teardown.
+ */
+void array_context_destroyed(CUcontext ctx, cuuint64_t id) {
+    array_allocation_t *detached = NULL;
+    array_allocation_t **current;
+
+    if (ctx == NULL) {
+        return;
+    }
+    memory_op_enter();
+    lock_array_allocations();
+    current = &array_allocations;
+    while (*current != NULL) {
+        array_allocation_t *allocation = *current;
+
+        if (allocation->ctx == ctx && allocation->ctx_id == id) {
+            *current = allocation->next;
+            allocation->next = detached;
+            detached = allocation;
+        } else {
+            current = &allocation->next;
+        }
+    }
+    pthread_mutex_unlock(&array_allocations_mutex);
+    while (detached != NULL) {
+        array_allocation_t *next = detached->next;
+
+        release_device_memory(detached->device, detached->bytes);
+        free(detached);
+        detached = next;
+    }
+    memory_op_leave();
+}
+
+/* Remembers a device's primary context, whose teardown has no handle. */
+void array_primary_context(CUdevice dev, CUcontext ctx) {
+    cuuint64_t id;
+
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        return;
+    }
+    id = graph_context_id(ctx);
+    lock_array_allocations();
+    array_primary_ctx[dev] = ctx;
+    array_primary_ctx_id[dev] = id;
+    pthread_mutex_unlock(&array_allocations_mutex);
+}
+
+/* A final release or a reset destroys the primary context and its arrays. */
+void array_primary_context_released(CUdevice dev, int reset) {
+    CUcontext ctx;
+    cuuint64_t id;
+
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        return;
+    }
+    lock_array_allocations();
+    ctx = array_primary_ctx[dev];
+    id = array_primary_ctx_id[dev];
+    if (!reset) {
+        array_primary_ctx[dev] = NULL;
+        array_primary_ctx_id[dev] = 0;
+    }
+    pthread_mutex_unlock(&array_allocations_mutex);
+    array_context_destroyed(ctx, id);
+    if (reset && ctx != NULL) {
+        /* The handle survives a reset; record its new generation. */
+        array_primary_context(dev, ctx);
+    }
 }
 
 CUresult cuArray3DCreate_v2(CUarray *arr, const CUDA_ARRAY3D_DESCRIPTOR *desc) {

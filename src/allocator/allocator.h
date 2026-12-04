@@ -116,6 +116,10 @@ void module_release_unloaded(CUmodule handle);
 void module_context_destroyed(CUcontext ctx, cuuint64_t id);
 void module_primary_context(CUdevice dev, CUcontext ctx);
 void module_primary_context_released(CUdevice dev, int reset);
+/* CUDA array teardown with their context (src/cuda/memory.c). */
+void array_context_destroyed(CUcontext ctx, cuuint64_t id);
+void array_primary_context(CUdevice dev, CUcontext ctx);
+void array_primary_context_released(CUdevice dev, int reset);
 /* Reserve graph demand before native mutation and retain charges for graph/exec
  * lifetimes and persistent outputs until their pointers are freed. */
 typedef struct graph_charge_entry graph_charge_entry;
