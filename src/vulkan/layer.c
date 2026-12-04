@@ -182,15 +182,19 @@ hami_vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     if (n_extra > 0) {
         uint32_t n = pCreateInfo->enabledExtensionCount;
         exts = malloc((n + n_extra) * sizeof(*exts));
-        if (exts) {
-            for (uint32_t i = 0; i < n; i++) exts[i] = pCreateInfo->ppEnabledExtensionNames[i];
-            for (uint32_t i = 0; i < n_extra; i++) {
-                exts[n + i] = extra[i];
-                HAMI_TRACE("hami_vkCreateInstance: Vulkan 1.0 instance, enabling %s", extra[i]);
-            }
-            ci.enabledExtensionCount = n + n_extra;
-            ci.ppEnabledExtensionNames = exts;
+        if (!exts) {
+            /* Without these extensions the heap cannot be clamped to the pod
+             * limit, so fail rather than create the instance without them. */
+            HAMI_TRACE("hami_vkCreateInstance: no memory for the extension list");
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
+        for (uint32_t i = 0; i < n; i++) exts[i] = pCreateInfo->ppEnabledExtensionNames[i];
+        for (uint32_t i = 0; i < n_extra; i++) {
+            exts[n + i] = extra[i];
+            HAMI_TRACE("hami_vkCreateInstance: Vulkan 1.0 instance, enabling %s", extra[i]);
+        }
+        ci.enabledExtensionCount = n + n_extra;
+        ci.ppEnabledExtensionNames = exts;
     }
     t_pending_next_gipa = next_gipa;
     VkResult r = next_create(&ci, pAllocator, pInstance);
