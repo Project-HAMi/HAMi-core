@@ -133,10 +133,8 @@ int set_host_pid(int hostpid);
 
 uint64_t get_current_device_memory_monitor(const int dev);
 uint64_t get_current_device_memory_usage(const int dev);
+uint64_t get_current_device_memory_usage_with_self(const int dev, uint64_t *self_usage);
 int get_self_device_memory_snapshot(int cudadev, int32_t *hostpid, uint64_t *used_total);
-/* Bytes this process has charged on CUDA device `cudadev`, also before its
- * host PID is known (a Vulkan-only process). Returns 0 on success. */
-int get_self_device_memory_usage(int cudadev, uint64_t *used_total);
 size_t get_gpu_memory_usage(const int dev);
 size_t get_limit_from_env(const char* env_name);
 

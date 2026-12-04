@@ -83,11 +83,11 @@ HAMI_EXPORT void hami_core_release_memory(int dev, size_t size) {
 HAMI_EXPORT void hami_core_get_memory_usage(int dev, uint64_t *pod_total,
                                            uint64_t *self_total) {
     hami_core_init();
-    /* Same device index the cuMemGetInfo hook uses for the pod total. */
-    *pod_total = get_current_device_memory_usage(cuda_to_nvml_map((unsigned int)dev));
+    /* Same device index the cuMemGetInfo hook uses for the pod total. Both
+     * values come from one pass over the process slots; a process that has
+     * charged nothing yet has no slot, and its usage is 0. */
     uint64_t self = 0;
-    /* A process that has charged nothing yet has no slot; its usage is 0. */
-    if (get_self_device_memory_usage(dev, &self) != 0) self = 0;
+    *pod_total = get_current_device_memory_usage_with_self(cuda_to_nvml_map((unsigned int)dev), &self);
     *self_total = self;
 }
 
