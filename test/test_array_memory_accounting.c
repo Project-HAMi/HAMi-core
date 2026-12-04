@@ -2,6 +2,8 @@
 /* GPU-free regression coverage for CUDA array memory-limit accounting. */
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "allocator/allocator.h"
 #include "include/libcuda_hook.h"
@@ -43,6 +45,15 @@ static uintptr_t next_array = 0x1000;
     if (!(condition)) { \
         fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #condition); \
         failures++; \
+    } \
+} while (0)
+
+/* Stops the test so a failed create is never followed by a destroy. */
+#define EXPECT_CREATED(call) do { \
+    if ((call) != CUDA_SUCCESS) { \
+        fprintf(stderr, "FAIL line %d: %s did not succeed\n", __LINE__, #call); \
+        failures++; \
+        return; \
     } \
 } while (0)
 
@@ -155,10 +166,10 @@ static void expect_accounting(size_t bytes, int reserve_count, int release_count
 
 static void test_array_create_and_destroy(void) {
     CUDA_ARRAY_DESCRIPTOR desc = {4, 2, CU_AD_FORMAT_UNSIGNED_INT16, 2};
-    CUarray array;
+    CUarray array = NULL;
 
     reset_calls();
-    EXPECT(cuArrayCreate_v2(&array, &desc) == CUDA_SUCCESS);
+    EXPECT_CREATED(cuArrayCreate_v2(&array, &desc));
     EXPECT(create_calls == 1);
     expect_accounting(32, 1, 0);
 
@@ -173,10 +184,10 @@ static void test_array_create_and_destroy(void) {
 
 static void test_3d_array_create_and_destroy(void) {
     CUDA_ARRAY3D_DESCRIPTOR desc = {2, 3, 4, CU_AD_FORMAT_UNSIGNED_INT16, 2, 0};
-    CUarray array;
+    CUarray array = NULL;
 
     reset_calls();
-    EXPECT(cuArray3DCreate_v2(&array, &desc) == CUDA_SUCCESS);
+    EXPECT_CREATED(cuArray3DCreate_v2(&array, &desc));
     EXPECT(create_3d_calls == 1);
     expect_accounting(96, 1, 0);
 
@@ -187,7 +198,7 @@ static void test_3d_array_create_and_destroy(void) {
 
 static void test_limit_and_driver_failures(void) {
     CUDA_ARRAY_DESCRIPTOR desc = {4, 2, CU_AD_FORMAT_UNSIGNED_INT16, 2};
-    CUarray array;
+    CUarray array = NULL;
 
     reset_calls();
     reserve_result = CUDA_ERROR_OUT_OF_MEMORY;
@@ -204,10 +215,10 @@ static void test_limit_and_driver_failures(void) {
 
 static void test_destroy_failure_keeps_accounting(void) {
     CUDA_ARRAY_DESCRIPTOR desc = {4, 2, CU_AD_FORMAT_UNSIGNED_INT16, 2};
-    CUarray array;
+    CUarray array = NULL;
 
     reset_calls();
-    EXPECT(cuArrayCreate_v2(&array, &desc) == CUDA_SUCCESS);
+    EXPECT_CREATED(cuArrayCreate_v2(&array, &desc));
     destroy_result = CUDA_ERROR_INVALID_VALUE;
     EXPECT(cuArrayDestroy(array) == CUDA_ERROR_INVALID_VALUE);
     expect_accounting(32, 1, 0);
@@ -218,10 +229,10 @@ static void test_destroy_failure_keeps_accounting(void) {
 }
 
 static void expect_charged_2d(const CUDA_ARRAY_DESCRIPTOR *desc, size_t bytes) {
-    CUarray array;
+    CUarray array = NULL;
 
     reset_calls();
-    EXPECT(cuArrayCreate_v2(&array, desc) == CUDA_SUCCESS);
+    EXPECT_CREATED(cuArrayCreate_v2(&array, desc));
     EXPECT(create_calls == 1);
     expect_accounting(bytes, 1, 0);
     EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
@@ -229,10 +240,10 @@ static void expect_charged_2d(const CUDA_ARRAY_DESCRIPTOR *desc, size_t bytes) {
 }
 
 static void expect_charged_3d(const CUDA_ARRAY3D_DESCRIPTOR *desc, size_t bytes) {
-    CUarray array;
+    CUarray array = NULL;
 
     reset_calls();
-    EXPECT(cuArray3DCreate_v2(&array, desc) == CUDA_SUCCESS);
+    EXPECT_CREATED(cuArray3DCreate_v2(&array, desc));
     EXPECT(create_3d_calls == 1);
     expect_accounting(bytes, 1, 0);
     EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
@@ -257,13 +268,13 @@ static void test_unsized_descriptors_are_forwarded(void) {
     CUDA_ARRAY3D_DESCRIPTOR sparse = {64, 64, 1, CU_AD_FORMAT_FLOAT, 1, CUDA_ARRAY3D_SPARSE};
     CUDA_ARRAY3D_DESCRIPTOR deferred = {64, 64, 1, CU_AD_FORMAT_FLOAT, 1,
                                         CUDA_ARRAY3D_DEFERRED_MAPPING};
-    CUarray array;
+    CUarray array = NULL;
 
     /* Formats and flags with no size here keep the driver-only path. */
     reset_calls();
-    EXPECT(cuArrayCreate_v2(&array, &nv12) == CUDA_SUCCESS);
-    EXPECT(cuArray3DCreate_v2(&array, &sparse) == CUDA_SUCCESS);
-    EXPECT(cuArray3DCreate_v2(&array, &deferred) == CUDA_SUCCESS);
+    EXPECT_CREATED(cuArrayCreate_v2(&array, &nv12));
+    EXPECT_CREATED(cuArray3DCreate_v2(&array, &sparse));
+    EXPECT_CREATED(cuArray3DCreate_v2(&array, &deferred));
     EXPECT(create_calls == 1);
     EXPECT(create_3d_calls == 2);
     EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
@@ -275,7 +286,7 @@ static void test_invalid_descriptors(void) {
     CUDA_ARRAY_DESCRIPTOR invalid_channels = {4, 2, CU_AD_FORMAT_UNSIGNED_INT16, 3};
     CUDA_ARRAY_DESCRIPTOR overflow = {SIZE_MAX, 1, CU_AD_FORMAT_UNSIGNED_INT16, 2};
     CUDA_ARRAY3D_DESCRIPTOR invalid_format = {1, 1, 1, (CUarray_format)33, 1, 0};
-    CUarray array;
+    CUarray array = NULL;
 
     /* The driver keeps deciding what is invalid, as before accounting. */
     reset_calls();
@@ -296,11 +307,11 @@ static void test_invalid_descriptors(void) {
 
 static void test_gate_held_across_reserve_and_driver(void) {
     CUDA_ARRAY_DESCRIPTOR desc = {4, 2, CU_AD_FORMAT_UNSIGNED_INT16, 2};
-    CUarray array;
+    CUarray array = NULL;
 
     /* A usage sample must not see the reservation without the array. */
     reset_calls();
-    EXPECT(cuArrayCreate_v2(&array, &desc) == CUDA_SUCCESS);
+    EXPECT_CREATED(cuArrayCreate_v2(&array, &desc));
     EXPECT(driver_depth == 1);
     EXPECT(op_depth == 0);
     EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
@@ -320,10 +331,10 @@ static void test_gate_held_across_reserve_and_driver(void) {
 
 static void expect_charged_mipmapped(const CUDA_ARRAY3D_DESCRIPTOR *desc, unsigned int levels,
                                      size_t bytes) {
-    CUmipmappedArray mipmapped;
+    CUmipmappedArray mipmapped = NULL;
 
     reset_calls();
-    EXPECT(cuMipmappedArrayCreate(&mipmapped, desc, levels) == CUDA_SUCCESS);
+    EXPECT_CREATED(cuMipmappedArrayCreate(&mipmapped, desc, levels));
     EXPECT(mip_create_calls == 1);
     EXPECT(driver_depth == 1);
     expect_accounting(bytes, 1, 0);
@@ -342,7 +353,7 @@ static void test_mipmapped_arrays(void) {
     CUDA_ARRAY3D_DESCRIPTOR cubemap = {4, 4, 6, CU_AD_FORMAT_UNSIGNED_INT8, 1,
                                        CUDA_ARRAY3D_CUBEMAP};
     CUDA_ARRAY3D_DESCRIPTOR nv12 = {64, 64, 0, CU_AD_FORMAT_NV12, 3, 0};
-    CUmipmappedArray mipmapped;
+    CUmipmappedArray mipmapped = NULL;
 
     /* Each level halves every dimension, down to 1. */
     expect_charged_mipmapped(&plain, 3, 8 * 4 * 4 + 4 * 2 * 4 + 2 * 1 * 4);
@@ -374,6 +385,62 @@ static void test_mipmapped_arrays(void) {
     expect_accounting(0, 0, 0);
 }
 
+static void test_normalized_format_checks_channels(void) {
+    CUDA_ARRAY_DESCRIPTOR bad = {64, 64, CU_AD_FORMAT_UNORM_INT8X1, 3};
+    CUarray array = NULL;
+
+    /* An invalid channel count reaches the driver, not the quota check. */
+    reset_calls();
+    reserve_result = CUDA_ERROR_OUT_OF_MEMORY;
+    create_result = CUDA_ERROR_INVALID_VALUE;
+    EXPECT(cuArrayCreate_v2(&array, &bad) == CUDA_ERROR_INVALID_VALUE);
+    EXPECT(create_calls == 1);
+    expect_accounting(0, 0, 0);
+}
+
+static void test_mipmapped_level_count_is_clamped(void) {
+    CUDA_ARRAY3D_DESCRIPTOR one = {1, 1, 0, CU_AD_FORMAT_FLOAT, 1, 0};
+    CUDA_ARRAY3D_DESCRIPTOR plain = {8, 4, 0, CU_AD_FORMAT_FLOAT, 1, 0};
+    CUDA_ARRAY3D_DESCRIPTOR layered = {4, 4, 64, CU_AD_FORMAT_UNSIGNED_INT8, 1,
+                                       CUDA_ARRAY3D_LAYERED};
+    const size_t plain_full = 8 * 4 * 4 + 4 * 2 * 4 + 2 * 1 * 4 + 1 * 1 * 4;
+
+    /* The driver clamps the count to [1, 1 + floor(log2(largest side))]. */
+    expect_charged_mipmapped(&one, 0, 4);
+    expect_charged_mipmapped(&one, 1, 4);
+    expect_charged_mipmapped(&one, 64, 4);
+    expect_charged_mipmapped(&one, 65, 4);
+    expect_charged_mipmapped(&plain, 0, 8 * 4 * 4);
+    expect_charged_mipmapped(&plain, 4, plain_full);
+    expect_charged_mipmapped(&plain, 64, plain_full);
+    expect_charged_mipmapped(&plain, 65, plain_full);
+    /* Layers do not add levels: a 4x4 array has 3 levels however many layers. */
+    expect_charged_mipmapped(&layered, 64, (4 * 4 + 2 * 2 + 1 * 1) * 64);
+}
+
+static void test_forked_child_drops_parent_arrays(void) {
+    CUDA_ARRAY_DESCRIPTOR desc = {4, 2, CU_AD_FORMAT_UNSIGNED_INT16, 2};
+    CUarray array = NULL;
+    int status = 0;
+    pid_t child;
+
+    reset_calls();
+    EXPECT_CREATED(cuArrayCreate_v2(&array, &desc));
+    child = fork();
+    if (child == 0) {
+        /* The parent's charge is not the child's to refund. */
+        cuArrayDestroy(array);
+        _exit(release_calls == 0 ? 0 : 1);
+    }
+    EXPECT(child > 0);
+    if (child > 0) {
+        EXPECT(waitpid(child, &status, 0) == child);
+        EXPECT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+    expect_accounting(32, 1, 1);
+}
+
 int main(void) {
     log_utils_init();
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuArrayCreate_v2)].fn_ptr = driver_array_create;
@@ -391,6 +458,9 @@ int main(void) {
     test_invalid_descriptors();
     test_gate_held_across_reserve_and_driver();
     test_mipmapped_arrays();
+    test_normalized_format_checks_channels();
+    test_mipmapped_level_count_is_clamped();
+    test_forked_child_drops_parent_arrays();
 
     printf("CUDA array accounting: %d failures\n", failures);
     return failures != 0;

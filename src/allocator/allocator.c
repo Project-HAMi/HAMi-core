@@ -35,7 +35,8 @@ static int oom_check_impl(const int dev, size_t addon, int already_locked) {
         return 0;
     }
 
-    size_t new_allocated = _usage + addon;
+    /* An addon this large would wrap the sum and slip under the limit. */
+    size_t new_allocated = addon > SIZE_MAX - _usage ? SIZE_MAX : _usage + addon;
     LOG_INFO("_usage=%lu limit=%lu new_allocated=%lu",_usage,limit,new_allocated);
     if (new_allocated > limit) {
         int cleared;

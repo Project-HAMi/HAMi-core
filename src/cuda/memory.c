@@ -29,6 +29,30 @@ typedef struct array_allocation_struct {
 
 static array_allocation_t *array_allocations;
 static pthread_mutex_t array_allocations_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t array_allocations_atfork_once = PTHREAD_ONCE_INIT;
+
+/*
+ * A forked child cannot use the parent's arrays, and the lock may have been
+ * held by a thread that does not exist in the child. Drop the inherited
+ * entries without refunds: they are charged to the parent's process slot.
+ */
+static void reset_array_allocations_after_fork(void) {
+    array_allocations_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    while (array_allocations != NULL) {
+        array_allocation_t *next = array_allocations->next;
+        free(array_allocations);
+        array_allocations = next;
+    }
+}
+
+static void register_array_allocations_atfork(void) {
+    pthread_atfork(NULL, NULL, reset_array_allocations_after_fork);
+}
+
+static void lock_array_allocations(void) {
+    pthread_once(&array_allocations_atfork_once, register_array_allocations_atfork);
+    pthread_mutex_lock(&array_allocations_mutex);
+}
 
 static CUresult checked_array_multiply(size_t *value, size_t multiplier) {
     if (multiplier != 0 && *value > SIZE_MAX / multiplier) {
@@ -53,6 +77,8 @@ static CUresult array_alloc_bytes(CUarray_format format, unsigned int channels,
     CUresult res;
 
     *bytes = 0;
+    /* The driver rejects other counts, so let it report the error. */
+    int channels_valid = channels == 1 || channels == 2 || channels == 4;
     switch (format) {
     case CU_AD_FORMAT_UNSIGNED_INT8:
     case CU_AD_FORMAT_SIGNED_INT8:
@@ -127,7 +153,7 @@ static CUresult array_alloc_bytes(CUarray_format format, unsigned int channels,
         height = height / 4 + (height % 4 != 0);
         result = block;
     } else {
-        if (channels != 1 && channels != 2 && channels != 4) {
+        if (!channels_valid) {
             return CUDA_SUCCESS;
         }
         result = element;
@@ -183,13 +209,13 @@ static CUresult compute_3d_array_alloc_bytes_checked(const CUDA_ARRAY3D_DESCRIPT
 static CUresult compute_mipmapped_array_alloc_bytes_checked(const CUDA_ARRAY3D_DESCRIPTOR *desc,
                                                             unsigned int levels,
                                                             size_t *bytes) {
-    size_t width, height, depth, level_bytes, total = 0;
+    size_t width, height, depth, level_bytes, largest, total = 0;
+    unsigned int full_levels;
     int keep_depth;
     CUresult res;
 
     *bytes = 0;
-    /* A size_t dimension has at most 64 levels; the driver rejects more. */
-    if (desc == NULL || levels == 0 || levels > 64) {
+    if (desc == NULL) {
         return CUDA_SUCCESS;
     }
 #ifdef CUDA_ARRAY3D_SPARSE
@@ -206,6 +232,22 @@ static CUresult compute_mipmapped_array_alloc_bytes_checked(const CUDA_ARRAY3D_D
     width = desc->Width;
     height = desc->Height;
     depth = desc->Depth;
+    /*
+     * The driver clamps the level count to [1, 1 + floor(log2(largest
+     * dimension))], where layers do not count as a dimension.
+     */
+    largest = width > height ? width : height;
+    if (!keep_depth && depth > largest) {
+        largest = depth;
+    }
+    for (full_levels = 1; largest > 1; largest /= 2) {
+        full_levels++;
+    }
+    if (levels == 0) {
+        levels = 1;
+    } else if (levels > full_levels) {
+        levels = full_levels;
+    }
     for (unsigned int level = 0; level < levels; level++) {
         res = array_alloc_bytes(desc->Format, desc->NumChannels, width, height, depth,
                                 &level_bytes);
@@ -265,7 +307,7 @@ static CUresult begin_array_allocation(size_t bytes, array_allocation_t **alloca
 static CUresult finish_array_allocation(CUresult res, array_allocation_t *allocation,
                                         const void *handle) {
     if (res == CUDA_SUCCESS) {
-        pthread_mutex_lock(&array_allocations_mutex);
+        lock_array_allocations();
         allocation->handle = handle;
         allocation->next = array_allocations;
         array_allocations = allocation;
@@ -365,7 +407,7 @@ CUresult cuArrayDestroy(CUarray arr) {
 
     LOG_DEBUG("cuArrayDestroy");
     memory_op_enter();
-    pthread_mutex_lock(&array_allocations_mutex);
+    lock_array_allocations();
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuArrayDestroy, arr);
     forget_array_allocation(res, arr);
     return res;
@@ -843,7 +885,7 @@ CUresult cuMipmappedArrayDestroy(CUmipmappedArray hMipmappedArray) {
 
     LOG_DEBUG("cuMipmappedArrayDestroy\n");
     memory_op_enter();
-    pthread_mutex_lock(&array_allocations_mutex);
+    lock_array_allocations();
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMipmappedArrayDestroy, hMipmappedArray);
     forget_array_allocation(res, hMipmappedArray);
     return res;
