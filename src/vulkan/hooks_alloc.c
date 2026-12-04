@@ -1,23 +1,24 @@
 #ifndef _GNU_SOURCE
-#define _GNU_SOURCE  /* dladdr */
+#define _GNU_SOURCE
 #endif
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
-#include <dirent.h>
-#include <dlfcn.h>
-#include <link.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/syscall.h>
 #include <linux/kcmp.h>
 
 #include "vulkan/dispatch.h"
 #include "vulkan/budget.h"
 #include "vulkan/physdev_index.h"
+#include "vulkan/reclaim.h"
 
 static int hami_vk_trace_enabled_local(void) {
     /* Hooks run on many threads; read and fill the cache atomically so the
@@ -37,10 +38,6 @@ static int hami_vk_trace_enabled_local(void) {
         fflush(stderr);                                                         \
     }                                                                           \
 } while (0)
-
-#ifndef F_DUPFD_QUERY
-#define F_DUPFD_QUERY (1024 + 3)  /* Linux 6.10: are two fds the same open file? */
-#endif
 
 /* One physical allocation. It can have several holders: the allocation that
  * created it, imports of an OPAQUE_FD exported from it in this process, and
@@ -62,12 +59,14 @@ typedef struct mem_entry {
 } mem_entry_t;
 
 /* An fd that vkGetMemoryFdKHR returned to the application (OPAQUE_FD or
- * DMA_BUF). The layer keeps its own duplicate, which pins the open file, so
- * it can tell whether the application still holds that open file. Each entry
- * holds the payload once. */
+ * DMA_BUF). The fd is registered in the layer's epoll instance under `id`.
+ * The kernel drops that registration when the last fd of the open file is
+ * closed, in this process or any other that received it, and not before:
+ * a dup, a dup2 to another number or an fd passed to a child keeps it. Each
+ * entry holds the payload once until its registration is gone. */
 typedef struct fd_entry {
-    int app_fd;
-    int dup;
+    int app_fd;   /* the number the export was registered under */
+    uint64_t id;
     payload_t *payload;
     struct fd_entry *next;
 } fd_entry_t;
@@ -75,83 +74,171 @@ typedef struct fd_entry {
 static mem_entry_t *g_mem_head = NULL;
 static fd_entry_t *g_fd_head = NULL;
 static pthread_mutex_t g_mem_lock = PTHREAD_MUTEX_INITIALIZER;
+/* The epoll instance that holds the exported fds, created on the first
+ * export. It also holds a private eventfd under g_sentinel_id: every epoll
+ * instance has the same inode, so the sentinel is what tells ours from one
+ * the application opened under the same number after closing ours. Once
+ * that happens (g_ep_lost) the number is never used again: every hold
+ * stays and charged exports fail. */
+static int g_ep = -1;
+static int g_sentinel = -1;
+static uint64_t g_sentinel_id;
+static int g_ep_lost = 0;
+static uint32_t g_next_id = 0;
 /* Set once kcmp fails for a reason other than a closed fd (EPERM under the
- * default Docker or Kubernetes RuntimeDefault seccomp profile, ENOSYS), and
- * once F_DUPFD_QUERY turns out to be unsupported (kernels before 6.10). */
+ * default Docker or Kubernetes RuntimeDefault seccomp profile, ENOSYS). */
 static int g_kcmp_broken = 0;
-static int g_dupfd_query_broken = 0;
 
-/* Last resort when neither kcmp nor F_DUPFD_QUERY is available:
- * O_NONBLOCK is a file status flag shared by every fd of one open file.
- * Toggle it on our dup, see whether fd `a` sees the change, then flip back
- * only that bit. Exported NVIDIA fds are not used for I/O by applications,
- * so a concurrent change of this flag by the application is not expected.
- * Called with g_mem_lock held, so no two checks toggle at once. */
-static int same_open_file_by_flags(int a, int dup) {
-    int fa = fcntl(a, F_GETFL);
-    if (fa < 0) return errno == EBADF ? 0 : -1;
-    int fd_ = fcntl(dup, F_GETFL);
-    if (fd_ < 0) return -1;
-    if ((fa ^ fd_) & O_NONBLOCK) return 0;  /* different flags: different files */
-    if (fcntl(dup, F_SETFL, fd_ ^ O_NONBLOCK) < 0) return -1;
-    int fa2 = fcntl(a, F_GETFL);
-    int cur = fcntl(dup, F_GETFL);
-    if (cur >= 0 && ((cur ^ fd_) & O_NONBLOCK)) fcntl(dup, F_SETFL, cur ^ O_NONBLOCK);
-    if (fa2 < 0) return -1;
-    return ((fa2 ^ fa) & O_NONBLOCK) ? 1 : 0;
+#ifndef F_DUPFD_QUERY
+#define F_DUPFD_QUERY (1024 + 3)  /* Linux 6.10: are two fds the same open file? */
+#endif
+
+/* One registration listed in /proc/self/fdinfo of the epoll fd. */
+typedef struct {
+    uint64_t id;
+    int tfd;
+} reg_t;
+
+static int cmp_reg(const void *a, const void *b) {
+    uint64_t x = ((const reg_t *)a)->id, y = ((const reg_t *)b)->id;
+    return (x > y) - (x < y);
 }
 
-/* 1 when fd `a` is the same open file as our `dup`, 0 when it is not (or
- * `a` is closed), -1 when it cannot be told. Callers keep a charge on -1, so
- * nothing is under-charged. g_mem_lock held. */
-static int same_open_file(int a, int dup) {
-    if (fcntl(a, F_GETFD) < 0 && errno == EBADF) return 0;
-    if (!__atomic_load_n(&g_kcmp_broken, __ATOMIC_RELAXED)) {
-        int64_t r = syscall(SYS_kcmp, getpid(), getpid(), KCMP_FILE, a, dup);
-        if (r == 0) return 1;
-        if (r > 0 || errno == EBADF) return 0;
-        if (!__atomic_exchange_n(&g_kcmp_broken, 1, __ATOMIC_RELAXED)) {
-            fprintf(stderr, "HAMi Vulkan layer: kcmp is not available (errno %d); exported fds "
-                            "are compared with F_DUPFD_QUERY or their file status flags instead\n", errno);
+/* g_mem_lock held. Reads the registrations of the epoll instance `ep`
+ * names, sorted by id, and checks that it holds the sentinel. The kernel
+ * prints all of them in one pass under the epoll lock, so the list is a
+ * single snapshot: an fd moved with dup2 while it is read cannot be missed.
+ * Returns the count, or -1 with errno set when it cannot be read or is not
+ * our instance (EBADF); the caller then keeps every charge. */
+static ssize_t read_registrations(int ep, reg_t **out) {
+    *out = NULL;
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/fdinfo/%d", ep);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t cap = 4096, len = 0;
+    char *buf = malloc(cap + 1);
+    ssize_t n = buf ? 1 : -1;
+    while (buf && (n = read(fd, buf + len, cap - len)) > 0) {
+        len += (size_t)n;
+        if (len == cap) {
+            char *bigger = realloc(buf, cap * 2 + 1);
+            if (!bigger) { n = -1; break; }
+            buf = bigger;
+            cap *= 2;
         }
     }
-    if (!__atomic_load_n(&g_dupfd_query_broken, __ATOMIC_RELAXED)) {
-        int q = fcntl(a, F_DUPFD_QUERY, dup);
-        if (q >= 0) return q ? 1 : 0;
-        if (errno == EBADF) return 0;
-        __atomic_store_n(&g_dupfd_query_broken, 1, __ATOMIC_RELAXED);
+    int read_errno = errno;
+    close(fd);
+    if (n < 0) {
+        free(buf);
+        errno = buf ? read_errno : ENOMEM;
+        return -1;
     }
-    return same_open_file_by_flags(a, dup);
+    buf[len] = '\0';
+    size_t count = 0, max = 0;
+    for (char *p = buf; (p = strstr(p, "tfd:")) != NULL; p += 4) max++;
+    reg_t *regs = malloc((max ? max : 1) * sizeof(*regs));
+    if (!regs) {
+        free(buf);
+        errno = ENOMEM;
+        return -1;
+    }
+    size_t parsed = 0;
+    int sentinel = 0;
+    for (char *p = buf; (p = strstr(p, "tfd:")) != NULL; p += 4) {
+        int tfd;
+        unsigned int events;
+        unsigned long long data;
+        if (sscanf(p, "tfd: %d events: %x data: %llx", &tfd, &events, &data) != 3) break;
+        parsed++;
+        if (data == g_sentinel_id && tfd == g_sentinel) {
+            sentinel = 1;
+            continue;
+        }
+        regs[count].id = data;
+        regs[count].tfd = tfd;
+        count++;
+    }
+    free(buf);
+    if (parsed != max || !sentinel) {
+        /* A line we could not parse, or not our instance: do not guess. */
+        if (!sentinel && !g_ep_lost) {
+            g_ep_lost = 1;
+            fprintf(stderr, "HAMi Vulkan layer: its epoll fd %d was closed by the application; exported "
+                            "memory stays charged and new charged exports fail\n", g_ep);
+        }
+        free(regs);
+        errno = sentinel ? EINVAL : EBADF;
+        return -1;
+    }
+    qsort(regs, count, sizeof(*regs), cmp_reg);
+    *out = regs;
+    return (ssize_t)count;
 }
 
-/* g_mem_lock held. Another fd of this process that is the same open file as
- * `dup` (the application dup()ed the exported fd and closed the original):
- * its number, -1 when the scan completed without one, or -2 when the scan
- * could not complete or a comparison could not tell. The layer's own dups
- * are skipped. */
-static int find_other_app_fd(int dup) {
-    DIR *dir = opendir("/proc/self/fd");
-    if (!dir) return -2;
-    int found = -1, unsure = 0;
-    struct dirent *de;
-    errno = 0;
-    while (found < 0 && (de = readdir(dir)) != NULL) {
-        if (de->d_name[0] >= '0' && de->d_name[0] <= '9') {
-            int fd = atoi(de->d_name);
-            int ours = fd == dirfd(dir);
-            for (fd_entry_t *f = g_fd_head; f && !ours; f = f->next) ours = f->dup == fd;
-            if (!ours) {
-                int s = same_open_file(fd, dup);
-                if (s == 1) found = fd;
-                else if (s < 0) unsure = 1;
-            }
-        }
-        errno = 0;
+/* g_mem_lock held. Creates the epoll instance and its sentinel on first
+ * use. 0 on success, an errno value otherwise. */
+static int create_epoll_locked(void) {
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    int sentinel = ep >= 0 ? eventfd(0, EFD_CLOEXEC) : -1;
+    int err = ep < 0 || sentinel < 0 ? errno : 0;
+    struct epoll_event ev = { 0 };
+    ev.data.u64 = (uint64_t)(uint32_t)getpid() << 32;  /* export ids never have 0 low bits */
+    if (!err && epoll_ctl(ep, EPOLL_CTL_ADD, sentinel, &ev) != 0) err = errno;
+    if (err) {
+        if (sentinel >= 0) close(sentinel);
+        if (ep >= 0) close(ep);
+        return err;
     }
-    if (found < 0 && errno != 0) unsure = 1;  /* readdir failed */
-    closedir(dir);
-    if (found >= 0) return found;
-    return unsure ? -2 : -1;
+    g_ep = ep;
+    g_sentinel = sentinel;
+    g_sentinel_id = ev.data.u64;
+    return 0;
+}
+
+/* g_mem_lock held. A private duplicate of the layer's epoll fd whose own
+ * fdinfo holds the sentinel, and the registrations read from it (*regs,
+ * *n). One operation makes all its epoll_ctl calls through this fd and
+ * closes it: the application closing or replacing g_ep meanwhile cannot
+ * redirect them to another instance. With `create`, the instance is
+ * created on first use. -1 with errno set when there is none to use. */
+static int acquire_ep_locked(int create, reg_t **regs, ssize_t *n) {
+    *regs = NULL;
+    *n = -1;
+    if (g_ep_lost) {
+        errno = EBADF;
+        return -1;
+    }
+    if (g_ep < 0) {
+        int err = create ? create_epoll_locked() : ENOENT;
+        if (err) {
+            errno = err;
+            return -1;
+        }
+    }
+    int ep = fcntl(g_ep, F_DUPFD_CLOEXEC, 0);
+    if (ep < 0) {
+        if (errno == EBADF && !g_ep_lost) {
+            g_ep_lost = 1;
+            fprintf(stderr, "HAMi Vulkan layer: its epoll fd %d was closed by the application; exported "
+                            "memory stays charged and new charged exports fail\n", g_ep);
+        }
+        return -1;
+    }
+    *n = read_registrations(ep, regs);
+    if (*n < 0) {
+        int e = errno;
+        close(ep);
+        errno = e;
+        return -1;
+    }
+    return ep;
+}
+
+static int registered(const reg_t *regs, size_t n, uint64_t id) {
+    reg_t key = { id, 0 };
+    return bsearch(&key, regs, n, sizeof(*regs), cmp_reg) != NULL;
 }
 
 static void warn_unresolved_once(void) {
@@ -217,35 +304,36 @@ static void put_payload(payload_t *p) {
     free(p);
 }
 
-/* Drops the holder of every exported fd the application no longer has open:
- * its fd is closed or now names another file, and a complete scan finds no
- * other fd of the process that is that open file. Whenever it cannot be
- * told, the hold stays and is checked again next time. Runs inside the
- * memory-op gate. */
+/* Drops the holder of every exported fd whose epoll registration is gone:
+ * the last fd of that open file has been closed. Whenever the registrations
+ * cannot be read, every hold stays and is checked again next time. Runs
+ * inside the memory-op gate. */
 static void prune_closed_fds(void) {
     fd_entry_t *gone = NULL;
     pthread_mutex_lock(&g_mem_lock);
-    fd_entry_t **pp = &g_fd_head;
-    while (*pp) {
-        int other;
-        if (same_open_file((*pp)->app_fd, (*pp)->dup) != 0) {
-            pp = &(*pp)->next;  /* still open, or cannot tell */
-        } else if ((other = find_other_app_fd((*pp)->dup)) != -1) {
-            if (other >= 0) (*pp)->app_fd = other;  /* the application kept a dup */
-            pp = &(*pp)->next;
-        } else {
-            fd_entry_t *f = *pp;
-            *pp = f->next;
-            f->next = gone;
-            gone = f;
+    reg_t *regs = NULL;
+    ssize_t n = -1;
+    int ep = g_fd_head ? acquire_ep_locked(0, &regs, &n) : -1;
+    if (ep >= 0) close(ep);
+    if (n >= 0) {
+        fd_entry_t **pp = &g_fd_head;
+        while (*pp) {
+            if (registered(regs, (size_t)n, (*pp)->id)) {
+                pp = &(*pp)->next;
+            } else {
+                fd_entry_t *f = *pp;
+                *pp = f->next;
+                f->next = gone;
+                gone = f;
+            }
         }
     }
     pthread_mutex_unlock(&g_mem_lock);
+    free(regs);
     while (gone) {
         fd_entry_t *f = gone;
         gone = f->next;
-        HAMI_TRACE("prune_closed_fds: fd %d is closed, drops its hold on %zu bytes", f->app_fd, f->payload->size);
-        close(f->dup);
+        HAMI_TRACE("prune_closed_fds: export %d is closed, drops its hold on %zu bytes", f->app_fd, f->payload->size);
         put_payload(f->payload);
         free(f);
     }
@@ -260,55 +348,114 @@ static void reclaim_closed_exports(void) {
     hami_budget_op_leave();
 }
 
-struct in_main_arg {
-    uintptr_t addr;
-    int found;
-};
+/* Set once HAMi-core has the reclaim hook. Registration is retried on every
+ * charged export until it succeeds: without the hook a closed export could
+ * keep its charge and make a later CUDA reservation fail. */
+static int g_reclaim_ready = 0;
+static pthread_mutex_t g_reclaim_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* dl_iterate_phdr reports the main program first: is arg->addr inside one
- * of its loadable segments? Works for PIE and non-PIE programs alike. */
-static int addr_in_main_program(struct dl_phdr_info *info, size_t size, void *arg) {
-    (void)size;
-    struct in_main_arg *a = arg;
-    for (int i = 0; i < info->dlpi_phnum; i++) {
-        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
-        if (ph->p_type != PT_LOAD) continue;
-        uintptr_t lo = (uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr;
-        if (a->addr >= lo && a->addr < lo + (uintptr_t)ph->p_memsz) a->found = 1;
-    }
-    return 1;
+static int ensure_reclaim_hook(void) {
+    if (__atomic_load_n(&g_reclaim_ready, __ATOMIC_ACQUIRE)) return 1;
+    pthread_mutex_lock(&g_reclaim_lock);
+    int ok = __atomic_load_n(&g_reclaim_ready, __ATOMIC_RELAXED) ||
+             hami_vk_register_reclaim(reclaim_closed_exports) == 0;
+    if (ok) __atomic_store_n(&g_reclaim_ready, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_reclaim_lock);
+    return ok;
 }
 
-static pthread_once_t g_reclaim_once = PTHREAD_ONCE_INIT;
-static void register_reclaim(void) {
-    /* HAMi-core keeps calling the hook after a Vulkan instance is gone, so
-     * the layer library must stay mapped for the life of the process. */
-    Dl_info info;
-    struct in_main_arg in_main = { (uintptr_t)reclaim_closed_exports, 0 };
-    dl_iterate_phdr(addr_in_main_program, &in_main);
-    if (dladdr((void *)reclaim_closed_exports, &info) == 0 || !info.dli_fname) {
-        HAMI_TRACE("register_reclaim: cannot locate the layer library, no reclaim hook");
-        return;
-    }
-    /* Linked into the program itself (unit tests): it is never unloaded. */
-    if (!in_main.found && !dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE)) {
-        HAMI_TRACE("register_reclaim: cannot pin the layer library, no reclaim hook");
-        return;
-    }
-    hami_budget_set_reclaim_hook(reclaim_closed_exports);
+/* g_mem_lock held. The record of `mem` on `device`, or NULL. Non-dispatchable
+ * handles are only unique per device, so the device is matched too. */
+static mem_entry_t *find_mem_locked(VkDevice device, VkDeviceMemory mem) {
+    mem_entry_t *m = g_mem_head;
+    while (m && (m->handle != mem || m->device != device)) m = m->next;
+    return m;
 }
 
-/* g_mem_lock held. The payload whose exported fd is the same open file as
- * `fd`, with a holder reference taken for the import; NULL when none (an fd
- * from elsewhere, or no way to tell). */
+/* g_mem_lock held. 1 when the open file at `tfd` is registered in `ep`
+ * under `tfd` with `id`, 0 when not, -1 when it cannot be told. Setting
+ * the registration to the values it already has succeeds only for a
+ * registered (file, number) pair and changes nothing, unlike adding and
+ * deleting a probe, which could delete a live registration if the
+ * application moved it back meanwhile. */
+static int registered_at(int ep, int tfd, uint64_t id) {
+    struct epoll_event ev = { 0 };
+    ev.data.u64 = id;
+    if (epoll_ctl(ep, EPOLL_CTL_MOD, tfd, &ev) == 0) return 1;
+    return errno == ENOENT || errno == EBADF ? 0 : -1;
+}
+
+/* g_mem_lock held. 1 when `fd` is the open file registered in `ep` under
+ * `tfd` with `id` (the only registration under that number), 0 when not,
+ * -1 when it cannot be told. The registered number itself is checked
+ * directly. For another number, kcmp(KCMP_EPOLL_TFD) compares with the
+ * registered file even when the application has closed `tfd`;
+ * F_DUPFD_QUERY (Linux 6.10) compares with the file now at `tfd`, which
+ * must then be the registered one before and after. Without both there is
+ * no safe comparison: an open file is never matched by its status flags,
+ * which would mean changing the application's file. */
+static int is_registered_file(int ep, int fd, int tfd, uint64_t id) {
+    if (fd == tfd) return registered_at(ep, fd, id);
+    if (!__atomic_load_n(&g_kcmp_broken, __ATOMIC_RELAXED)) {
+        struct kcmp_epoll_slot slot = { (uint32_t)ep, (uint32_t)tfd, 0 };
+        long r = syscall(SYS_kcmp, getpid(), getpid(), KCMP_EPOLL_TFD, fd, (unsigned long)&slot);
+        if (r == 0) return 1;
+        if (r > 0) return 0;
+        if (errno == EBADF || errno == ENOENT) return 0;
+        __atomic_store_n(&g_kcmp_broken, 1, __ATOMIC_RELAXED);  /* EPERM under seccomp, ENOSYS */
+    }
+    int q = fcntl(fd, F_DUPFD_QUERY, tfd);
+    if (q < 0) return errno == EBADF ? 0 : -1;
+    if (q == 0) return 0;
+    int at = registered_at(ep, tfd, id);
+    if (at != 1) return at;
+    return fcntl(fd, F_DUPFD_QUERY, tfd) == 1 ? 1 : -1;
+}
+
+static int cmp_int(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
+/* 1 when exactly one of the sorted `tfds` equals `tfd`. */
+static int unique_tfd(const int *tfds, size_t n, int tfd) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (tfds[mid] < tfd) lo = mid + 1; else hi = mid;
+    }
+    return lo < n && tfds[lo] == tfd && (lo + 1 == n || tfds[lo + 1] != tfd);
+}
+
+/* g_mem_lock held. The payload whose export is the open file `fd` names,
+ * with a holder reference taken for the import; NULL when none or when it
+ * cannot be told: the import is then charged on its own, which can count
+ * one payload twice but never less. The application may import the very fd
+ * the export returned, a dup of it, or a number it moved it to; an export
+ * whose number has more than one live registration is never matched. */
 static payload_t *claim_exported_payload_locked(int fd) {
-    for (fd_entry_t *f = g_fd_head; f; f = f->next) {
-        if (same_open_file(fd, f->dup) == 1) {
-            f->payload->holders++;
-            return f->payload;
+    if (fd < 0 || !g_fd_head) return NULL;
+    reg_t *regs = NULL;
+    ssize_t n = -1;
+    int ep = acquire_ep_locked(0, &regs, &n);
+    if (ep < 0) return NULL;
+    int *tfds = n > 0 ? malloc((size_t)n * sizeof(int)) : NULL;
+    payload_t *p = NULL;
+    if (tfds) {
+        for (ssize_t i = 0; i < n; i++) tfds[i] = regs[i].tfd;
+        qsort(tfds, (size_t)n, sizeof(int), cmp_int);
+        for (fd_entry_t *f = g_fd_head; f && !p; f = f->next) {
+            if (registered(regs, (size_t)n, f->id) && unique_tfd(tfds, (size_t)n, f->app_fd) &&
+                is_registered_file(ep, fd, f->app_fd, f->id) == 1) {
+                p = f->payload;
+            }
         }
     }
-    return NULL;
+    free(tfds);
+    free(regs);
+    close(ep);
+    if (p) p->holders++;
+    return p;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -427,40 +574,61 @@ hami_vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo, i
         pGetFdInfo->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
         return r;
     }
-    pthread_once(&g_reclaim_once, register_reclaim);
+    /* Memory without a HAMi charge (host memory, a GPU HAMi does not track)
+     * is exported exactly as the driver returned it. */
+    pthread_mutex_lock(&g_mem_lock);
+    mem_entry_t *m = find_mem_locked(device, pGetFdInfo->memory);
+    int charged = m && m->payload->ndev > 0;
+    pthread_mutex_unlock(&g_mem_lock);
+    if (!charged) return r;
 
     /* An open exported fd keeps the payload alive, so it holds the charge
-     * too: keep our own duplicate of it and add one holder. If that is not
-     * possible the hold could never be released, so fail the export instead;
-     * the application can retry it. */
-    int dup = fcntl(*pFd, F_DUPFD_CLOEXEC, 0);
-    int dup_errno = errno;
-    fd_entry_t *f = dup >= 0 ? calloc(1, sizeof(*f)) : NULL;
-    if (!f) {
-        if (dup >= 0) close(dup);
+     * too: register it in the epoll instance and add one holder. If that is
+     * not possible, or the reclaim hook cannot be registered, the hold could
+     * never be released, so fail the export instead; the allocation keeps
+     * its own hold and the application can retry the export. */
+    if (!ensure_reclaim_hook()) {
         close(*pFd);
         *pFd = -1;
-        HAMI_TRACE("hami_vkGetMemoryFdKHR: cannot track the export, failing it");
-        return dup < 0 && (dup_errno == EMFILE || dup_errno == ENFILE)
-                   ? VK_ERROR_TOO_MANY_OBJECTS : VK_ERROR_OUT_OF_HOST_MEMORY;
+        HAMI_TRACE("hami_vkGetMemoryFdKHR: no reclaim hook, failing the export");
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-
+    fd_entry_t *f = calloc(1, sizeof(*f));
+    int err = f ? 0 : ENOMEM;
     pthread_mutex_lock(&g_mem_lock);
-    mem_entry_t *m = g_mem_head;
-    while (m && (m->handle != pGetFdInfo->memory || m->device != device)) m = m->next;
-    if (m) {
-        m->payload->holders++;  /* released by prune_closed_fds */
-        f->app_fd = *pFd;
-        f->dup = dup;
-        f->payload = m->payload;
-        f->next = g_fd_head;
-        g_fd_head = f;
-        f = NULL;
-        dup = -1;
+    m = find_mem_locked(device, pGetFdInfo->memory);  /* it may have been freed meanwhile */
+    if (f && m) {
+        reg_t *regs = NULL;
+        ssize_t n = -1;
+        int ep = acquire_ep_locked(1, &regs, &n);
+        free(regs);
+        if (ep < 0) err = errno ? errno : EBADF;
+        /* Unique also in a forked child that shares this epoll instance;
+         * the low 32 bits are never 0, the sentinel's. */
+        if (++g_next_id == 0) ++g_next_id;
+        f->id = ((uint64_t)(uint32_t)getpid() << 32) | g_next_id;
+        struct epoll_event ev = { 0 };
+        ev.data.u64 = f->id;
+        if (!err && epoll_ctl(ep, EPOLL_CTL_ADD, *pFd, &ev) != 0) err = errno;
+        if (ep >= 0) close(ep);
+        if (!err) {
+            m->payload->holders++;  /* released by prune_closed_fds */
+            f->app_fd = *pFd;
+            f->payload = m->payload;
+            f->next = g_fd_head;
+            g_fd_head = f;
+            f = NULL;
+        }
     }
     pthread_mutex_unlock(&g_mem_lock);
     free(f);
-    if (dup >= 0) close(dup);  /* memory the layer does not track */
+    if (err) {
+        close(*pFd);
+        *pFd = -1;
+        HAMI_TRACE("hami_vkGetMemoryFdKHR: cannot track the export (errno %d), failing it", err);
+        return err == EMFILE || err == ENFILE || err == ENOSPC ? VK_ERROR_TOO_MANY_OBJECTS
+                                                                : VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     HAMI_TRACE("hami_vkGetMemoryFdKHR: memory exported as fd %d (tracked=%d)", *pFd, m != NULL);
     return r;
 }
