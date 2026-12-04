@@ -76,7 +76,7 @@ static int native_graph_headroom(void) {
     return result == CUDA_SUCCESS;
 }
 
-/** Relaunch with an isolated preload and a 768-MiB quota after checking GPU availability. */
+/** Relaunch with an isolated preload and cache after checking GPU availability. */
 static int launch_preloaded(char **argv) {
     int count = 0, pools = 0;
     if (cuInit(0) != CUDA_SUCCESS || cuDeviceGetCount(&count) != CUDA_SUCCESS || count == 0) {
@@ -109,7 +109,8 @@ static int launch_preloaded(char **argv) {
     }
     close(fd); unlink(cache);
     setenv("LD_PRELOAD", lib, 1);
-    setenv("CUDA_DEVICE_MEMORY_LIMIT", "768m", 1);
+    /* The child measures its primary-context charge before setting its quota. */
+    setenv("CUDA_DEVICE_MEMORY_LIMIT", "0", 1);
     setenv("CUDA_DEVICE_MEMORY_SHARED_CACHE", cache, 1); setenv("HAMI_GRAPH_TEST_CACHE", cache, 1);
     setenv("CUDA_DEVICE_SM_LIMIT", "100", 1); setenv("LIBVGPU_HOSTPID_BROKER", "0", 1);
     char *args[] = {argv[0], argv[1], "--preloaded", NULL};
@@ -192,6 +193,42 @@ static int read_accounting(uint64_t *usage, uint64_t *limit) {
     return valid ? 0 : 1;
 }
 
+/** Set this isolated test process's CUDA 0 quota in its private shared cache. */
+static int set_test_limit(uint64_t limit) {
+    const char *cache = getenv("HAMI_GRAPH_TEST_CACHE");
+    if (cache == NULL) {
+        fputs("FAIL: missing graph test cache\n", stderr);
+        return 1;
+    }
+    int fd = open(cache, O_RDWR);
+    if (fd < 0) {
+        perror("open(graph test cache)");
+        return 1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size != (off_t)SHARED_REGION_SIZE_MAGIC + 1) {
+        fputs("FAIL: invalid graph test cache size\n", stderr);
+        close(fd);
+        return 1;
+    }
+    shared_region_t *region = mmap(NULL, sizeof(*region), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (region == MAP_FAILED) {
+        perror("mmap(graph test cache)");
+        return 1;
+    }
+    int valid = atomic_load(&region->initialized_flag) == MULTIPROCESS_SHARED_REGION_MAGIC_FLAG &&
+                region->major_version == MAJOR_VERSION && region->minor_version == MINOR_VERSION &&
+                atomic_load(&region->proc_num) == 1 && atomic_load(&region->procs[0].pid) == getpid();
+    if (valid) {
+        region->limit[0] = limit;
+    } else {
+        fputs("FAIL: invalid graph test cache state\n", stderr);
+    }
+    munmap(region, sizeof(*region));
+    return valid ? 0 : 1;
+}
+
 /** Check retired roots remain independent after the pending cache is rebuilt. */
 static int check_retired_roots(void) {
     CUgraph graphs[2], other; CUgraphExec execs[2]; CUdeviceptr ptr, ordinary;
@@ -242,6 +279,11 @@ int main(int argc, char **argv) {
     CUcontext ctx; CUstream stream;
     CHECK(cuDevicePrimaryCtxRetain(&ctx, 0)); CHECK(cuCtxSetCurrent(ctx));
     CHECK(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
+    if (read_accounting(&usage, &limit) != 0) return 1;
+    /* A stale 800-MiB retired root plus 300 MiB must exceed the allowance.
+     * Other modes must reject two 512-MiB outputs or a stale 600 + 300 MiB. */
+    uint64_t allowance = (strcmp(argv[1], "retired-root") == 0 ? 1024ull : 768ull) * MIB;
+    if (usage > UINT64_MAX - allowance || set_test_limit(usage + allowance) != 0) return 1;
     if (strcmp(argv[1], "retired-root") == 0 || strcmp(argv[1], "context-free") == 0) {
         int result = strcmp(argv[1], "retired-root") == 0 ? check_retired_roots() : check_context_free(stream);
         CHECK(cuStreamDestroy_v2(stream));
