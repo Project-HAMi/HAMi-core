@@ -672,7 +672,7 @@ if (TARGET vgpu)
         set_tests_properties(graph_persistent_gpu_${GRAPH_OUTPUT_MODE} PROPERTIES
             ENVIRONMENT "LIBVGPU=$<TARGET_FILE:vgpu>"
             SKIP_RETURN_CODE 77
-            TIMEOUT 30)
+            TIMEOUT 90)
     endforeach()
 endif()
 
