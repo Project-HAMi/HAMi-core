@@ -1,4 +1,5 @@
 #include <dirent.h>
+#include <string.h>
 #include <time.h>
 
 #include "allocator/allocator.h"
@@ -20,21 +21,496 @@ int check_oom() {
     return ret;
 }
 
-CUresult cuArray3DCreate_v2(CUarray* arr, const CUDA_ARRAY3D_DESCRIPTOR* desc) {
+typedef struct array_allocation_struct {
+    const void *handle;  /* A CUarray or a CUmipmappedArray. */
+    CUcontext ctx;       /* The context that owns it, and its generation. */
+    cuuint64_t ctx_id;
+    CUdevice device;
+    size_t bytes;
+    struct array_allocation_struct *next;
+} array_allocation_t;
+
+static array_allocation_t *array_allocations;
+static pthread_mutex_t array_allocations_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t array_allocations_atfork_once = PTHREAD_ONCE_INIT;
+static CUcontext array_primary_ctx[CUDA_DEVICE_MAX_COUNT];
+static cuuint64_t array_primary_ctx_id[CUDA_DEVICE_MAX_COUNT];
+
+/*
+ * A forked child cannot use the parent's arrays, and the lock may have been
+ * held by a thread that does not exist in the child. Drop the inherited
+ * entries without refunds: they are charged to the parent's process slot.
+ */
+static void reset_array_allocations_after_fork(void) {
+    array_allocations_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    while (array_allocations != NULL) {
+        array_allocation_t *next = array_allocations->next;
+        free(array_allocations);
+        array_allocations = next;
+    }
+    memset(array_primary_ctx, 0, sizeof(array_primary_ctx));
+    memset(array_primary_ctx_id, 0, sizeof(array_primary_ctx_id));
+}
+
+static void register_array_allocations_atfork(void) {
+    pthread_atfork(NULL, NULL, reset_array_allocations_after_fork);
+}
+
+static void lock_array_allocations(void) {
+    pthread_once(&array_allocations_atfork_once, register_array_allocations_atfork);
+    pthread_mutex_lock(&array_allocations_mutex);
+}
+
+static CUresult checked_array_multiply(size_t *value, size_t multiplier) {
+    if (multiplier != 0 && *value > SIZE_MAX / multiplier) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    *value *= multiplier;
+    return CUDA_SUCCESS;
+}
+
+/*
+ * Sizes an array the way the driver lays it out. Leaves *bytes at 0 for a
+ * descriptor that cannot be sized here (planar or packed video formats,
+ * channel counts the driver rejects, or no width or descriptor), so the wrapper forwards
+ * it to the driver without a charge, as before array accounting.
+ */
+static CUresult array_alloc_bytes(CUarray_format format, unsigned int channels,
+                                  size_t width, size_t height, size_t depth,
+                                  size_t *bytes) {
+    size_t element = 0;
+    size_t block = 0;
+    unsigned int block_channels = 0;
+    size_t result;
+    CUresult res;
+
+    *bytes = 0;
+    /* The driver rejects other counts, so let it report the error. */
+    int channels_valid = channels == 1 || channels == 2 || channels == 4;
+    switch (format) {
+    case CU_AD_FORMAT_UNSIGNED_INT8:
+    case CU_AD_FORMAT_SIGNED_INT8:
+        element = 1;
+        break;
+    case CU_AD_FORMAT_UNSIGNED_INT16:
+    case CU_AD_FORMAT_SIGNED_INT16:
+    case CU_AD_FORMAT_HALF:
+        element = 2;
+        break;
+    case CU_AD_FORMAT_UNSIGNED_INT32:
+    case CU_AD_FORMAT_SIGNED_INT32:
+    case CU_AD_FORMAT_FLOAT:
+        element = 4;
+        break;
+#if CUDA_VERSION >= 11050
+    /* Normalized formats carry their channel count in the format. */
+    case CU_AD_FORMAT_UNORM_INT8X1:
+    case CU_AD_FORMAT_SNORM_INT8X1:
+        channels = 1;
+        element = 1;
+        break;
+    case CU_AD_FORMAT_UNORM_INT8X2:
+    case CU_AD_FORMAT_SNORM_INT8X2:
+    case CU_AD_FORMAT_UNORM_INT16X1:
+    case CU_AD_FORMAT_SNORM_INT16X1:
+        channels = 1;
+        element = 2;
+        break;
+    case CU_AD_FORMAT_UNORM_INT8X4:
+    case CU_AD_FORMAT_SNORM_INT8X4:
+    case CU_AD_FORMAT_UNORM_INT16X2:
+    case CU_AD_FORMAT_SNORM_INT16X2:
+        channels = 1;
+        element = 4;
+        break;
+    case CU_AD_FORMAT_UNORM_INT16X4:
+    case CU_AD_FORMAT_SNORM_INT16X4:
+        channels = 1;
+        element = 8;
+        break;
+    /* Block-compressed formats store 4x4 texel blocks. */
+    /* Each block format also fixes its channel count. */
+    case CU_AD_FORMAT_BC1_UNORM:
+    case CU_AD_FORMAT_BC1_UNORM_SRGB:
+        block = 8;
+        block_channels = 4;
+        break;
+    case CU_AD_FORMAT_BC4_UNORM:
+    case CU_AD_FORMAT_BC4_SNORM:
+        block = 8;
+        block_channels = 1;
+        break;
+    case CU_AD_FORMAT_BC2_UNORM:
+    case CU_AD_FORMAT_BC2_UNORM_SRGB:
+    case CU_AD_FORMAT_BC3_UNORM:
+    case CU_AD_FORMAT_BC3_UNORM_SRGB:
+    case CU_AD_FORMAT_BC7_UNORM:
+    case CU_AD_FORMAT_BC7_UNORM_SRGB:
+        block = 16;
+        block_channels = 4;
+        break;
+    case CU_AD_FORMAT_BC5_UNORM:
+    case CU_AD_FORMAT_BC5_SNORM:
+        block = 16;
+        block_channels = 2;
+        break;
+    case CU_AD_FORMAT_BC6H_UF16:
+    case CU_AD_FORMAT_BC6H_SF16:
+        block = 16;
+        block_channels = 3;
+        break;
+#endif
+    default:
+        return CUDA_SUCCESS;
+    }
+    if (width == 0) {
+        return CUDA_SUCCESS;
+    }
+    height = height == 0 ? 1 : height;
+    depth = depth == 0 ? 1 : depth;
+    if (block != 0) {
+        if (channels != block_channels) {
+            return CUDA_SUCCESS;
+        }
+        width = width / 4 + (width % 4 != 0);
+        height = height / 4 + (height % 4 != 0);
+        result = block;
+    } else {
+        if (!channels_valid) {
+            return CUDA_SUCCESS;
+        }
+        result = element;
+        if ((res = checked_array_multiply(&result, channels)) != CUDA_SUCCESS) {
+            return res;
+        }
+    }
+    if ((res = checked_array_multiply(&result, width)) != CUDA_SUCCESS ||
+        (res = checked_array_multiply(&result, height)) != CUDA_SUCCESS ||
+        (res = checked_array_multiply(&result, depth)) != CUDA_SUCCESS) {
+        return res;
+    }
+    *bytes = result;
+    return CUDA_SUCCESS;
+}
+
+static CUresult compute_array_alloc_bytes_checked(const CUDA_ARRAY_DESCRIPTOR *desc,
+                                                  size_t *bytes) {
+    if (desc == NULL) {
+        *bytes = 0;
+        return CUDA_SUCCESS;
+    }
+    return array_alloc_bytes(desc->Format, desc->NumChannels, desc->Width,
+                             desc->Height, 1, bytes);
+}
+
+static CUresult compute_3d_array_alloc_bytes_checked(const CUDA_ARRAY3D_DESCRIPTOR *desc,
+                                                     size_t *bytes) {
+    *bytes = 0;
+    if (desc == NULL) {
+        return CUDA_SUCCESS;
+    }
+#ifdef CUDA_ARRAY3D_SPARSE
+    /* Sparse arrays get no backing memory until it is mapped. */
+    if (desc->Flags & CUDA_ARRAY3D_SPARSE) {
+        return CUDA_SUCCESS;
+    }
+#endif
+#ifdef CUDA_ARRAY3D_DEFERRED_MAPPING
+    if (desc->Flags & CUDA_ARRAY3D_DEFERRED_MAPPING) {
+        return CUDA_SUCCESS;
+    }
+#endif
+    return array_alloc_bytes(desc->Format, desc->NumChannels, desc->Width,
+                             desc->Height, desc->Depth, bytes);
+}
+
+/*
+ * Sums every mip level, each half the size of the one before it. Layered and
+ * cubemap arrays keep their layer count (Depth) on every level. Leaves *bytes
+ * at 0 when the array cannot be sized here, like array_alloc_bytes.
+ */
+static CUresult compute_mipmapped_array_alloc_bytes_checked(const CUDA_ARRAY3D_DESCRIPTOR *desc,
+                                                            unsigned int levels,
+                                                            size_t *bytes) {
+    size_t width, height, depth, level_bytes, largest, total = 0;
+    unsigned int full_levels;
+    int keep_depth;
+    CUresult res;
+
+    *bytes = 0;
+    if (desc == NULL) {
+        return CUDA_SUCCESS;
+    }
+#ifdef CUDA_ARRAY3D_SPARSE
+    if (desc->Flags & CUDA_ARRAY3D_SPARSE) {
+        return CUDA_SUCCESS;
+    }
+#endif
+#ifdef CUDA_ARRAY3D_DEFERRED_MAPPING
+    if (desc->Flags & CUDA_ARRAY3D_DEFERRED_MAPPING) {
+        return CUDA_SUCCESS;
+    }
+#endif
+    keep_depth = (desc->Flags & (CUDA_ARRAY3D_LAYERED | CUDA_ARRAY3D_CUBEMAP)) != 0;
+    width = desc->Width;
+    height = desc->Height;
+    depth = desc->Depth;
+    /*
+     * The driver clamps the level count to [1, 1 + floor(log2(largest
+     * dimension))], where layers do not count as a dimension.
+     */
+    largest = width > height ? width : height;
+    if (!keep_depth && depth > largest) {
+        largest = depth;
+    }
+    for (full_levels = 1; largest > 1; largest /= 2) {
+        full_levels++;
+    }
+    if (levels == 0) {
+        levels = 1;
+    } else if (levels > full_levels) {
+        levels = full_levels;
+    }
+    for (unsigned int level = 0; level < levels; level++) {
+        res = array_alloc_bytes(desc->Format, desc->NumChannels, width, height, depth,
+                                &level_bytes);
+        if (res != CUDA_SUCCESS) {
+            return res;
+        }
+        if (level_bytes == 0) {
+            return CUDA_SUCCESS;
+        }
+        if (total > SIZE_MAX - level_bytes) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        total += level_bytes;
+        width = width > 1 ? width / 2 : 1;
+        height = height > 1 ? height / 2 : height;
+        if (!keep_depth) {
+            depth = depth > 1 ? depth / 2 : depth;
+        }
+    }
+    *bytes = total;
+    return CUDA_SUCCESS;
+}
+
+/*
+ * Reserves an array's bytes before the driver allocates it. On success the
+ * memory-op gate stays held, like add_chunk, so a usage sample never sees the
+ * reservation without the allocation; finish_array_allocation releases it.
+ */
+static CUresult begin_array_allocation(size_t bytes, array_allocation_t **allocation) {
+    array_allocation_t *new_allocation;
+    CUdevice device;
+    CUresult res;
+
+    memory_op_enter();
+    res = cuCtxGetDevice(&device);
+    if (res != CUDA_SUCCESS) {
+        memory_op_leave();
+        return res;
+    }
+    new_allocation = calloc(1, sizeof(*new_allocation));
+    if (new_allocation == NULL) {
+        memory_op_leave();
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    if (reserve_device_memory(device, bytes) != 0) {
+        free(new_allocation);
+        memory_op_leave();
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    new_allocation->device = device;
+    new_allocation->bytes = bytes;
+    if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetCurrent, &new_allocation->ctx) == CUDA_SUCCESS &&
+        new_allocation->ctx != NULL) {
+        new_allocation->ctx_id = graph_context_id(new_allocation->ctx);
+    }
+    *allocation = new_allocation;
+    return CUDA_SUCCESS;
+}
+
+/* Tracks a created array, or refunds a failed one, then leaves the gate. */
+static CUresult finish_array_allocation(CUresult res, array_allocation_t *allocation,
+                                        const void *handle) {
+    if (res == CUDA_SUCCESS) {
+        lock_array_allocations();
+        allocation->handle = handle;
+        allocation->next = array_allocations;
+        array_allocations = allocation;
+        pthread_mutex_unlock(&array_allocations_mutex);
+    } else {
+        release_device_memory(allocation->device, allocation->bytes);
+        free(allocation);
+    }
+    memory_op_leave();
+    return res;
+}
+
+static int remove_array_allocation(const void *handle, CUdevice *device, size_t *bytes) {
+    array_allocation_t **current = &array_allocations;
+
+    while (*current != NULL) {
+        if ((*current)->handle == handle) {
+            array_allocation_t *allocation = *current;
+
+            *current = allocation->next;
+            *device = allocation->device;
+            *bytes = allocation->bytes;
+            free(allocation);
+            return 1;
+        }
+        current = &(*current)->next;
+    }
+    return 0;
+}
+
+/*
+ * Called with the gate and the registry lock held across the driver destroy,
+ * so a handle the driver reuses at once cannot be tracked before this one is
+ * removed. Refunds the array only when the driver destroyed it.
+ */
+static void forget_array_allocation(CUresult res, const void *handle) {
+    size_t bytes;
+    CUdevice device;
+    int found;
+
+    found = res == CUDA_SUCCESS && remove_array_allocation(handle, &device, &bytes);
+    pthread_mutex_unlock(&array_allocations_mutex);
+    if (found) {
+        release_device_memory(device, bytes);
+    }
+    memory_op_leave();
+}
+
+/*
+ * CUDA frees a context's arrays when the context is destroyed, so refund the
+ * ones that context created. Called only after a successful teardown.
+ */
+void array_context_destroyed(CUcontext ctx, cuuint64_t id) {
+    array_allocation_t *detached = NULL;
+    array_allocation_t **current;
+
+    if (ctx == NULL) {
+        return;
+    }
+    memory_op_enter();
+    lock_array_allocations();
+    current = &array_allocations;
+    while (*current != NULL) {
+        array_allocation_t *allocation = *current;
+
+        if (allocation->ctx == ctx && allocation->ctx_id == id) {
+            *current = allocation->next;
+            allocation->next = detached;
+            detached = allocation;
+        } else {
+            current = &allocation->next;
+        }
+    }
+    pthread_mutex_unlock(&array_allocations_mutex);
+    while (detached != NULL) {
+        array_allocation_t *next = detached->next;
+
+        release_device_memory(detached->device, detached->bytes);
+        free(detached);
+        detached = next;
+    }
+    memory_op_leave();
+}
+
+/* Remembers a device's primary context, whose teardown has no handle. */
+void array_primary_context(CUdevice dev, CUcontext ctx) {
+    cuuint64_t id;
+
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        return;
+    }
+    id = graph_context_id(ctx);
+    lock_array_allocations();
+    array_primary_ctx[dev] = ctx;
+    array_primary_ctx_id[dev] = id;
+    pthread_mutex_unlock(&array_allocations_mutex);
+}
+
+/* A final release or a reset destroys the primary context and its arrays. */
+void array_primary_context_released(CUdevice dev, int reset) {
+    CUcontext ctx;
+    cuuint64_t id;
+
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        return;
+    }
+    lock_array_allocations();
+    ctx = array_primary_ctx[dev];
+    id = array_primary_ctx_id[dev];
+    if (!reset) {
+        array_primary_ctx[dev] = NULL;
+        array_primary_ctx_id[dev] = 0;
+    }
+    pthread_mutex_unlock(&array_allocations_mutex);
+    array_context_destroyed(ctx, id);
+    if (reset && ctx != NULL) {
+        /* The handle survives a reset; record its new generation. */
+        array_primary_context(dev, ctx);
+    }
+}
+
+CUresult cuArray3DCreate_v2(CUarray *arr, const CUDA_ARRAY3D_DESCRIPTOR *desc) {
+    array_allocation_t *allocation;
+    size_t bytes;
+    CUresult res;
+
     LOG_DEBUG("cuArray3DCreate_v2");
-    return CUDA_OVERRIDE_CALL(cuda_library_entry, cuArray3DCreate_v2, arr, desc);
+    res = compute_3d_array_alloc_bytes_checked(desc, &bytes);
+    if (res != CUDA_SUCCESS) {
+        return res;
+    }
+    if (bytes == 0 || arr == NULL) {
+        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuArray3DCreate_v2, arr, desc);
+    }
+    ENSURE_RUNNING();
+    res = begin_array_allocation(bytes, &allocation);
+    if (res != CUDA_SUCCESS) {
+        return res;
+    }
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuArray3DCreate_v2, arr, desc);
+    return finish_array_allocation(res, allocation, res == CUDA_SUCCESS ? *arr : NULL);
 }
 
 
-CUresult cuArrayCreate_v2(CUarray* arr, const CUDA_ARRAY_DESCRIPTOR* desc) {
+CUresult cuArrayCreate_v2(CUarray *arr, const CUDA_ARRAY_DESCRIPTOR *desc) {
+    array_allocation_t *allocation;
+    size_t bytes;
+    CUresult res;
+
     LOG_DEBUG("cuArrayCreate_v2");
-    return CUDA_OVERRIDE_CALL(cuda_library_entry, cuArrayCreate_v2, arr, desc);
+    res = compute_array_alloc_bytes_checked(desc, &bytes);
+    if (res != CUDA_SUCCESS) {
+        return res;
+    }
+    if (bytes == 0 || arr == NULL) {
+        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuArrayCreate_v2, arr, desc);
+    }
+    ENSURE_RUNNING();
+    res = begin_array_allocation(bytes, &allocation);
+    if (res != CUDA_SUCCESS) {
+        return res;
+    }
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuArrayCreate_v2, arr, desc);
+    return finish_array_allocation(res, allocation, res == CUDA_SUCCESS ? *arr : NULL);
 }
 
 
 CUresult cuArrayDestroy(CUarray arr) {
+    CUresult res;
+
     LOG_DEBUG("cuArrayDestroy");
-    return CUDA_OVERRIDE_CALL(cuda_library_entry, cuArrayDestroy, arr);
+    memory_op_enter();
+    lock_array_allocations();
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuArrayDestroy, arr);
+    forget_array_allocation(res, arr);
+    return res;
 }
 
 CUresult cuMemoryAllocate(CUdeviceptr* dptr, size_t bytesize, void* data) {
@@ -471,26 +947,47 @@ CUresult cuMemGetInfo_v2(size_t* free, size_t* total) {
 }
 #endif
 
-CUresult cuMipmappedArrayCreate(CUmipmappedArray* pHandle, 
-                                          const CUDA_ARRAY3D_DESCRIPTOR* pMipmappedArrayDesc, 
-                                          unsigned int numMipmapLevels) {
-    // TODO: compute bytesize
+CUresult cuMipmappedArrayCreate(CUmipmappedArray* pHandle,
+                                const CUDA_ARRAY3D_DESCRIPTOR* pMipmappedArrayDesc,
+                                unsigned int numMipmapLevels) {
+    array_allocation_t *allocation;
+    size_t bytes;
+    CUresult res;
+
     LOG_DEBUG("cuMipmappedArrayCreate\n");
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuMipmappedArrayCreate, pHandle, pMipmappedArrayDesc, numMipmapLevels);
+    res = compute_mipmapped_array_alloc_bytes_checked(pMipmappedArrayDesc, numMipmapLevels,
+                                                      &bytes);
     if (res != CUDA_SUCCESS) {
         return res;
     }
-    if (check_oom()) {
-        CUDA_OVERRIDE_CALL(cuda_library_entry,cuMipmappedArrayDestroy, *pHandle);
-        return CUDA_ERROR_OUT_OF_MEMORY;
+    if (bytes == 0 || pHandle == NULL) {
+        /* Cannot be sized here: keep the old after-the-fact check. */
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMipmappedArrayCreate, pHandle,
+                                 pMipmappedArrayDesc, numMipmapLevels);
+        if (res == CUDA_SUCCESS && check_oom()) {
+            CUDA_OVERRIDE_CALL(cuda_library_entry, cuMipmappedArrayDestroy, *pHandle);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        return res;
     }
-    return res;
+    ENSURE_RUNNING();
+    res = begin_array_allocation(bytes, &allocation);
+    if (res != CUDA_SUCCESS) {
+        return res;
+    }
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMipmappedArrayCreate, pHandle,
+                             pMipmappedArrayDesc, numMipmapLevels);
+    return finish_array_allocation(res, allocation, res == CUDA_SUCCESS ? *pHandle : NULL);
 }
 
 CUresult cuMipmappedArrayDestroy(CUmipmappedArray hMipmappedArray) {
-    // TODO: compute bytesize
+    CUresult res;
+
     LOG_DEBUG("cuMipmappedArrayDestroy\n");
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuMipmappedArrayDestroy, hMipmappedArray);
+    memory_op_enter();
+    lock_array_allocations();
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMipmappedArrayDestroy, hMipmappedArray);
+    forget_array_allocation(res, hMipmappedArray);
     return res;
 }
 

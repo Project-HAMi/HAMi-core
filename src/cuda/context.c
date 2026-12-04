@@ -120,6 +120,7 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     if (res == CUDA_SUCCESS) {
         graph_primary_context(dev, *pctx);
         module_primary_context(dev, *pctx);
+        array_primary_context(dev, *pctx);
         if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT)
             __atomic_add_fetch(&primary_context_retains[dev], 1, __ATOMIC_RELAXED);
     }
@@ -180,6 +181,7 @@ CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
             ctx_activate[dev] = 0;
             graph_primary_context_released(dev, 0);
             module_primary_context_released(dev, 0);
+            array_primary_context_released(dev, 0);
         }
     }
     pthread_cleanup_pop(1);
@@ -214,6 +216,7 @@ CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
     if (res == CUDA_SUCCESS) {
         graph_primary_context_released(dev, 1);
         module_primary_context_released(dev, 1);
+        array_primary_context_released(dev, 1);
     }
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
@@ -270,6 +273,7 @@ CUresult cuGreenCtxDestroy(CUgreenCtx green) {
     if (res == CUDA_SUCCESS && ctx != NULL) {
         graph_context_destroyed(ctx, id);
         module_context_destroyed(ctx, id);
+        array_context_destroyed(ctx, id);
     }
     pthread_cleanup_pop(1);
     return res;
@@ -301,6 +305,7 @@ CUresult cuCtxDestroy_v2 ( CUcontext ctx ){
     if (res == CUDA_SUCCESS) {
         graph_context_destroyed(ctx, id);
         module_context_destroyed(ctx, id);
+        array_context_destroyed(ctx, id);
     }
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
