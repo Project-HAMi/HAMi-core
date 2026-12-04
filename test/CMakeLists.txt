@@ -682,6 +682,20 @@ add_test(NAME vulkan_layer
     COMMAND test_vulkan_layer $<TARGET_FILE:vgpu_vk>)
 set_tests_properties(vulkan_layer PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
 
+# Links the production vkCreateInstance hook and registry and fails one
+# malloc through --wrap, so it needs no GPU.
+add_executable(test_vulkan_instance
+    ${TEST_CPP_SOURCE_DIR}/vulkan/test_instance.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/vulkan/layer.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/vulkan/dispatch.c)
+target_include_directories(test_vulkan_instance PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+# layer.c uses RTLD_DEFAULT, which needs _GNU_SOURCE as in the library build.
+target_compile_definitions(test_vulkan_instance PRIVATE _GNU_SOURCE)
+target_link_libraries(test_vulkan_instance vulkan_headers -lpthread -ldl)
+target_link_options(test_vulkan_instance PRIVATE -Wl,--wrap=malloc)
+add_test(NAME vulkan_instance COMMAND test_vulkan_instance)
+set_tests_properties(vulkan_instance PROPERTIES TIMEOUT 10)
+
 # Links the production memory-properties hook and registry; budget and
 # device lookup are stubbed in the test, so it needs no GPU.
 add_executable(test_vulkan_memprops
