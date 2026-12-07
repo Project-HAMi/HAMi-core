@@ -65,6 +65,13 @@ void array_primary_context_released(CUdevice dev, int reset) {
 void array_context_destroyed(CUcontext ctx, cuuint64_t id) {
     (void)ctx; (void)id;
 }
+void chunk_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; }
+void chunk_primary_context_released(CUdevice dev, int reset) {
+    (void)dev; (void)reset;
+}
+void chunk_context_destroyed(CUcontext ctx, cuuint64_t id) {
+    (void)ctx; (void)id;
+}
 /* The real gate defers the cancel until memory_op_leave.  Stubbed out, this
  * still covers the lease cleanup for a cancel in the driver call. */
 void memory_op_enter(void) {}
