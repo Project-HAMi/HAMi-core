@@ -67,6 +67,19 @@ int hami_core_cuda_index_for_uuid(const uint8_t uuid[16]);
  * Vulkan layer uses it for its single-GPU zero-UUID fallback. */
 int hami_core_device_count(void);
 
+/* Bracket the layer's call down to vkCreateDevice for a physical device that
+ * maps to CUDA ordinal `dev`. Until the host PID is known, the PID that
+ * appears in NVML's process list for that GPU in between is taken as this
+ * process's host PID, which the SM limit needs. `created` is non-zero when
+ * vkCreateDevice succeeded. Every _begin needs exactly one _end on the same
+ * thread; calls for different devices are serialized. */
+void hami_core_vk_create_device_begin(int dev);
+void hami_core_vk_create_device_end(int dev, int created);
+
+/* Microseconds to wait before a vkQueueSubmit on CUDA ordinal `dev`, so the
+ * pod stays near CUDA_DEVICE_SM_LIMIT. 0 when the device has no SM limit. */
+uint32_t hami_core_vk_submit_delay_us(int dev);
+
 #ifdef __cplusplus
 }
 #endif

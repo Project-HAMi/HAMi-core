@@ -9,8 +9,10 @@
 
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
+#include "include/log_utils.h"
 #include "allocator/allocator.h"
 #include "multiprocess/multiprocess_memory_limit.h"
+#include "multiprocess/multiprocess_utilization_watcher.h"
 
 #define HAMI_EXPORT __attribute__((visibility("default")))
 
@@ -110,6 +112,89 @@ HAMI_EXPORT void hami_core_memory_op_leave(void) {
 HAMI_EXPORT uint64_t hami_core_get_memory_limit(int dev) {
     hami_core_init();
     return get_current_device_memory_limit(dev);
+}
+
+extern int pidfound;
+void ensure_post_init(void);
+
+/* Host PID detection for a Vulkan-only process. NVML lists a Vulkan process
+ * as a compute process from its first vkCreateDevice on, so the layer
+ * brackets that call: the PID that appears on the device in between is this
+ * process's host PID. The node-wide postinit lock serializes the probe with
+ * other HAMi processes that probe at the same time. */
+static void format_cuda_uuid(const CUuuid *u, char out[48]);
+static pthread_mutex_t g_vk_probe_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Set on the thread between a _begin that took g_vk_probe_lock and its _end. */
+static __thread int t_vk_probe_locked;
+static nvmlProcessInfo_v1_t g_vk_before[SHARED_REGION_MAX_PROCESS_NUM];
+static unsigned int g_vk_n_before;
+static nvmlDevice_t g_vk_probe_dev;
+static int g_vk_probing;
+static int g_vk_postinit_locked;
+
+static int vk_nvml_device(int dev, nvmlDevice_t *out) {
+    CUdevice cu;
+    CUuuid uuid;
+    char s[48];
+    if (cuDeviceGet(&cu, dev) != CUDA_SUCCESS || cuDeviceGetUuid(&uuid, cu) != CUDA_SUCCESS)
+        return -1;
+    format_cuda_uuid(&uuid, s);
+    return nvmlDeviceGetHandleByUUID(s, out) == NVML_SUCCESS ? 0 : -1;
+}
+
+HAMI_EXPORT void hami_core_vk_create_device_begin(int dev) {
+    if (hami_core_init() != 0 || dev < 0) return;
+    ensure_post_init();
+    pthread_mutex_lock(&g_vk_probe_lock);
+    t_vk_probe_locked = 1;
+    g_vk_probing = 0;
+    if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) == 1) return;  /* unlocked in _end */
+    if (vk_nvml_device(dev, &g_vk_probe_dev) != 0) return;
+    g_vk_postinit_locked = lock_postinit();
+    g_vk_n_before = SHARED_REGION_MAX_PROCESS_NUM;
+    if (nvmlDeviceGetComputeRunningProcesses(g_vk_probe_dev, &g_vk_n_before, g_vk_before) != NVML_SUCCESS) {
+        if (g_vk_postinit_locked) unlock_postinit();
+        g_vk_postinit_locked = 0;
+        return;
+    }
+    g_vk_probing = 1;
+}
+
+HAMI_EXPORT void hami_core_vk_create_device_end(int dev, int created) {
+    (void)dev;
+    if (!t_vk_probe_locked) return;
+    t_vk_probe_locked = 0;
+    if (g_vk_probing) {
+        nvmlProcessInfo_v1_t after[SHARED_REGION_MAX_PROCESS_NUM];
+        unsigned int n_after = SHARED_REGION_MAX_PROCESS_NUM, found = 0, n_new = 0;
+        if (created &&
+            nvmlDeviceGetComputeRunningProcesses(g_vk_probe_dev, &n_after, after) == NVML_SUCCESS) {
+            for (unsigned int i = 0; i < n_after; i++) {
+                int seen = 0;
+                for (unsigned int j = 0; j < g_vk_n_before && !seen; j++)
+                    seen = after[i].pid == g_vk_before[j].pid;
+                if (!seen) {
+                    found = after[i].pid;
+                    n_new++;
+                }
+            }
+        }
+        if (n_new == 1 && set_host_pid((int)found) == 0) {
+            LOG_INFO("hostPid=%u from vkCreateDevice", found);
+            __atomic_store_n(&pidfound, 1, __ATOMIC_RELEASE);
+        } else if (created) {
+            LOG_WARN("host pid from vkCreateDevice: %u new processes, not set", n_new);
+        }
+        if (g_vk_postinit_locked) unlock_postinit();
+        g_vk_postinit_locked = 0;
+        g_vk_probing = 0;
+    }
+    pthread_mutex_unlock(&g_vk_probe_lock);
+    if (created) init_utilization_watcher();
+}
+
+HAMI_EXPORT uint32_t hami_core_vk_submit_delay_us(int dev) {
+    return vk_submit_delay_us(dev);
 }
 
 /* Formats a CUDA device UUID the way NVML prints one. */

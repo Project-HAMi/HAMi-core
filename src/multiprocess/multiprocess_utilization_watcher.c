@@ -36,6 +36,17 @@ static int cached_sm_limit[CUDA_DEVICE_MAX_COUNT] = {0};
 static _Atomic int cached_util_switch;
 /* Chosen at init, before the watcher thread starts. */
 static struct timespec watcher_interval;
+/* Set once the watcher has been started (or found unnecessary); the CUDA
+ * path and the Vulkan layer may both ask for it. */
+static int watcher_started = 0;
+
+/* Vulkan submits carry no grid size to charge, so the layer instead waits
+ * before each vkQueueSubmit. The watcher raises this per-device wait while
+ * the pod is above its SM limit and lowers it while below, with the same
+ * measured pod utilization the CUDA token bucket uses. */
+#define VK_SUBMIT_DELAY_MAX_US 200000
+static volatile uint32_t g_vk_submit_delay_us[CUDA_DEVICE_MAX_COUNT] = {0};
+static volatile int g_vk_active[CUDA_DEVICE_MAX_COUNT] = {0};
 
 void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
   CUdevice device_id;
@@ -86,6 +97,33 @@ CHECK:
       }
       after_cuda_cores = before_cuda_cores - kernel_size;
   } while (!CAS(&g_cur_cuda_cores[device_id], before_cuda_cores, after_cuda_cores));
+}
+
+/* Next submit delay for a device: one step toward the limit per watcher
+ * tick, larger when utilization is far from it. */
+static uint32_t vk_delay_step(int up_limit, int user_current, uint32_t cur) {
+  int diff = abs(up_limit - user_current) < 5 ? 5 : abs(up_limit - user_current);
+  /* The step grows with the current delay: the delay that holds a given
+   * limit varies from a few ms to tens of ms between workloads. NVML
+   * reports utilization over the last second while the watcher ticks every
+   * 120 ms, so the gain is kept low to avoid overshoot. */
+  int64_t step = ((int64_t)cur + 5000) * diff / 512;
+  int64_t next = user_current > up_limit ? (int64_t)cur + step : (int64_t)cur - step;
+  if (next < 0) next = 0;
+  if (next > VK_SUBMIT_DELAY_MAX_US) next = VK_SUBMIT_DELAY_MAX_US;
+  return (uint32_t)next;
+}
+
+uint32_t vk_submit_delay_us(int device_id) {
+  if (device_id < 0 || device_id >= CUDA_DEVICE_MAX_COUNT) return 0;
+  if (cached_sm_limit[device_id] <= 0 || cached_sm_limit[device_id] >= 100) return 0;
+  if (!__atomic_load_n(&g_vk_active[device_id], __ATOMIC_RELAXED))
+    __atomic_store_n(&g_vk_active[device_id], 1, __ATOMIC_RELAXED);
+  /* Publish activity to vGPUmonitor as rate_limiter does. */
+  int rk = get_recent_kernel();
+  if (rk >= 0 && rk != 2) cas_recent_kernel(rk, 2);
+  if (!atomic_load_explicit(&cached_util_switch, memory_order_relaxed)) return 0;
+  return __atomic_load_n(&g_vk_submit_delay_us[device_id], __ATOMIC_RELAXED);
 }
 
 static void change_token(int64_t delta, int device_id) {
@@ -354,6 +392,12 @@ void* utilization_watcher() {
             if ((userutil[dev] <= 100) && (userutil[dev] >= 0)) {
               share[dev] = delta(cached_sm_limit[dev], userutil[dev], share[dev], dev);
               change_token(share[dev], dev);
+              if (__atomic_load_n(&g_vk_active[dev], __ATOMIC_RELAXED)) {
+                uint32_t d = vk_delay_step(cached_sm_limit[dev], userutil[dev],
+                    __atomic_load_n(&g_vk_submit_delay_us[dev], __ATOMIC_RELAXED));
+                __atomic_store_n(&g_vk_submit_delay_us[dev], d, __ATOMIC_RELAXED);
+                LOG_INFO("device %d: vulkan submit delay %u us", dev, d);
+              }
             }
 
             LOG_INFO("device %d: userutil=%d currentcores=%ld total=%ld limit=%d share=%ld\n",
@@ -363,10 +407,29 @@ void* utilization_watcher() {
     }
 }
 
+/* A forked child has no watcher thread; let it start its own. */
+static void watcher_after_fork_child(void) {
+    __atomic_store_n(&watcher_started, 0, __ATOMIC_RELAXED);
+    for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
+        __atomic_store_n(&g_vk_submit_delay_us[dev], 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_vk_active[dev], 0, __ATOMIC_RELAXED);
+    }
+}
+
+static void watcher_register_atfork(void) {
+    pthread_atfork(NULL, NULL, watcher_after_fork_child);
+}
+
 void init_utilization_watcher() {
     unsigned int device_count;
+    static pthread_once_t atfork_once = PTHREAD_ONCE_INIT;
+    pthread_once(&atfork_once, watcher_register_atfork);
+    if (__atomic_exchange_n(&watcher_started, 1, __ATOMIC_ACQ_REL)) {
+        return;
+    }
     if (nvmlDeviceGetCount(&device_count) != NVML_SUCCESS) {
         LOG_WARN("nvmlDeviceGetCount failed");
+        __atomic_store_n(&watcher_started, 0, __ATOMIC_RELEASE);
         return;
     }
 

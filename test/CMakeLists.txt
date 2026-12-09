@@ -328,7 +328,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections,--wrap=malloc,--wrap=calloc")
     elseif (TEST_TARGET_NAME STREQUAL "test_sm_limiter_step"
-            OR TEST_TARGET_NAME STREQUAL "test_utilization_watcher_interval")
+            OR TEST_TARGET_NAME STREQUAL "test_utilization_watcher_interval"
+            OR TEST_TARGET_NAME STREQUAL "test_vk_submit_delay")
         # Includes the watcher source to reach its static helpers and stubs
         # the shared region, so it needs no GPU.
         add_executable(${TEST_TARGET_NAME}
@@ -502,7 +503,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_array_memory_accounting")
         target_link_libraries(${TEST_TARGET_NAME} -lpthread)
     elseif (TEST_TARGET_NAME STREQUAL "test_sm_limiter_step"
-            OR TEST_TARGET_NAME STREQUAL "test_utilization_watcher_interval")
+            OR TEST_TARGET_NAME STREQUAL "test_utilization_watcher_interval"
+            OR TEST_TARGET_NAME STREQUAL "test_vk_submit_delay")
         target_link_libraries(${TEST_TARGET_NAME} -lpthread)
     elseif (TEST_TARGET_NAME STREQUAL "test_memory_index_map"
             OR TEST_TARGET_NAME STREQUAL "test_memory_limit_refusals"
@@ -848,6 +850,10 @@ add_test(NAME utilization_watcher_interval
     COMMAND test_utilization_watcher_interval)
 set_tests_properties(utilization_watcher_interval PROPERTIES TIMEOUT 10)
 
+# The Vulkan submit delay follows the SM limit (#461).
+add_test(NAME vk_submit_delay COMMAND test_vk_submit_delay)
+set_tests_properties(vk_submit_delay PROPERTIES TIMEOUT 10)
+
 add_test(NAME graph_capture_lifecycle COMMAND test_graph_capture_lifecycle)
 set_tests_properties(graph_capture_lifecycle PROPERTIES TIMEOUT 15)
 
@@ -952,3 +958,12 @@ target_include_directories(test_vulkan_alloc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(test_vulkan_alloc vulkan_headers -lpthread -ldl)
 add_test(NAME vulkan_alloc COMMAND test_vulkan_alloc)
 set_tests_properties(vulkan_alloc PROPERTIES TIMEOUT 10)
+
+add_executable(test_vulkan_submit
+    ${TEST_CPP_SOURCE_DIR}/vulkan/test_submit.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/vulkan/hooks_submit.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/vulkan/dispatch.c)
+target_include_directories(test_vulkan_submit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(test_vulkan_submit vulkan_headers -lpthread)
+add_test(NAME vulkan_submit COMMAND test_vulkan_submit)
+set_tests_properties(vulkan_submit PROPERTIES TIMEOUT 10)

@@ -1086,6 +1086,13 @@ void postInit(){
  * initialize the driver (compiler children, tools) do not queue on the lock. */
 static void hostpidInit(void) {
     ensure_post_init();
+    /* The Vulkan layer may have found the host PID already, around the
+     * process's first vkCreateDevice; probing again would fail, since the
+     * process is then listed before the probe retains a context. */
+    if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) == 1) {
+        init_utilization_watcher();
+        return;
+    }
     int broker_enabled = hostpid_broker_enabled(
         getenv("LIBVGPU_HOSTPID_BROKER"));
     nvmlReturn_t res;

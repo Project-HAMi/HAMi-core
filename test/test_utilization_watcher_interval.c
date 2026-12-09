@@ -73,18 +73,23 @@ int main(void) {
     check(polls_every(out_of_range, 2, &g_idle_wait), "limits outside 1..99 do not need the limiter: 1 s");
     check(polls_every(one_limited, 2, &g_idle_wait), "devices past count are ignored: 1 s");
 
+    /* Each case starts the watcher as a fresh process does. */
     policy_switch = 1;
     attribute_result = CUDA_ERROR_INVALID_DEVICE;
+    watcher_started = 0;
     init_utilization_watcher();
     check(cached_sm_limit[0] == 0, "no throttling when device capacity is unavailable");
     attribute_result = CUDA_SUCCESS;
+    watcher_started = 0;
     init_utilization_watcher();
     check(cached_util_switch == 1, "enforcement enabled before the first poll");
     policy_switch = 0;
+    watcher_started = 0;
     init_utilization_watcher();
     check(cached_util_switch == 0, "disabled policy respected at startup");
     policy_switch = 1;
     thread_result = EAGAIN;
+    watcher_started = 0;
     init_utilization_watcher();
     check(cached_util_switch == 0, "failed watcher startup cannot block launches on missing refills");
 
