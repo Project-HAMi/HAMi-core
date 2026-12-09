@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
@@ -176,6 +177,21 @@ HAMI_EXPORT void hami_core_vk_create_device_end(int dev, int created) {
                 if (!seen) {
                     found = after[i].pid;
                     n_new++;
+                }
+            }
+        }
+        /* A process that used CUDA first (Isaac Sim starts PhysX before its
+         * renderer) is listed before vkCreateDevice, so nothing new appears.
+         * NVML then reports the PID in this process's own namespace on newer
+         * drivers, and with no PID namespace it is the same number: accept
+         * our own PID when it is listed. */
+        if (n_new == 0) {
+            for (unsigned int i = 0; i < n_after; i++) {
+                if (after[i].pid == (unsigned int)getpid()) {
+                    found = after[i].pid;
+                    n_new = 1;
+                    LOG_INFO("host pid from vkCreateDevice: already listed, using own pid %u", found);
+                    break;
                 }
             }
         }
