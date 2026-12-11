@@ -9,6 +9,7 @@
 #include "include/log_utils.h"
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
+#include "include/nvml_processes_utilization_subset.h"
 #include "include/utils.h"
 #include "include/nvml_override.h"
 #include "include/hostpid_broker.h"
@@ -125,11 +126,101 @@ FUNC_ATTR_VISIBLE void* dlsym(void* handle, const char* symbol) {
 }
 #endif
 
-/*
- * Resolve supported CUDA hooks. exported_names selects how a table entry is
- * matched; see DLSYM_HOOK_FUNC.
- */
-static void* dlsym_hook_lookup(const char* symbol, int exported_names) {
+static hami_symbol_entry_t hami_symbol_entries[HAMI_SYMBOL_TABLE_CAPACITY];
+static uint32_t hami_symbol_key_count;
+
+static inline uint64_t hami_symbol_hash_feed(uint64_t hash, const char *suffix) {
+    for (const unsigned char *cursor = (const unsigned char *)suffix; *cursor; cursor++) {
+        hash ^= *cursor;
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+static inline uint64_t hami_symbol_hash(const char *symbol) {
+    return hami_symbol_hash_feed(1469598103934665603ull, symbol);
+}
+
+static const hami_symbol_entry_t *hami_symbol_find_entry_hashed(uint64_t hash, const char *symbol) {
+    for (uint32_t probe = 0; probe < HAMI_SYMBOL_TABLE_CAPACITY; probe++) {
+        const hami_symbol_entry_t *slot =
+            &hami_symbol_entries[(hash + probe) & (HAMI_SYMBOL_TABLE_CAPACITY - 1)];
+        if (slot->name == NULL)
+            return NULL;
+        if (strcmp(slot->name, symbol) == 0)
+            return slot;
+    }
+    return NULL;
+}
+
+static void hami_symbol_place(const char *name, void *function) {
+    uint64_t hash = hami_symbol_hash(name);
+    for (uint32_t probe = 0;; probe++) {
+        hami_symbol_entry_t *slot =
+            &hami_symbol_entries[(hash + probe) & (HAMI_SYMBOL_TABLE_CAPACITY - 1)];
+        if (slot->name == NULL) {
+            slot->name = name;
+            slot->function = function;
+            slot->library_index = -1;
+            hami_symbol_key_count++;
+            return;
+        }
+        if (strcmp(slot->name, name) == 0)
+            return;
+    }
+}
+
+static void hami_symbol_register(const char *written, const char *expanded, void *function) {
+    if (hami_symbol_key_count * 2 >= HAMI_SYMBOL_TABLE_CAPACITY)
+        __builtin_trap();
+    hami_symbol_place(written, function);
+    hami_symbol_place(expanded, function);
+}
+
+static void hami_symbol_table_build(void);
+
+static const hami_symbol_entry_t *hami_symbol_find_entry(const char *symbol) {
+    uint64_t hash = hami_symbol_hash(symbol);
+    for (uint32_t probe = 0; probe < HAMI_SYMBOL_TABLE_CAPACITY; probe++) {
+        const hami_symbol_entry_t *slot =
+            &hami_symbol_entries[(hash + probe) & (HAMI_SYMBOL_TABLE_CAPACITY - 1)];
+        if (slot->name == NULL)
+            return NULL;
+        if (strcmp(slot->name, symbol) == 0)
+            return slot;
+    }
+    return NULL;
+}
+
+static void hami_library_index_annotate(void) {
+    for (int32_t it = 0; it < CUDA_ENTRY_END; it++) {
+        const hami_symbol_entry_t *entry = hami_symbol_find_entry(cuda_library_entry[it].name);
+        if (entry != NULL)
+            ((hami_symbol_entry_t *)entry)->library_index = it;
+    }
+}
+
+static void *hami_symbol_lookup(const char *symbol) {
+    uint64_t hash = hami_symbol_hash(symbol);
+    for (uint32_t probe = 0; probe < HAMI_SYMBOL_TABLE_CAPACITY; probe++) {
+        const hami_symbol_entry_t *slot =
+            &hami_symbol_entries[(hash + probe) & (HAMI_SYMBOL_TABLE_CAPACITY - 1)];
+        if (slot->name == NULL)
+            return NULL;
+        if (strcmp(slot->name, symbol) == 0)
+            return slot->function;
+    }
+    return NULL;
+}
+
+
+#if defined(DLSYM_HOOK_DEBUG)
+#error DLSYM_HOOK_DEBUG is not supported: the lookup is a symbol table, not a strcmp chain.
+#endif
+
+static void hami_symbol_table_build(void) {
+    memset(hami_symbol_entries, 0, sizeof hami_symbol_entries);
+    hami_symbol_key_count = 0;
     DLSYM_HOOK_FUNC(cuStreamSynchronize_ptsz);
     DLSYM_HOOK_FUNC(cuMemcpyAsync_ptsz);
     DLSYM_HOOK_FUNC(cuMemAllocAsync_ptsz);
@@ -140,20 +231,6 @@ static void* dlsym_hook_lookup(const char* symbol, int exported_names) {
     DLSYM_HOOK_FUNC(cuGraphLaunch_ptsz);
     DLSYM_HOOK_FUNC(cuStreamBeginCapture_v2_ptsz);
     DLSYM_HOOK_FUNC(cuStreamEndCapture_ptsz);
-    int it;
-    for (it=0;it<CUDA_ENTRY_END;it++){
-        if (strcmp(cuda_library_entry[it].name,symbol) == 0){
-            if (cuda_library_entry[it].fn_ptr == NULL) {
-                /* The dlsym hook falls back to the real dlsym on NULL, so
-                 * only warn for cuGetProcAddress lookups. */
-                if (!exported_names)
-                    LOG_WARN("NEED TO RETURN NULL");
-                return NULL;
-            }else{
-                break;
-            }
-        }
-    }
     DLSYM_HOOK_FUNC(cuInit);
     DLSYM_HOOK_FUNC(cuGetProcAddress);
     DLSYM_HOOK_FUNC(cuGetProcAddress_v2);
@@ -433,7 +510,25 @@ static void* dlsym_hook_lookup(const char* symbol, int exported_names) {
 #ifdef HOOK_MEMINFO_ENABLE
     DLSYM_HOOK_FUNC(cuMemGetInfo_v2);
 #endif
-    return NULL;
+    hami_library_index_annotate();
+}
+
+static int hami_symbol_table_ready;
+
+static void* dlsym_hook_lookup(const char* symbol, int exported_names) {
+    if (!__atomic_load_n(&hami_symbol_table_ready, __ATOMIC_ACQUIRE)) {
+        static pthread_once_t hami_symbol_table_once = PTHREAD_ONCE_INIT;
+        pthread_once(&hami_symbol_table_once, hami_symbol_table_build);
+        __atomic_store_n(&hami_symbol_table_ready, 1, __ATOMIC_RELEASE);
+    }
+    const hami_symbol_entry_t *entry = hami_symbol_find_entry(symbol);
+    if (entry != NULL && entry->library_index >= 0 &&
+        cuda_library_entry[entry->library_index].fn_ptr == NULL) {
+        if (!exported_names)
+            LOG_WARN("NEED TO RETURN NULL");
+        return NULL;
+    }
+    return entry != NULL ? entry->function : NULL;
 }
 
 /* Match table names; used by cuGetProcAddress, which resolves versions first. */

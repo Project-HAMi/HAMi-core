@@ -371,53 +371,108 @@ void load_cuda_libraries() {
 
 
 // find func by cuda version
-const char* get_real_func_name(const char* base_name,int cuda_version) {
-  int i = 0;
-  for (i = 0; i < sizeof(g_func_map)/sizeof(g_func_map[0]); ++i) {
-    CudaFuncMapEntry *entry = &g_func_map[i];
-    // check fun name
-    if (strcmp(entry->func_name, base_name) != 0) continue;
-    // check cuda version
-    if (cuda_version >= entry->min_ver && cuda_version <= entry->max_ver) {
-      return entry->real_name;
+enum { HAMI_VERSION_MAP_CAPACITY = 32 };
+
+typedef struct {
+    const char *name;
+    int32_t first;
+    int32_t count;
+} hami_version_bucket_t;
+
+static hami_version_bucket_t hami_version_map[HAMI_VERSION_MAP_CAPACITY];
+static int hami_version_map_ready;
+
+static uint32_t hami_version_hash(const char *s) {
+    uint32_t h = 5381;
+    while (*s) h = h * 33 + (unsigned char)*s++;
+    return h;
+}
+
+static void hami_version_map_build(void) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    if (!hami_version_map_ready) {
+        int32_t total = (int32_t)(sizeof(g_func_map) / sizeof(g_func_map[0]));
+        for (int32_t i = 0; i < total; i++) {
+            const char *name = g_func_map[i].func_name;
+            uint32_t h = hami_version_hash(name);
+            for (uint32_t p = 0; p < HAMI_VERSION_MAP_CAPACITY; p++) {
+                uint32_t slot = (h + p) & (HAMI_VERSION_MAP_CAPACITY - 1);
+                if (hami_version_map[slot].name == NULL) {
+                    hami_version_map[slot].name = name;
+                    hami_version_map[slot].first = i;
+                    hami_version_map[slot].count = 1;
+                    break;
+                }
+                if (strcmp(hami_version_map[slot].name, name) == 0) {
+                    hami_version_map[slot].count++;
+                    break;
+                }
+            }
+        }
+        __atomic_store_n(&hami_version_map_ready, 1, __ATOMIC_RELEASE);
     }
+    pthread_mutex_unlock(&lock);
+}
+
+const char* get_real_func_name(const char* base_name,int cuda_version) {
+  if (!__atomic_load_n(&hami_version_map_ready, __ATOMIC_ACQUIRE))
+      hami_version_map_build();
+  uint32_t h = hami_version_hash(base_name);
+  for (uint32_t p = 0; p < HAMI_VERSION_MAP_CAPACITY; p++) {
+      uint32_t slot = (h + p) & (HAMI_VERSION_MAP_CAPACITY - 1);
+      if (hami_version_map[slot].name == NULL)
+          return NULL;
+      if (strcmp(hami_version_map[slot].name, base_name) != 0)
+          continue;
+      for (int32_t k = 0; k < hami_version_map[slot].count; k++) {
+          const CudaFuncMapEntry *entry = &g_func_map[hami_version_map[slot].first + k];
+          if (cuda_version >= entry->min_ver && cuda_version <= entry->max_ver)
+              return entry->real_name;
+      }
+      return NULL;
   }
-  return NULL; // if not found
+  return NULL;
 }
 
 /** Find exported hooks while keeping untracked graph APIs native. */
+static int hami_graph_hook_allowed(const char *symbol) {
+    static const char *const allowed[] = {
+        "cuGraphAddMemAllocNode", "cuGraphAddMemFreeNode",
+        "cuGraphInstantiate", "cuGraphInstantiateWithFlags",
+        "cuGraphInstantiateWithParams", "cuGraphInstantiateWithParams_ptsz",
+        "cuGraphLaunch", "cuGraphLaunch_ptsz",
+        "cuGraphUpload", "cuGraphUpload_ptsz",
+        "cuGraphExecDestroy", "cuGraphExecUpdate", "cuGraphExecUpdate_v2",
+        "cuGraphExecKernelNodeSetParams", "cuGraphExecKernelNodeSetParams_v2",
+        "cuGraphExecNodeSetParams", "cuGraphExecChildGraphNodeSetParams",
+        "cuGraphDestroy"
+    };
+    if (strncmp(symbol, "cuGraph", 7) != 0)
+        return 1;
+    for (size_t i = 0; i < sizeof allowed / sizeof allowed[0]; i++)
+        if (strcmp(allowed[i], symbol) == 0)
+            return 1;
+    return 0;
+}
+
 void *find_symbols_in_table(const char *symbol) {
-    char symbol_v[500];
-    void *pfn;
-    /* Skip CUDA graph functions: let them fall through to real driver, except
-     * the ones that account graph memory. */
-    if (strncmp(symbol, "cuGraph", 7) == 0 &&
-        strcmp(symbol, "cuGraphAddMemAllocNode") != 0 &&
-        strcmp(symbol, "cuGraphAddMemFreeNode") != 0 &&
-        strcmp(symbol, "cuGraphInstantiate") != 0 &&
-        strcmp(symbol, "cuGraphInstantiateWithFlags") != 0 &&
-        strcmp(symbol, "cuGraphInstantiateWithParams") != 0 &&
-        strcmp(symbol, "cuGraphInstantiateWithParams_ptsz") != 0 &&
-        strcmp(symbol, "cuGraphLaunch") != 0 &&
-        strcmp(symbol, "cuGraphLaunch_ptsz") != 0 &&
-        strcmp(symbol, "cuGraphUpload") != 0 &&
-        strcmp(symbol, "cuGraphUpload_ptsz") != 0 &&
-        strcmp(symbol, "cuGraphExecDestroy") != 0 &&
-        strcmp(symbol, "cuGraphExecUpdate") != 0 &&
-        strcmp(symbol, "cuGraphExecUpdate_v2") != 0 &&
-        strcmp(symbol, "cuGraphExecKernelNodeSetParams") != 0 &&
-        strcmp(symbol, "cuGraphExecKernelNodeSetParams_v2") != 0 &&
-        strcmp(symbol, "cuGraphExecNodeSetParams") != 0 &&
-        strcmp(symbol, "cuGraphExecChildGraphNodeSetParams") != 0 &&
-        strcmp(symbol, "cuGraphDestroy") != 0) {
+    if (!hami_graph_hook_allowed(symbol))
         return NULL;
+    char probe[512];
+    size_t length = strlen(symbol);
+    void *found;
+    if (length + 3 < sizeof probe) {
+        memcpy(probe, symbol, length);
+        memcpy(probe + length, "_v3", 4);
+        found = __dlsym_hook_section(NULL, probe);
+        if (found != NULL)
+            return found;
+        memcpy(probe + length, "_v2", 4);
+        found = __dlsym_hook_section(NULL, probe);
+        if (found != NULL)
+            return found;
     }
-    snprintf(symbol_v, sizeof(symbol_v), "%s_v3", symbol);
-    if ((pfn = __dlsym_hook_section(NULL, symbol_v)) != NULL)
-        return pfn;
-    symbol_v[strlen(symbol_v)-1]='2';
-    if ((pfn = __dlsym_hook_section(NULL, symbol_v)) != NULL)
-        return pfn;
     return __dlsym_hook_section(NULL, symbol);
 }
 
@@ -438,8 +493,12 @@ void *find_symbols_in_table_by_cudaversion(const char *symbol,int  cudaVersion) 
 
 
 /** Preserve native availability while selecting graph memory hooks and node ABIs. */
+static int hami_graph_candidate(const char *symbol);
+
 static int resolve_graph_add_proc(const char *symbol, void **pfn, int version, cuuint64_t flags,
                                   CUdriverProcAddressQueryResult *status, int v2, CUresult *result) {
+    if (!hami_graph_candidate(symbol))
+        return 0;
     int current = strcmp(symbol, "cuGraphAddNode_v2") == 0;
     int latest = strcmp(symbol, "cuGraphAddNode_v3") == 0;
     int trim = strcmp(symbol, "cuDeviceGraphMemTrim") == 0;
@@ -487,12 +546,12 @@ static void *find_symbols_with_flags(const char *symbol, int cudaVersion, cuuint
 }
 
 /** Resolve known stream hooks while preserving native availability and stream semantics. */
-static int resolve_stream_proc(const char *symbol, void **pfn, int version, cuuint64_t flags,
-                                CUdriverProcAddressQueryResult *status, int v2, CUresult *result) {
-    static const struct {
-        const char *base, *per_thread, *legacy;
-        int min_version, max_version;
-    } hooks[] = {
+typedef struct {
+    const char *base, *per_thread, *legacy;
+    int min_version, max_version;
+} hami_stream_hook_t;
+
+static const hami_stream_hook_t hami_stream_hooks[] = {
         {"cuMemAllocAsync", "cuMemAllocAsync_ptsz"},
         {"cuMemAllocFromPoolAsync", "cuMemAllocFromPoolAsync_ptsz"},
         {"cuMemFreeAsync", "cuMemFreeAsync_ptsz"},
@@ -549,19 +608,109 @@ static int resolve_stream_proc(const char *symbol, void **pfn, int version, cuui
         {"cuMemsetD2D32", "cuMemsetD2D32_v2_ptds", "cuMemsetD2D32_v2", 3020, 0},
         {"cuMemsetD2D32_v2", "cuMemsetD2D32_v2_ptds", "cuMemsetD2D32_v2", 0, 0},
         {"cuLaunchKernelEx", "cuLaunchKernelEx_ptsz", "cuLaunchKernelEx", 0, 0}
-    };
-    for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
-        int named_per_thread = strcmp(symbol, hooks[i].per_thread) == 0;
-        if (!named_per_thread && strcmp(symbol, hooks[i].base) != 0) continue;
-        if (!named_per_thread && hooks[i].max_version && version > hooks[i].max_version) continue;
+};
+
+#define HAMI_STREAM_HOOK_COUNT (sizeof hami_stream_hooks / sizeof hami_stream_hooks[0])
+
+static int hami_graph_candidate(const char *symbol) {
+    switch (symbol[2]) {
+    case 'G': case 'D':
+        return 1;
+    case 'S':
+        if (memcmp(symbol + 2, "Stream", 6) != 0)
+            return 1;
+        return symbol[8] == 'B' || symbol[8] == 'E';
+    default:
+        return 0;
+    }
+}
+
+#define HAMI_STREAM_INDEX_CAPACITY 256
+
+typedef struct {
+    const char *name;
+    uint64_t mask;
+    uint64_t per_thread_mask;
+} hami_stream_slot_t;
+
+static hami_stream_slot_t hami_stream_index[HAMI_STREAM_INDEX_CAPACITY];
+static int hami_stream_index_ready;
+
+static inline uint32_t hami_stream_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    while (*s) { h ^= (unsigned char)*s++; h *= 16777619u; }
+    return h;
+}
+
+static void hami_stream_index_build(void);
+
+static inline uint64_t hami_stream_mask_of(const char *symbol, uint64_t *per_thread_mask) {
+    if (!__atomic_load_n(&hami_stream_index_ready, __ATOMIC_ACQUIRE))
+        hami_stream_index_build();
+    uint32_t h = hami_stream_hash(symbol);
+    for (uint32_t p = 0; p < HAMI_STREAM_INDEX_CAPACITY; p++) {
+        uint32_t slot = (h + p) & (HAMI_STREAM_INDEX_CAPACITY - 1);
+        if (hami_stream_index[slot].mask == 0)
+            return 0;
+        if (hami_stream_index[slot].name != NULL && strcmp(hami_stream_index[slot].name, symbol) == 0) {
+            *per_thread_mask = hami_stream_index[slot].per_thread_mask;
+            return hami_stream_index[slot].mask;
+        }
+    }
+    return 0;
+}
+
+static void hami_stream_index_build(void) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    if (!hami_stream_index_ready) {
+        for (size_t i = 0; i < HAMI_STREAM_HOOK_COUNT; i++) {
+            for (int n = 0; n < 2; n++) {
+                const char *name = n == 0 ? hami_stream_hooks[i].base
+                                          : hami_stream_hooks[i].per_thread;
+                uint64_t bit = 1ull << i;
+                uint32_t h = hami_stream_hash(name);
+                for (uint32_t p = 0; p < HAMI_STREAM_INDEX_CAPACITY; p++) {
+                    uint32_t slot = (h + p) & (HAMI_STREAM_INDEX_CAPACITY - 1);
+                    if (hami_stream_index[slot].mask == 0) {
+                        hami_stream_index[slot].name = name;
+                        hami_stream_index[slot].mask = bit;
+                        hami_stream_index[slot].per_thread_mask = n == 1 ? bit : 0;
+                        break;
+                    }
+                    if (strcmp(hami_stream_index[slot].name, name) == 0) {
+                        hami_stream_index[slot].mask |= bit;
+                        if (n == 1) hami_stream_index[slot].per_thread_mask |= bit;
+                        break;
+                    }
+                }
+            }
+        }
+        __atomic_store_n(&hami_stream_index_ready, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+static int resolve_stream_proc(const char *symbol, void **pfn, int version, cuuint64_t flags,
+                                CUdriverProcAddressQueryResult *status, int v2, CUresult *result) {
+
+    uint64_t per_thread_mask = 0;
+    uint64_t candidates = hami_stream_mask_of(symbol, &per_thread_mask);
+    if (candidates == 0)
+        return 0;
+    for (size_t i = 0; i < HAMI_STREAM_HOOK_COUNT; i++) {
+        uint64_t bit = 1ull << i;
+        if ((candidates & bit) == 0) continue;
+        int named_per_thread = (per_thread_mask & bit) != 0;
+        if (!named_per_thread && hami_stream_hooks[i].max_version && version > hami_stream_hooks[i].max_version) continue;
         *result = v2
             ? CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress_v2, symbol, pfn, version, flags, status)
             : CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress, symbol, pfn, version, flags);
         if (*result == CUDA_SUCCESS && *pfn != NULL &&
             (!v2 || status == NULL || *status == CU_GET_PROC_ADDRESS_SUCCESS)) {
-            if (!named_per_thread && version < hooks[i].min_version) return 1;
+            if (!named_per_thread && version < hami_stream_hooks[i].min_version) return 1;
             const char *name = named_per_thread || (flags & CU_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM)
-                ? hooks[i].per_thread : (hooks[i].legacy != NULL ? hooks[i].legacy : hooks[i].base);
+                ? hami_stream_hooks[i].per_thread : (hami_stream_hooks[i].legacy != NULL ? hami_stream_hooks[i].legacy : hami_stream_hooks[i].base);
             void *hook = __dlsym_hook_section(NULL, name);
             if (hook != NULL) *pfn = hook;
         }
@@ -573,6 +722,8 @@ static int resolve_stream_proc(const char *symbol, void **pfn, int version, cuui
 /** Resolve graph and capture hooks only when the native driver supports the requested entry point. */
 static int resolve_graph_proc(const char *symbol, void **pfn, int version, cuuint64_t flags,
                               CUdriverProcAddressQueryResult *status, int v2, CUresult *result) {
+    if (!hami_graph_candidate(symbol))
+        return 0;
     if (strncmp(symbol, "cuGraph", 7) != 0 && strcmp(symbol, "cuStreamBeginCapture") != 0 &&
         strcmp(symbol, "cuStreamEndCapture") != 0 &&
         strcmp(symbol, "cuStreamBeginCapture_ptsz") != 0 &&
