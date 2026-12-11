@@ -97,6 +97,10 @@ int add_chunk_only(CUdeviceptr address, size_t size, CUdevice dev) {
     return 0;
 }
 
+int add_context_chunk_only(CUdeviceptr address, size_t size, CUdevice dev) {
+    return add_chunk_only(address, size, dev);
+}
+
 int remove_chunk_only(CUdeviceptr address) {
     return address == 0 ? -1 : 0;
 }

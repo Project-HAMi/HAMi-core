@@ -555,7 +555,7 @@ CUresult cuMemAllocManaged(CUdeviceptr* dptr, size_t bytesize, unsigned int flag
     }
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemAllocManaged, dptr, bytesize, flags);
     if (res == CUDA_SUCCESS) {
-        if (add_chunk_only(*dptr, bytesize, dev) != 0) {
+        if (add_context_chunk_only(*dptr, bytesize, dev) != 0) {
             CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFree_v2, *dptr);
             release_device_memory(dev, bytesize);
             memory_op_leave();
@@ -607,7 +607,7 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInByt
     } else if (actual < bytesize) {
         release_device_memory(dev, bytesize - actual);
     }
-    if (add_chunk_only(*dptr, actual, dev) != 0) {
+    if (add_context_chunk_only(*dptr, actual, dev) != 0) {
         CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFree_v2, *dptr);
         release_device_memory(dev, actual);
         memory_op_leave();

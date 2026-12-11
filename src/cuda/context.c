@@ -121,6 +121,7 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
         graph_primary_context(dev, *pctx);
         module_primary_context(dev, *pctx);
         array_primary_context(dev, *pctx);
+        chunk_primary_context(dev, *pctx);
         if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT)
             __atomic_add_fetch(&primary_context_retains[dev], 1, __ATOMIC_RELAXED);
     }
@@ -182,6 +183,7 @@ CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
             graph_primary_context_released(dev, 0);
             module_primary_context_released(dev, 0);
             array_primary_context_released(dev, 0);
+            chunk_primary_context_released(dev, 0);
         }
     }
     pthread_cleanup_pop(1);
@@ -217,6 +219,7 @@ CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
         graph_primary_context_released(dev, 1);
         module_primary_context_released(dev, 1);
         array_primary_context_released(dev, 1);
+        chunk_primary_context_released(dev, 1);
     }
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
@@ -306,6 +309,7 @@ CUresult cuCtxDestroy_v2 ( CUcontext ctx ){
         graph_context_destroyed(ctx, id);
         module_context_destroyed(ctx, id);
         array_context_destroyed(ctx, id);
+        chunk_context_destroyed(ctx, id);
     }
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);

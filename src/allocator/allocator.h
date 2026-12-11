@@ -11,6 +11,10 @@ struct allocated_device_memory_struct{
     CUdeviceptr address;
     size_t length;
     CUdevice dev;
+    /* The context whose teardown frees it, and its generation. NULL when
+     * teardown does not free it (VMM handles, stream-ordered memory). */
+    CUcontext ctx;
+    cuuint64_t ctx_id;
 };
 typedef struct allocated_device_memory_struct allocated_device_memory;
 
@@ -66,6 +70,8 @@ extern pthread_mutex_t mutex;
     __list_entry->entry->address=__address;                                    \
     __list_entry->entry->length=__size;                                        \
     __list_entry->entry->dev = __dev;                                            \
+    __list_entry->entry->ctx = NULL;                                           \
+    __list_entry->entry->ctx_id = 0;                                           \
     __list_entry->next=NULL;                                                   \
     __list_entry->prev=NULL;                                                   \
 }
@@ -167,7 +173,14 @@ int graph_record(CUgraph graph, CUdevice dev, size_t size, CUdeviceptr ptr, cuui
 int allocate_raw(CUdeviceptr *dptr, size_t size);
 int free_raw(CUdeviceptr dptr);
 int add_chunk_only(CUdeviceptr address, size_t size, CUdevice dev);
+/* Like add_chunk_only, for memory that the current context's teardown frees
+ * (cuMemAllocPitch, cuMemAllocManaged). */
+int add_context_chunk_only(CUdeviceptr address, size_t size, CUdevice dev);
 int remove_chunk_only(CUdeviceptr address);
+/* Context teardown frees cuMemAlloc, pitch and managed memory without cuMemFree. */
+void chunk_context_destroyed(CUcontext ctx, cuuint64_t id);
+void chunk_primary_context(CUdevice dev, CUcontext ctx);
+void chunk_primary_context_released(CUdevice dev, int reset);
 
 /* VMM accounting: the charge from cuMemCreate is dropped only after the
  * handle is fully released and all of its mappings are unmapped. */
