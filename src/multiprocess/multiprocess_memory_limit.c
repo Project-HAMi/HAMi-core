@@ -1394,7 +1394,9 @@ void try_create_shrreg() {
 
     region_info.pid = getpid();
     region_info.fd = -1;
-    region_info.last_kernel_time = time(NULL);
+    /* Zero, so pre_launch_kernel records this process's first launch even
+     * when it comes within the record interval of the process start. */
+    region_info.last_kernel_time = 0;
 
     umask(0);
 
@@ -1511,6 +1513,9 @@ void try_create_shrreg() {
         atomic_store_explicit(&region->utilization_switch, 1, memory_order_relaxed);
         atomic_store_explicit(&region->recent_kernel, 2, memory_order_relaxed);
         atomic_store_explicit(&region->proc_num, 0, memory_order_relaxed);
+        /* Start the container's idle time at its first process. Only kernel
+         * launches move it after this, not later processes attaching. */
+        atomic_store_explicit(&region->last_kernel_time, (uint64_t)time(NULL), memory_order_relaxed);
         region->priority = 1;
         char *_priority_env = getenv(CUDA_TASK_PRIORITY_ENV);
         if (_priority_env != NULL)
@@ -1546,7 +1551,6 @@ void try_create_shrreg() {
             }
         }
     }
-    region->last_kernel_time = region_info.last_kernel_time;
     if (lockf(fd, F_ULOCK, SHARED_REGION_SIZE_MAGIC) != 0) {
         LOG_ERROR("Fail to unlock shrreg %s: errno=%d", shr_reg_file, errno);
     }
