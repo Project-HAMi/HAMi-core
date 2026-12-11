@@ -405,7 +405,6 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             -ldl dlsym_rtld_next_caller)
     elseif (TEST_TARGET_NAME STREQUAL "test_nvml_v2_signatures"
             OR TEST_TARGET_NAME STREQUAL "test_nvml_meminfo_null"
-            OR TEST_TARGET_NAME STREQUAL "test_nvml_log_level"
             OR TEST_TARGET_NAME STREQUAL "test_allocator_lock"
             OR TEST_TARGET_NAME STREQUAL "test_utilization_nvml_index"
             OR TEST_TARGET_NAME STREQUAL "test_rate_limiter_recent_kernel"
@@ -426,7 +425,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_meminfo_null_out"
             OR TEST_TARGET_NAME STREQUAL "test_module_accounting"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_mapping"
-            OR TEST_TARGET_NAME STREQUAL "test_driver_admission_cancel")
+            OR TEST_TARGET_NAME STREQUAL "test_driver_admission_cancel"
+            OR TEST_TARGET_NAME STREQUAL "test_nvml_log_level")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -lpthread -ldl)
     elseif (TEST_TARGET_NAME STREQUAL "test_cuda_version_map")
         target_link_libraries(${TEST_TARGET_NAME} -lpthread -ldl)
