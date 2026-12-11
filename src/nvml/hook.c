@@ -302,6 +302,7 @@ void load_nvml_libraries() {
 }
 
 void nvml_preInit() {
+    log_utils_init();
     ensure_initialized();
     load_nvml_libraries();
     for (int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
