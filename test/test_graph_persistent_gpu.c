@@ -1,11 +1,17 @@
 // Copyright 2026 The HAMi Authors.
 #include <cuda.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+#include "multiprocess/multiprocess_memory_limit.h"
 
 #define MIB (1ull << 20)
 #define CHECK(call) do { \
@@ -22,7 +28,38 @@ static void remove_test_cache(void) {
     if (cache != NULL && strncmp(cache, "/tmp/hami-graph-output-", 23) == 0) unlink(cache);
 }
 
-/** Relaunch with an isolated preload and a one-GiB quota after checking GPU availability. */
+/** Prove the native driver can admit both graph allocations without HAMi. */
+static int native_graph_headroom(void) {
+    CUcontext context = NULL; CUstream stream = NULL;
+    CUgraph graph = NULL; CUgraphExec exec = NULL;
+    CUresult result = CUDA_SUCCESS;
+    if (cuDevicePrimaryCtxRetain(&context, 0) != CUDA_SUCCESS) return 0;
+    if (cuCtxSetCurrent(context) != CUDA_SUCCESS) {
+        (void)cuDevicePrimaryCtxRelease_v2(0);
+        return 0;
+    }
+    result = cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING);
+    if (result == CUDA_SUCCESS) result = cuGraphCreate(&graph, 0);
+    for (int i = 0; result == CUDA_SUCCESS && i < 2; i++) {
+        CUDA_MEM_ALLOC_NODE_PARAMS params = {0}; CUgraphNode node;
+        params.poolProps.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+        params.poolProps.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        params.poolProps.location.id = 0; params.bytesize = 512 * MIB;
+        result = cuGraphAddMemAllocNode(&node, graph, NULL, 0, &params);
+    }
+    if (result == CUDA_SUCCESS) result = cuGraphInstantiateWithFlags(&exec, graph, 0);
+    if (result == CUDA_SUCCESS) result = cuGraphLaunch(exec, stream);
+    if (result == CUDA_SUCCESS) result = cuStreamSynchronize(stream);
+    if (exec != NULL) (void)cuGraphExecDestroy(exec);
+    if (graph != NULL) (void)cuGraphDestroy(graph);
+    if (stream != NULL) (void)cuStreamDestroy_v2(stream);
+    (void)cuDeviceGraphMemTrim(0);
+    (void)cuCtxSetCurrent(NULL);
+    (void)cuDevicePrimaryCtxRelease_v2(0);
+    return result == CUDA_SUCCESS;
+}
+
+/** Relaunch with an isolated preload and cache after checking GPU availability. */
 static int launch_preloaded(char **argv) {
     int count = 0, pools = 0;
     if (cuInit(0) != CUDA_SUCCESS || cuDeviceGetCount(&count) != CUDA_SUCCESS || count == 0) {
@@ -32,6 +69,10 @@ static int launch_preloaded(char **argv) {
     CHECK(cuDeviceGetAttribute(&pools, CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED, 0));
     if (!pools) {
         puts("SKIP: graph memory is unsupported");
+        return 77;
+    }
+    if (!native_graph_headroom()) {
+        puts("SKIP: native driver cannot admit the graph allocations");
         return 77;
     }
     const char *lib = getenv("LIBVGPU");
@@ -47,7 +88,8 @@ static int launch_preloaded(char **argv) {
     }
     close(fd); unlink(cache);
     setenv("LD_PRELOAD", lib, 1);
-    setenv("CUDA_DEVICE_MEMORY_LIMIT", "1024m", 1);
+    /* The child measures its primary-context charge before setting its quota. */
+    setenv("CUDA_DEVICE_MEMORY_LIMIT", "0", 1);
     setenv("CUDA_DEVICE_MEMORY_SHARED_CACHE", cache, 1); setenv("HAMI_GRAPH_TEST_CACHE", cache, 1);
     setenv("CUDA_DEVICE_SM_LIMIT", "100", 1); setenv("LIBVGPU_HOSTPID_BROKER", "0", 1);
     char *args[] = {argv[0], argv[1], "--preloaded", NULL};
@@ -86,6 +128,66 @@ static CUresult native_stream_sync(CUstream stream) {
     CUresult result = sync == NULL || sync == cuStreamSynchronize ? CUDA_ERROR_NOT_SUPPORTED : sync(stream);
     dlclose(driver);
     return result;
+}
+
+/** Map and validate the shared cache belonging to this test process. */
+static shared_region_t *map_test_cache(int protection) {
+    const char *cache = getenv("HAMI_GRAPH_TEST_CACHE");
+    if (cache == NULL) {
+        fputs("FAIL: missing graph test cache\n", stderr);
+        return NULL;
+    }
+    int fd = open(cache, (protection & PROT_WRITE) ? O_RDWR : O_RDONLY);
+    if (fd < 0) {
+        perror("open(graph test cache)");
+        return NULL;
+    }
+    struct stat st;
+    /* The cache writer stores a trailing NUL after the mapped shared region. */
+    if (fstat(fd, &st) != 0 || st.st_size != (off_t)SHARED_REGION_SIZE_MAGIC + 1) {
+        fputs("FAIL: invalid graph test cache size\n", stderr);
+        close(fd);
+        return NULL;
+    }
+    shared_region_t *region = mmap(NULL, sizeof(*region), protection, MAP_SHARED, fd, 0);
+    close(fd);
+    if (region == MAP_FAILED) {
+        perror("mmap(graph test cache)");
+        return NULL;
+    }
+    if (atomic_load(&region->initialized_flag) != MULTIPROCESS_SHARED_REGION_MAGIC_FLAG ||
+        region->major_version != MAJOR_VERSION || region->minor_version != MINOR_VERSION ||
+        atomic_load(&region->proc_num) != 1 || atomic_load(&region->procs[0].pid) != getpid()) {
+        fputs("FAIL: invalid graph test cache state\n", stderr);
+        munmap(region, sizeof(*region));
+        return NULL;
+    }
+    return region;
+}
+
+/** Read this test's accounting without depending on internal library exports. */
+static int read_accounting(uint64_t *usage, uint64_t *limit) {
+    const shared_region_t *region = map_test_cache(PROT_READ);
+    if (region == NULL) return 1;
+
+    /* This test allocates only on CUDA device 0. Sum NVML-indexed usage
+     * across devices rather than assuming CUDA and NVML index 0 match. */
+    *usage = 0;
+    for (unsigned int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++)
+        *usage += atomic_load(&region->procs[0].used[i].total);
+    *limit = region->limit[0];
+    munmap((void *)region, sizeof(*region));
+    return 0;
+}
+
+/** Set this isolated test process's CUDA 0 quota in its private shared cache. */
+static int set_test_limit(uint64_t limit) {
+    shared_region_t *region = map_test_cache(PROT_READ | PROT_WRITE);
+    if (region == NULL) return 1;
+
+    region->limit[0] = limit;
+    munmap(region, sizeof(*region));
+    return 0;
 }
 
 /** Check retired roots remain independent after the pending cache is rebuilt. */
@@ -132,16 +234,17 @@ int main(int argc, char **argv) {
     if (argc == 2) return launch_preloaded(argv);
     atexit(remove_test_cache);
     int mode = strcmp(argv[1], "launch") == 0 ? 0 : strcmp(argv[1], "upload") == 0 ? 1 : 2;
-    uint64_t (*usage)(int) = dlsym(RTLD_DEFAULT, "get_current_device_memory_usage");
-    uint64_t (*limit)(int) = dlsym(RTLD_DEFAULT, "get_current_device_memory_limit");
-    if (usage == NULL || limit == NULL) {
-        fputs("FAIL: preload is missing\n", stderr);
-        return 1;
-    }
     CHECK(cuInit(0));
+    uint64_t usage, limit;
+    if (read_accounting(&usage, &limit) != 0) return 1;
     CUcontext ctx; CUstream stream;
     CHECK(cuDevicePrimaryCtxRetain(&ctx, 0)); CHECK(cuCtxSetCurrent(ctx));
     CHECK(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
+    if (read_accounting(&usage, &limit) != 0) return 1;
+    /* A stale 800-MiB retired root plus 300 MiB must exceed the allowance.
+     * Other modes must reject two 512-MiB outputs or a stale 600 + 300 MiB. */
+    uint64_t allowance = (strcmp(argv[1], "retired-root") == 0 ? 1024ull : 768ull) * MIB;
+    if (usage > UINT64_MAX - allowance || set_test_limit(usage + allowance) != 0) return 1;
     if (strcmp(argv[1], "retired-root") == 0 || strcmp(argv[1], "context-free") == 0) {
         int result = strcmp(argv[1], "retired-root") == 0 ? check_retired_roots() : check_context_free(stream);
         CHECK(cuStreamDestroy_v2(stream));
@@ -162,9 +265,10 @@ int main(int argc, char **argv) {
         second = submit(execs[1], stream);
     }
     CHECK(cuStreamSynchronize(stream));
+    if (read_accounting(&usage, &limit) != 0) return 1;
     printf("mode=%s second=%d usage=%" PRIu64 " limit=%" PRIu64 "\n",
-        argv[1], second, usage(0), limit(0));
-    if (second != CUDA_ERROR_OUT_OF_MEMORY || usage(0) > limit(0) ||
+        argv[1], second, usage, limit);
+    if (second != CUDA_ERROR_OUT_OF_MEMORY || usage > limit ||
         (mode == 2 && execs[1] != NULL)) return 1;
     if (mode != 0) {
         CHECK(cuGraphLaunch(execs[0], stream));
