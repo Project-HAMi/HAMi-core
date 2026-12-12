@@ -68,3 +68,18 @@ max, mean_cpu_ms, mean_wait_ms`.
   `CUDA_VISIBLE_DEVICES` and any memory limit variables), so the initialization
   path matches production.
 - This is a measurement tool. It does not modify or optimize the lock.
+
+# CUDA symbol lookup benchmark (issue #480)
+
+[`bench_cuda_symbol_lookup.c`](bench_cuda_symbol_lookup.c) measures lookup time for
+`cuGetProcAddress`, `cuGetProcAddress_v2` and `dlsym` on CUDA 12.0+.
+Build both revisions in Release mode and set `MAIN_LIBRARY` to main's `libvgpu.so`.
+
+```sh
+cmake --build build --target vgpu bench_cuda_symbol_lookup
+benchmark=./build/test/benchmark/bench_cuda_symbol_lookup
+export LIBCUDA_LOG_LEVEL=0 CUDA_DEVICE_MEMORY_LIMIT=4g
+env -u LD_PRELOAD "$benchmark" native
+LD_PRELOAD="${MAIN_LIBRARY:?}" "$benchmark" preload
+LD_PRELOAD="$PWD/build/libvgpu.so" "$benchmark" preload
+```

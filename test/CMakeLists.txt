@@ -359,7 +359,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             -ffunction-sections -fdata-sections)
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections")
-    elseif (TEST_TARGET_NAME STREQUAL "test_dlsym_rtld_next")
+    elseif (TEST_TARGET_NAME STREQUAL "test_dlsym_rtld_next"
+            OR TEST_TARGET_NAME STREQUAL "bench_cuda_symbol_lookup")
         add_executable(${TEST_TARGET_NAME} ${TEST_SCRIPT})
     elseif (TEST_SCRIPT MATCHES ".*cu")
         cuda_add_executable(${TEST_TARGET_NAME}  ${TEST_SCRIPT})
@@ -416,6 +417,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         target_link_libraries(${TEST_TARGET_NAME} -lrt -lpthread -ldl)
     elseif (TEST_TARGET_NAME STREQUAL "test_cuda_version_map")
         target_link_libraries(${TEST_TARGET_NAME} -lpthread -ldl)
+    elseif (TEST_TARGET_NAME STREQUAL "bench_cuda_symbol_lookup")
+        target_link_libraries(${TEST_TARGET_NAME} -lrt -ldl -lcuda)
     elseif (TEST_TARGET_NAME STREQUAL "test_lazy_hostpid")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -lpthread -ldl
             -lnvidia-ml -lcuda -lcudart -L${CUDA_HOME}/lib64)
