@@ -81,7 +81,7 @@ static void test_context_external_free(int mode, int completed, int newer) {
     REQUIRE(reserve_device_memory(0, 300 * MIB) ==
         (completed && !newer ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY));
     if (completed && !newer) release_device_memory(0, 300 * MIB);
-    else graph_ptr_freed(ptr);
+    else REQUIRE(cuMemFree_v2(ptr) == CUDA_SUCCESS);
     completed_stream = NULL;
     destroy(a, x); destroy(b, y); clean();
 }
@@ -110,7 +110,7 @@ static void test_context_cleanup_guards(int failure) {
         REQUIRE(cuStreamEndCapture((CUstream)10, &captured) == CUDA_SUCCESS);
         REQUIRE(cuGraphDestroy(captured) == CUDA_SUCCESS);
     }
-    graph_ptr_freed(ptr);
+    REQUIRE(cuMemFree_v2(ptr) == CUDA_SUCCESS);
     completed_stream = NULL;
     destroy(a, x); destroy(b, y); clean();
 }
@@ -619,6 +619,153 @@ static void *submit_once(void *exec) {
     REQUIRE(cuGraphLaunch(exec, (CUstream)10) == CUDA_SUCCESS);
     return NULL;
 }
+typedef struct {
+    CUdeviceptr ptr;
+    int async;
+    pthread_t thread;
+} output_free;
+
+static int free_started;
+
+/** Exercise both public free paths and check the driver's status is preserved. */
+static void *free_output(void *arg) {
+    output_free *f = arg;
+    pthread_mutex_lock(&submit_gate);
+    free_started = 1;
+    pthread_cond_broadcast(&submit_cond);
+    pthread_mutex_unlock(&submit_gate);
+    CUresult result = f->async ? cuMemFreeAsync(f->ptr, (CUstream)10) : cuMemFree_v2(f->ptr);
+    REQUIRE(result == free_result);
+    return NULL;
+}
+
+/** Wait until the driver has handled the free but HAMi has not yet seen its result. */
+static void start_output_free(output_free *f) {
+    block_free = 1;
+    free_entered = 0;
+    REQUIRE(pthread_create(&f->thread, NULL, free_output, f) == 0);
+    pthread_mutex_lock(&submit_gate);
+    while (!free_entered) pthread_cond_wait(&submit_cond, &submit_gate);
+    pthread_mutex_unlock(&submit_gate);
+}
+
+static void finish_output_free(output_free *f) {
+    pthread_mutex_lock(&submit_gate);
+    block_free = 0;
+    pthread_cond_broadcast(&submit_cond);
+    pthread_mutex_unlock(&submit_gate);
+    REQUIRE(pthread_join(f->thread, NULL) == 0);
+}
+
+/** Verify that an overlapping call stays outside the driver until the first call commits. */
+static void require_blocked(int *started, int *entered) {
+    pthread_mutex_lock(&submit_gate);
+    while (!*started) pthread_cond_wait(&submit_cond, &submit_gate);
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_nsec += 100000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000;
+    }
+    int rc = 0;
+    while (!*entered && rc == 0) rc = pthread_cond_timedwait(&submit_cond, &submit_gate, &deadline);
+    REQUIRE(!*entered && rc == ETIMEDOUT);
+    pthread_mutex_unlock(&submit_gate);
+}
+
+/** Only a replay of the same output must wait for its native free and accounting. */
+static void test_output_free_replay(int async) {
+    CUgraph graph = make_graph(), other = make_graph();
+    output_free f = {.async = async};
+    REQUIRE(add(graph, 600, 0, &f.ptr) == CUDA_SUCCESS);
+    REQUIRE(add(other, 64, 1, NULL) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(graph), next = instantiate(other);
+    REQUIRE(cuGraphLaunch(exec, (CUstream)10) == CUDA_SUCCESS);
+    free_result = CUDA_ERROR_INVALID_VALUE;
+    free_output(&f);
+    REQUIRE(used == 856 * MIB);
+    free_result = CUDA_SUCCESS;
+    start_output_free(&f);
+    REQUIRE(cuGraphLaunch(next, (CUstream)20) == CUDA_SUCCESS);
+    pthread_t replay;
+    int before = submissions;
+    reused_ready = reused_done = 0;
+    REQUIRE(pthread_create(&replay, NULL, submit_reused_stream, exec) == 0);
+    require_blocked(&reused_ready, &reused_done);
+    REQUIRE(submissions == before);
+    finish_output_free(&f);
+    REQUIRE(pthread_join(replay, NULL) == 0 && submissions == before + 1);
+    gpu_done = 1;
+    destroy(other, next);
+    REQUIRE(oom_check(0, 0) == 0 && used == 856 * MIB);
+    REQUIRE(reserve_device_memory(0, 600 * MIB) == CUDA_ERROR_OUT_OF_MEMORY);
+    other = make_graph();
+    REQUIRE(add(other, 600, 0, NULL) == CUDA_SUCCESS);
+    next = instantiate(other);
+    REQUIRE(cuGraphLaunch(next, (CUstream)20) == CUDA_ERROR_OUT_OF_MEMORY);
+    destroy(other, next);
+    free_output(&f);
+    destroy(graph, exec);
+    clean();
+}
+
+/** Pause between admission and native submission to cover both automatic release and launch failure. */
+static void test_free_after_admission(int async, int auto_free) {
+    CUgraph graph = make_graph();
+    output_free f = {.async = async};
+    REQUIRE(add(graph, 600, 0, &f.ptr) == CUDA_SUCCESS);
+    CUgraphExec exec;
+    unsigned int flags = auto_free ? CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH : 0;
+    REQUIRE(cuGraphInstantiateWithFlags(&exec, graph, flags) == CUDA_SUCCESS);
+    CUstream stream = (CUstream)10;
+    REQUIRE(cuGraphLaunch(exec, stream) == CUDA_SUCCESS);
+    REQUIRE(cuStreamSynchronize(stream) == CUDA_SUCCESS);
+    graph_exec_state *state;
+    module_graph_enter();
+    REQUIRE(graph_exec_begin(exec, stream, 0, &state) == CUDA_SUCCESS && state != NULL);
+    free_started = free_entered = 0;
+    REQUIRE(pthread_create(&f.thread, NULL, free_output, &f) == 0);
+    require_blocked(&free_started, &free_entered);
+    submit_result = auto_free ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+    graph_exec_end(state, stream, driver_submit(exec, stream));
+    module_graph_leave();
+    submit_result = CUDA_SUCCESS;
+    REQUIRE(pthread_join(f.thread, NULL) == 0);
+    REQUIRE(used == 256 * MIB);
+    destroy(graph, exec);
+    clean();
+}
+
+/** An old free must leave a newly registered graph allocation at the same address intact. */
+static void test_output_address_reuse(void) {
+    CUgraph graph = make_graph();
+    output_free f = {0};
+    REQUIRE(add(graph, 300, 0, &f.ptr) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(graph);
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    start_output_free(&f);
+    destroy(graph, exec);
+    graph = make_graph();
+    graph_charge_entry *replacement;
+    REQUIRE(graph_alloc_begin(graph, 0, 100 * MIB, 0, 0, &replacement) == CUDA_SUCCESS);
+    graph_alloc_end(replacement, f.ptr, CUDA_SUCCESS);
+    finish_output_free(&f);
+    REQUIRE(used == 356 * MIB);
+    REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
+    clean();
+}
+
+/** Exercise external free ordering through both public free entry points. */
+static void test_output_frees(void) {
+    for (int async = 0; async < 2; async++) {
+        test_output_free_replay(async);
+        test_free_after_admission(async, 0);
+        test_free_after_admission(async, 1);
+    }
+    test_output_address_reuse();
+}
+
 /** Perform one stream or context synchronization in a test thread. */
 static void *sync_once(void *whole_context) {
     if (whole_context != NULL) REQUIRE(cuCtxSynchronize() == CUDA_SUCCESS);
@@ -722,7 +869,8 @@ static void test_persistent(int mode) {
     }
     REQUIRE(used == 768 * MIB);
     destroy(a, x);
-    graph_ptr_freed(p); graph_ptr_freed(q);
+    REQUIRE(cuMemFree_v2(p) == CUDA_SUCCESS);
+    REQUIRE(cuMemFree_v2(q) == CUDA_SUCCESS);
     clean();
 }
 
@@ -738,7 +886,8 @@ static void test_submission_failure(void) {
     submit_result = CUDA_SUCCESS;
     REQUIRE(used == 656 * MIB);
     destroy(a, x); destroy(b, y);
-    graph_ptr_freed(p); graph_ptr_freed(q);
+    REQUIRE(cuMemFree_v2(p) == CUDA_SUCCESS);
+    REQUIRE(cuMemFree_v2(q) == CUDA_SUCCESS);
     clean();
 }
 
@@ -749,7 +898,7 @@ static void test_persistent_replay_after_free(void) {
     REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
     REQUIRE(used == 768 * MIB);
     reserved = 512 * MIB;
-    graph_ptr_freed(ptr); /* Preserve metadata, release the live allocation. */
+    REQUIRE(cuMemFree_v2(ptr) == CUDA_SUCCESS);
     REQUIRE(used == 768 * MIB); /* The driver still retains the physical pool. */
     gpu_done = 1;
     REQUIRE(cuDeviceGraphMemTrim(0) == CUDA_SUCCESS);
@@ -761,7 +910,8 @@ static void test_persistent_replay_after_free(void) {
     release_device_memory(0, 600 * MIB);
     REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
     REQUIRE(used == 768 * MIB);
-    destroy(graph, exec); graph_ptr_freed(ptr);
+    destroy(graph, exec);
+    REQUIRE(cuMemFree_v2(ptr) == CUDA_SUCCESS);
     clean();
 }
 
@@ -893,6 +1043,8 @@ int main(void) {
             test_stream_destroy_race();
         } else if (strcmp(focus, "pending-free") == 0) {
             test_pending_allocation_free();
+        } else if (strcmp(focus, "output-free") == 0) {
+            test_output_frees();
         } else if (strcmp(focus, "upload") == 0) {
             for (int mode = 0; mode < 4; mode++)
                 for (int mixed = 0; mixed < 2; mixed++) test_external_free_upload(mode, mixed);
@@ -935,6 +1087,7 @@ int main(void) {
     test_upload_after_external_free();
     test_invalid_capture_free_reference();
     test_pending_allocation_free();
+    test_output_frees();
     test_retired_roots();
 #if CUDA_VERSION >= 13000
     test_owned_children();
