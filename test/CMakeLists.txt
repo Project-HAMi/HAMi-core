@@ -19,10 +19,12 @@ add_library(broker_nvml_fixture SHARED ${BROKER_NVML_FIXTURE_SOURCE})
 set_target_properties(broker_nvml_fixture PROPERTIES
     OUTPUT_NAME "nvidia-ml" SOVERSION 1
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/broker_nvml_fixture")
-# Vulkan layer tests need neither CUDA nor a GPU; they are built below.
-list(FILTER TEST_SCRIPTS EXCLUDE REGEX "/vulkan/")
 foreach(TEST_SCRIPT ${TEST_SCRIPTS}) 
     file(RELATIVE_PATH RELATIVE_TEST_PATH ${TEST_CPP_SOURCE_DIR} ${TEST_SCRIPT})
+    # Vulkan layer tests need neither CUDA nor a GPU; they are built below.
+    if (RELATIVE_TEST_PATH MATCHES "^vulkan/")
+        continue()
+    endif()
     get_filename_component(TEST_TARGET_DIR ${RELATIVE_TEST_PATH} DIRECTORY)
     get_filename_component(TEST_TARGET_NAME ${RELATIVE_TEST_PATH} NAME_WE)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/${TEST_TARGET_DIR})
@@ -675,6 +677,10 @@ if (TARGET vgpu)
             TIMEOUT 90)
     endforeach()
 endif()
+
+add_test(NAME vulkan_parent_path
+    COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_vulkan_parent_path.sh"
+        "${CMAKE_SOURCE_DIR}" "${CMAKE_COMMAND}" "$<TARGET_PROPERTY:vulkan_headers,INTERFACE_INCLUDE_DIRECTORIES>")
 
 add_executable(test_vulkan_layer ${TEST_CPP_SOURCE_DIR}/vulkan/test_layer.c)
 target_link_libraries(test_vulkan_layer vulkan_headers -ldl)
