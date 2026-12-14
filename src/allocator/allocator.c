@@ -356,10 +356,29 @@ static int new_allocated_list_entry(allocated_list_entry **out,
     return 0;
 }
 
+/* Primary contexts per device, whose teardown calls carry no handle. */
+static CUcontext chunk_primary_ctx[CUDA_DEVICE_MAX_COUNT];
+static cuuint64_t chunk_primary_ctx_id[CUDA_DEVICE_MAX_COUNT];
+
+/* The current context and its generation, read before taking mutex. */
+static void current_chunk_owner(CUcontext *ctx, cuuint64_t *id) {
+    *ctx = NULL;
+    *id = 0;
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetCurrent) == NULL ||
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetCurrent, ctx) != CUDA_SUCCESS ||
+        *ctx == NULL) {
+        *ctx = NULL;
+        return;
+    }
+    *id = graph_context_id(*ctx);
+}
+
 int add_chunk(CUdeviceptr *address, size_t size) {
     CUdevice dev;
     CUresult res;
     allocated_list_entry *e;
+    CUcontext owner;
+    cuuint64_t owner_id;
 
     if (cuCtxGetDevice(&dev) != CUDA_SUCCESS) {
         /* No current context on this thread (for example a worker thread that
@@ -389,6 +408,7 @@ int add_chunk(CUdeviceptr *address, size_t size) {
     }
 
     /* Local list tracking only — usage already reserved */
+    current_chunk_owner(&owner, &owner_id);
     pthread_mutex_lock(&mutex);
     if (new_allocated_list_entry(&e, 0, size, dev) != 0) {
         pthread_mutex_unlock(&mutex);
@@ -398,15 +418,16 @@ int add_chunk(CUdeviceptr *address, size_t size) {
         return -1;
     }
     e->entry->address = *address;
+    e->entry->ctx = owner;
+    e->entry->ctx_id = owner_id;
     LIST_ADD(device_overallocated, e);
     pthread_mutex_unlock(&mutex);
     memory_op_leave();
     return 0;
 }
 
-/* Track a pointer in the local list. Caller must already have reserved
- * `size` via reserve_device_memory() (or equivalent usage accounting). */
-int add_chunk_only(CUdeviceptr address, size_t size, CUdevice dev) {
+static int add_owned_chunk(CUdeviceptr address, size_t size, CUdevice dev,
+                           CUcontext owner, cuuint64_t owner_id) {
     allocated_list_entry *e;
 
     pthread_mutex_lock(&mutex);
@@ -415,9 +436,99 @@ int add_chunk_only(CUdeviceptr address, size_t size, CUdevice dev) {
         return -1;
     }
     e->entry->address = address;
+    e->entry->ctx = owner;
+    e->entry->ctx_id = owner_id;
     LIST_ADD(device_overallocated, e);
     pthread_mutex_unlock(&mutex);
     return 0;
+}
+
+/* Track a pointer in the local list. Caller must already have reserved
+ * `size` via reserve_device_memory() (or equivalent usage accounting). */
+int add_chunk_only(CUdeviceptr address, size_t size, CUdevice dev) {
+    return add_owned_chunk(address, size, dev, NULL, 0);
+}
+
+int add_context_chunk_only(CUdeviceptr address, size_t size, CUdevice dev) {
+    CUcontext owner;
+    cuuint64_t owner_id;
+
+    current_chunk_owner(&owner, &owner_id);
+    return add_owned_chunk(address, size, dev, owner, owner_id);
+}
+
+/*
+ * Context teardown frees the context's cuMemAlloc, cuMemAllocPitch and
+ * cuMemAllocManaged memory without cuMemFree, so refund the chunks that
+ * context generation owns. Called only after a successful teardown. The
+ * removed entries also keep a later cuMemFree of a reused address from
+ * matching them.
+ */
+void chunk_context_destroyed(CUcontext ctx, cuuint64_t id) {
+    size_t refund[CUDA_DEVICE_MAX_COUNT] = {0};
+    allocated_list_entry *cur, *next;
+    int dev;
+
+    /* Nothing is tracked before allocator_init(). */
+    if (ctx == NULL || device_overallocated == NULL) {
+        return;
+    }
+    no_cancel_enter();
+    pthread_mutex_lock(&mutex);
+    for (cur = device_overallocated->head; cur != NULL; cur = next) {
+        next = cur->next;
+        if (cur->entry->ctx == ctx && cur->entry->ctx_id == id) {
+            dev = cur->entry->dev;
+            if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT) {
+                refund[dev] += cur->entry->length;
+            }
+            LIST_REMOVE(device_overallocated, cur);
+        }
+    }
+    pthread_mutex_unlock(&mutex);
+    for (dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
+        if (refund[dev] != 0) {
+            release_device_memory(dev, refund[dev]);
+        }
+    }
+    no_cancel_leave();
+}
+
+/* Remembers a device's primary context and its generation. */
+void chunk_primary_context(CUdevice dev, CUcontext ctx) {
+    cuuint64_t id;
+
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        return;
+    }
+    id = graph_context_id(ctx);
+    pthread_mutex_lock(&mutex);
+    chunk_primary_ctx[dev] = ctx;
+    chunk_primary_ctx_id[dev] = id;
+    pthread_mutex_unlock(&mutex);
+}
+
+/* A final release or a reset destroys the primary context's memory. */
+void chunk_primary_context_released(CUdevice dev, int reset) {
+    CUcontext ctx;
+    cuuint64_t id;
+
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        return;
+    }
+    pthread_mutex_lock(&mutex);
+    ctx = chunk_primary_ctx[dev];
+    id = chunk_primary_ctx_id[dev];
+    if (!reset) {
+        chunk_primary_ctx[dev] = NULL;
+        chunk_primary_ctx_id[dev] = 0;
+    }
+    pthread_mutex_unlock(&mutex);
+    chunk_context_destroyed(ctx, id);
+    if (reset && ctx != NULL) {
+        /* The handle survives a reset; record its new generation. */
+        chunk_primary_context(dev, ctx);
+    }
 }
 
 int check_memory_type(CUdeviceptr address) {
