@@ -446,6 +446,9 @@ set_target_properties(test_exited_slot_usage_procfs PROPERTIES
     LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections")
 target_link_libraries(test_exited_slot_usage_procfs -lrt -lpthread)
 
+add_test(NAME build_path_spaces
+    COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_build_path_spaces.sh" "${CMAKE_SOURCE_DIR}/build.sh")
+
 add_test(NAME shared_region_concurrency
     COMMAND test_shared_region_concurrency)
 # The test waits on the start barrier and on registration in sequence, each
