@@ -125,11 +125,38 @@ FUNC_ATTR_VISIBLE void* dlsym(void* handle, const char* symbol) {
 }
 #endif
 
-/*
- * Resolve supported CUDA hooks. exported_names selects how a table entry is
- * matched; see DLSYM_HOOK_FUNC.
- */
-static void* dlsym_hook_lookup(const char* symbol, int exported_names) {
+struct cuda_hook {
+    const char *name;
+    void *table_function;
+    void *exported_function;
+    const cuda_entry_t *driver;
+};
+
+enum { CUDA_HOOK_CAPACITY = 2048 };
+_Static_assert(2 * CUDA_ENTRY_END < CUDA_HOOK_CAPACITY, "CUDA hook index needs an empty slot");
+static struct cuda_hook cuda_hooks[CUDA_HOOK_CAPACITY];
+
+static struct cuda_hook *cuda_hook_slot(const char *name) {
+    for (uint32_t hash = cuda_symbol_hash(name, strlen(name));; ++hash) {
+        struct cuda_hook *slot = &cuda_hooks[hash % CUDA_HOOK_CAPACITY];
+        if (!slot->name || strcmp(slot->name, name) == 0)
+            return slot;
+    }
+}
+
+static void register_cuda_hook(const char *written, const char *exported, void *function) {
+    struct cuda_hook *table_slot = cuda_hook_slot(written);
+    table_slot->name = written;
+    table_slot->table_function = function;
+    struct cuda_hook *export_slot = cuda_hook_slot(exported);
+    export_slot->name = exported;
+    export_slot->exported_function = function;
+}
+
+#define CUDA_EXPORTED_NAME(function) #function
+#define DLSYM_HOOK_FUNC(function) register_cuda_hook(#function, CUDA_EXPORTED_NAME(function), (void *)function)
+
+static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuStreamSynchronize_ptsz);
     DLSYM_HOOK_FUNC(cuMemcpyAsync_ptsz);
     DLSYM_HOOK_FUNC(cuMemAllocAsync_ptsz);
@@ -140,18 +167,12 @@ static void* dlsym_hook_lookup(const char* symbol, int exported_names) {
     DLSYM_HOOK_FUNC(cuGraphLaunch_ptsz);
     DLSYM_HOOK_FUNC(cuStreamBeginCapture_v2_ptsz);
     DLSYM_HOOK_FUNC(cuStreamEndCapture_ptsz);
-    int it;
-    for (it=0;it<CUDA_ENTRY_END;it++){
-        if (strcmp(cuda_library_entry[it].name,symbol) == 0){
-            if (cuda_library_entry[it].fn_ptr == NULL) {
-                /* The dlsym hook falls back to the real dlsym on NULL, so
-                 * only warn for cuGetProcAddress lookups. */
-                if (!exported_names)
-                    LOG_WARN("NEED TO RETURN NULL");
-                return NULL;
-            }else{
-                break;
-            }
+    for (size_t index = 0; index < CUDA_ENTRY_END; ++index) {
+        const cuda_entry_t *driver = &cuda_library_entry[index];
+        struct cuda_hook *slot = cuda_hook_slot(driver->name);
+        if (!slot->name) {
+            slot->name = driver->name;
+            slot->driver = driver;
         }
     }
     DLSYM_HOOK_FUNC(cuInit);
@@ -433,22 +454,48 @@ static void* dlsym_hook_lookup(const char* symbol, int exported_names) {
 #ifdef HOOK_MEMINFO_ENABLE
     DLSYM_HOOK_FUNC(cuMemGetInfo_v2);
 #endif
-    return NULL;
+}
+
+#undef DLSYM_HOOK_FUNC
+#undef CUDA_EXPORTED_NAME
+
+static void *matched_hook(const char *symbol, void *function) {
+#ifdef DLSYM_HOOK_DEBUG
+    if (function)
+        LOG_DEBUG("Detect dlsym for %s", symbol);
+#endif
+    return function;
+}
+
+static const struct cuda_hook *lookup_cuda_hook(const char *symbol) {
+    static pthread_once_t initialized = PTHREAD_ONCE_INIT;
+    pthread_once(&initialized, build_cuda_hook_index);
+    return cuda_hook_slot(symbol);
 }
 
 /* Match table names; used by cuGetProcAddress, which resolves versions first. */
 void* __dlsym_hook_section(void* handle, const char* symbol) {
     (void)handle;
-    return dlsym_hook_lookup(symbol, 0);
+    const struct cuda_hook *hook = lookup_cuda_hook(symbol);
+    if (hook->driver && !hook->driver->fn_ptr) {
+        LOG_WARN("CUDA driver does not provide %s", symbol);
+        return NULL;
+    }
+    return matched_hook(symbol, hook->table_function);
 }
 
 /* Match exported names; used by the dlsym hook. */
 void* __dlsym_hook_section_exported(const char* symbol) {
-    return dlsym_hook_lookup(symbol, 1);
+    const struct cuda_hook *hook = lookup_cuda_hook(symbol);
+    if (hook->driver && !hook->driver->fn_ptr)
+        return NULL;
+    return matched_hook(symbol, hook->exported_function);
 }
 
+#define DLSYM_HOOK_FUNC(function) \
+    if (strcmp(symbol, #function) == 0) return matched_hook(symbol, (void *)function)
+
 void* __dlsym_hook_section_nvml(void* handle, const char* symbol) {
-    const int exported_names = 0;
     DLSYM_HOOK_FUNC(nvmlInit);
     /** nvmlShutdown */
     DLSYM_HOOK_FUNC(nvmlShutdown);
@@ -938,6 +985,8 @@ void* __dlsym_hook_section_nvml(void* handle, const char* symbol) {
     DLSYM_HOOK_FUNC(nvmlVgpuTypeGetGpuInstanceProfileId);
     return NULL;
 }
+
+#undef DLSYM_HOOK_FUNC
 
 void preInit(){
     log_utils_init();

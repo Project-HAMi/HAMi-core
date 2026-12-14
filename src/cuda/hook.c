@@ -370,25 +370,27 @@ void load_cuda_libraries() {
 }
 
 
-// find func by cuda version
-const char* get_real_func_name(const char* base_name,int cuda_version) {
-  int i = 0;
-  for (i = 0; i < sizeof(g_func_map)/sizeof(g_func_map[0]); ++i) {
-    CudaFuncMapEntry *entry = &g_func_map[i];
-    // check fun name
-    if (strcmp(entry->func_name, base_name) != 0) continue;
-    // check cuda version
-    if (cuda_version >= entry->min_ver && cuda_version <= entry->max_ver) {
-      return entry->real_name;
-    }
-  }
-  return NULL; // if not found
-}
+struct cuda_procedure {
+    const char *name;
+    size_t length;
+    const char *version_three;
+    const char *version_two;
+    const char *exact_name;
+    uint64_t versions;
+    uint64_t streams;
+    uint64_t per_thread_streams;
+};
 
-/** Find exported hooks while keeping untracked graph APIs native. */
-void *find_symbols_in_table(const char *symbol) {
-    char symbol_v[500];
-    void *pfn;
+static const struct cuda_procedure *lookup_procedure(const char *name);
+
+static void *find_symbols_in_table(const struct cuda_procedure *procedure, const char *symbol, int version) {
+    for (uint64_t candidates = procedure->versions; candidates; candidates &= candidates - 1) {
+        const CudaFuncMapEntry *entry = &g_func_map[__builtin_ctzll(candidates)];
+        if (version >= entry->min_ver && version <= entry->max_ver)
+            return __dlsym_hook_section(NULL, entry->real_name);
+    }
+    if (!procedure->name)
+        return NULL;
     /* Skip CUDA graph functions: let them fall through to real driver, except
      * the ones that account graph memory. */
     if (strncmp(symbol, "cuGraph", 7) == 0 &&
@@ -412,30 +414,17 @@ void *find_symbols_in_table(const char *symbol) {
         strcmp(symbol, "cuGraphDestroy") != 0) {
         return NULL;
     }
-    snprintf(symbol_v, sizeof(symbol_v), "%s_v3", symbol);
-    if ((pfn = __dlsym_hook_section(NULL, symbol_v)) != NULL)
-        return pfn;
-    symbol_v[strlen(symbol_v)-1]='2';
-    if ((pfn = __dlsym_hook_section(NULL, symbol_v)) != NULL)
-        return pfn;
-    return __dlsym_hook_section(NULL, symbol);
+    void *function;
+    if (procedure->version_three && (function = __dlsym_hook_section(NULL, procedure->version_three)))
+        return function;
+    if (procedure->version_two && (function = __dlsym_hook_section(NULL, procedure->version_two)))
+        return function;
+    return procedure->exact_name ? __dlsym_hook_section(NULL, procedure->exact_name) : NULL;
 }
 
-void *find_symbols_in_table_by_cudaversion(const char *symbol,int  cudaVersion) {
-  void *pfn;
-  const char *real_symbol;
-  real_symbol = get_real_func_name(symbol,cudaVersion);
-  if (real_symbol == NULL) {
-    // if not find in multi func version def, use origin logic
-    pfn = find_symbols_in_table(symbol);
-  } else {
-    //this symbol always has suffix like _v2,_v3
-    pfn = __dlsym_hook_section(NULL, real_symbol);
-  }
-  return pfn;
+void *find_symbols_in_table_by_cudaversion(const char *symbol, int version) {
+    return find_symbols_in_table(lookup_procedure(symbol), symbol, version);
 }
-
-
 
 /** Preserve native availability while selecting graph memory hooks and node ABIs. */
 static int resolve_graph_add_proc(const char *symbol, void **pfn, int version, cuuint64_t flags,
@@ -486,13 +475,12 @@ static void *find_symbols_with_flags(const char *symbol, int cudaVersion, cuuint
     return find_symbols_in_table_by_cudaversion(symbol, cudaVersion);
 }
 
-/** Resolve known stream hooks while preserving native availability and stream semantics. */
-static int resolve_stream_proc(const char *symbol, void **pfn, int version, cuuint64_t flags,
-                                CUdriverProcAddressQueryResult *status, int v2, CUresult *result) {
-    static const struct {
-        const char *base, *per_thread, *legacy;
-        int min_version, max_version;
-    } hooks[] = {
+struct stream_hook {
+    const char *base, *per_thread, *legacy;
+    int min_version, max_version;
+};
+
+static const struct stream_hook stream_hooks[] = {
         {"cuMemAllocAsync", "cuMemAllocAsync_ptsz"},
         {"cuMemAllocFromPoolAsync", "cuMemAllocFromPoolAsync_ptsz"},
         {"cuMemFreeAsync", "cuMemFreeAsync_ptsz"},
@@ -549,30 +537,98 @@ static int resolve_stream_proc(const char *symbol, void **pfn, int version, cuui
         {"cuMemsetD2D32", "cuMemsetD2D32_v2_ptds", "cuMemsetD2D32_v2", 3020, 0},
         {"cuMemsetD2D32_v2", "cuMemsetD2D32_v2_ptds", "cuMemsetD2D32_v2", 0, 0},
         {"cuLaunchKernelEx", "cuLaunchKernelEx_ptsz", "cuLaunchKernelEx", 0, 0}
-    };
-    for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
-        int named_per_thread = strcmp(symbol, hooks[i].per_thread) == 0;
-        if (!named_per_thread && strcmp(symbol, hooks[i].base) != 0) continue;
-        if (!named_per_thread && hooks[i].max_version && version > hooks[i].max_version) continue;
+};
+
+enum {
+    VERSION_COUNT = sizeof g_func_map / sizeof g_func_map[0],
+    STREAM_COUNT = sizeof stream_hooks / sizeof stream_hooks[0],
+    PROCEDURE_CAPACITY = 1024
+};
+_Static_assert(VERSION_COUNT <= 64 && STREAM_COUNT <= 64, "procedure rows must fit their masks");
+_Static_assert(VERSION_COUNT + 2 * (STREAM_COUNT + CUDA_ENTRY_END) < PROCEDURE_CAPACITY,
+               "procedure index needs an empty slot");
+
+static struct cuda_procedure procedures[PROCEDURE_CAPACITY];
+
+static struct cuda_procedure *procedure_slot(const char *name, size_t length) {
+    for (uint32_t hash = cuda_symbol_hash(name, length);; ++hash) {
+        struct cuda_procedure *slot = &procedures[hash % PROCEDURE_CAPACITY];
+        if (!slot->name || (slot->length == length && memcmp(slot->name, name, length) == 0))
+            return slot;
+    }
+}
+
+static struct cuda_procedure *register_procedure(const char *name, size_t length) {
+    struct cuda_procedure *slot = procedure_slot(name, length);
+    slot->name = name;
+    slot->length = length;
+    return slot;
+}
+
+static void build_procedure_index(void) {
+    for (size_t index = 0; index < CUDA_ENTRY_END; ++index) {
+        const char *name = cuda_library_entry[index].name;
+        size_t length = strlen(name);
+        register_procedure(name, length)->exact_name = name;
+        const char *suffix = name + length - 3;
+        if (strcmp(suffix, "_v3") == 0)
+            register_procedure(name, length - 3)->version_three = name;
+        if (strcmp(suffix, "_v2") == 0)
+            register_procedure(name, length - 3)->version_two = name;
+    }
+    for (size_t index = 0; index < VERSION_COUNT; ++index) {
+        const char *name = g_func_map[index].func_name;
+        register_procedure(name, strlen(name))->versions |= UINT64_C(1) << index;
+    }
+    for (size_t index = 0; index < STREAM_COUNT; ++index) {
+        const struct stream_hook *stream = &stream_hooks[index];
+        uint64_t bit = UINT64_C(1) << index;
+        register_procedure(stream->base, strlen(stream->base))->streams |= bit;
+        register_procedure(stream->per_thread, strlen(stream->per_thread))->per_thread_streams |= bit;
+    }
+}
+
+static const struct cuda_procedure *lookup_procedure(const char *name) {
+    static pthread_once_t initialized = PTHREAD_ONCE_INIT;
+    pthread_once(&initialized, build_procedure_index);
+    return procedure_slot(name, strlen(name));
+}
+
+static int resolve_indexed_procedure(const char *symbol, void **pfn, int version, cuuint64_t flags,
+                                     CUdriverProcAddressQueryResult *status, int v2, CUresult *result) {
+    const struct cuda_procedure *procedure = lookup_procedure(symbol);
+    uint64_t candidates = procedure->streams | procedure->per_thread_streams;
+    for (; candidates; candidates &= candidates - 1) {
+        size_t index = __builtin_ctzll(candidates);
+        const struct stream_hook *stream = &stream_hooks[index];
+        int named_per_thread = (procedure->per_thread_streams >> index) & 1;
+        if (!named_per_thread && stream->max_version && version > stream->max_version) continue;
         *result = v2
             ? CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress_v2, symbol, pfn, version, flags, status)
             : CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress, symbol, pfn, version, flags);
         if (*result == CUDA_SUCCESS && *pfn != NULL &&
             (!v2 || status == NULL || *status == CU_GET_PROC_ADDRESS_SUCCESS)) {
-            if (!named_per_thread && version < hooks[i].min_version) return 1;
+            if (!named_per_thread && version < stream->min_version) return 1;
             const char *name = named_per_thread || (flags & CU_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM)
-                ? hooks[i].per_thread : (hooks[i].legacy != NULL ? hooks[i].legacy : hooks[i].base);
+                ? stream->per_thread : (stream->legacy != NULL ? stream->legacy : stream->base);
             void *hook = __dlsym_hook_section(NULL, name);
             if (hook != NULL) *pfn = hook;
         }
         return 1;
     }
+    *pfn = find_symbols_in_table(procedure, symbol, version);
     return 0;
 }
 
 /** Resolve graph and capture hooks only when the native driver supports the requested entry point. */
 static int resolve_graph_proc(const char *symbol, void **pfn, int version, cuuint64_t flags,
                               CUdriverProcAddressQueryResult *status, int v2, CUresult *result) {
+    if (symbol[0] != 'c' || symbol[1] != 'u' ||
+        (symbol[2] != 'G' && symbol[2] != 'D' &&
+         (strncmp(symbol + 2, "Stream", 6) != 0 || (symbol[8] != 'B' && symbol[8] != 'E'))))
+        return 0;
+    if (resolve_graph_add_proc(symbol, pfn, version, flags, status, v2, result))
+        return 1;
     if (strncmp(symbol, "cuGraph", 7) != 0 && strcmp(symbol, "cuStreamBeginCapture") != 0 &&
         strcmp(symbol, "cuStreamEndCapture") != 0 &&
         strcmp(symbol, "cuStreamBeginCapture_ptsz") != 0 &&
@@ -599,10 +655,8 @@ static int resolve_graph_proc(const char *symbol, void **pfn, int version, cuuin
 CUresult _cuGetProcAddress ( const char* symbol, void** pfn, int  cudaVersion, cuuint64_t flags ) {
     LOG_INFO("into _cuGetProcAddress symbol=%s:%d",symbol,cudaVersion);
     CUresult result;
-    if (resolve_graph_add_proc(symbol, pfn, cudaVersion, flags, NULL, 0, &result)) return result;
     if (resolve_graph_proc(symbol, pfn, cudaVersion, flags, NULL, 0, &result)) return result;
-    if (resolve_stream_proc(symbol, pfn, cudaVersion, flags, NULL, 0, &result)) return result;
-    *pfn = find_symbols_in_table_by_cudaversion(symbol, cudaVersion);
+    if (resolve_indexed_procedure(symbol, pfn, cudaVersion, flags, NULL, 0, &result)) return result;
     if (*pfn==NULL){
         CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuGetProcAddress,symbol,pfn,cudaVersion,flags);
         return res;
@@ -616,10 +670,8 @@ CUresult _cuGetProcAddress ( const char* symbol, void** pfn, int  cudaVersion, c
 CUresult cuGetProcAddress ( const char* symbol, void** pfn, int  cudaVersion, cuuint64_t flags ) {
     LOG_INFO("into cuGetProcAddress symbol=%s:%d",symbol,cudaVersion);
     CUresult result;
-    if (resolve_graph_add_proc(symbol, pfn, cudaVersion, flags, NULL, 0, &result)) return result;
     if (resolve_graph_proc(symbol, pfn, cudaVersion, flags, NULL, 0, &result)) return result;
-    if (resolve_stream_proc(symbol, pfn, cudaVersion, flags, NULL, 0, &result)) return result;
-    *pfn = find_symbols_in_table_by_cudaversion(symbol, cudaVersion);
+    if (resolve_indexed_procedure(symbol, pfn, cudaVersion, flags, NULL, 0, &result)) return result;
     if (strcmp(symbol,"cuGetProcAddress")==0) {
         CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuGetProcAddress,symbol,pfn,cudaVersion,flags); 
         if (res==CUDA_SUCCESS) {
@@ -640,10 +692,8 @@ CUresult cuGetProcAddress ( const char* symbol, void** pfn, int  cudaVersion, cu
 CUresult _cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, cuuint64_t flags, CUdriverProcAddressQueryResult *symbolStatus){
     LOG_INFO("into _cuGetProcAddress_v2 symbol=%s:%d",symbol,cudaVersion);
     CUresult result;
-    if (resolve_graph_add_proc(symbol, pfn, cudaVersion, flags, symbolStatus, 1, &result)) return result;
     if (resolve_graph_proc(symbol, pfn, cudaVersion, flags, symbolStatus, 1, &result)) return result;
-    if (resolve_stream_proc(symbol, pfn, cudaVersion, flags, symbolStatus, 1, &result)) return result;
-    *pfn = find_symbols_in_table_by_cudaversion(symbol, cudaVersion);
+    if (resolve_indexed_procedure(symbol, pfn, cudaVersion, flags, symbolStatus, 1, &result)) return result;
     if (*pfn==NULL){
         CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuGetProcAddress_v2,symbol,pfn,cudaVersion,flags,symbolStatus);
         return res;
@@ -662,10 +712,8 @@ CUresult _cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, c
 CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, cuuint64_t flags, CUdriverProcAddressQueryResult *symbolStatus){
     LOG_INFO("into cuGetProcAddress_v2 symbol=%s:%d",symbol,cudaVersion);
     CUresult result;
-    if (resolve_graph_add_proc(symbol, pfn, cudaVersion, flags, symbolStatus, 1, &result)) return result;
     if (resolve_graph_proc(symbol, pfn, cudaVersion, flags, symbolStatus, 1, &result)) return result;
-    if (resolve_stream_proc(symbol, pfn, cudaVersion, flags, symbolStatus, 1, &result)) return result;
-    *pfn = find_symbols_in_table_by_cudaversion(symbol, cudaVersion);
+    if (resolve_indexed_procedure(symbol, pfn, cudaVersion, flags, symbolStatus, 1, &result)) return result;
     if (strcmp(symbol,"cuGetProcAddress_v2")==0) {
         CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuGetProcAddress_v2,symbol,pfn,cudaVersion,flags,symbolStatus); 
         if (res==CUDA_SUCCESS) {

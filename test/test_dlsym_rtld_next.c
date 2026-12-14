@@ -3,16 +3,52 @@
 #include <assert.h>
 #include <dlfcn.h>
 #include <stdio.h>
+#include <string.h>
+
+#include "static_config.h"
 
 void* lookup_default_ompt(void);
 void* lookup_next_ompt(void);
+
+static int check_hook_exports(void) {
+#ifdef HOOK_NVML_ENABLE
+    void *management = dlopen("libnvidia-ml.so.1", RTLD_NOW);
+    if (!management) {
+        fprintf(stderr, "%s\n", dlerror());
+        return 1;
+    }
+    void *wrapper = dlsym(RTLD_NEXT, "nvmlDeviceGetMemoryInfo");
+    if (!wrapper || dlsym(management, "nvmlDeviceGetMemoryInfo") != wrapper) {
+        fprintf(stderr, "nvmlDeviceGetMemoryInfo bypassed the memory limit hook\n");
+        return 1;
+    }
+    dlclose(management);
+#endif
+    void *driver = dlopen("libcuda.so.1", RTLD_NOW);
+    if (!driver) {
+        fprintf(stderr, "%s\n", dlerror());
+        return 1;
+    }
+    void *original = dlsym(driver, "cuDeviceGetUuid");
+    void *version_two = dlsym(driver, "cuDeviceGetUuid_v2");
+    if (!original || !version_two || original == version_two ||
+        version_two != dlsym(RTLD_NEXT, "cuDeviceGetUuid_v2")) {
+        fprintf(stderr, "unexpected cuDeviceGetUuid exports: %p, %p\n", original, version_two);
+        return 1;
+    }
+    dlclose(driver);
+    return 0;
+}
 
 /*
  * Repeated RTLD_NEXT lookups must return the same address. The old
  * (thread, pointer) history map treated the second call as recursion
  * and replaced a valid pointer with NULL.
  */
-int main(void) {
+int main(int argument_count, char **arguments) {
+    if (argument_count == 2 && strcmp(arguments[1], "hooks") == 0)
+        return check_hook_exports();
+
     void *first = dlsym(RTLD_NEXT, "open");
     void *second = dlsym(RTLD_NEXT, "open");
 

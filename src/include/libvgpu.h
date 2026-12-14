@@ -8,6 +8,8 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <stdio.h>
+#include <stdint.h>
+#include <string.h>
 #include <signal.h>
 
 #include "include/log_utils.h"
@@ -22,29 +24,16 @@ extern void load_cuda_libraries();
 
 #define FUNC_ATTR_VISIBLE  __attribute__((visibility("default")))
 
-/*
- * DLSYM_HOOK_FUNC matches the name as written in the table, or, when
- * exported_names is set, the name it expands to through cuda.h. The expanded
- * name is the one the hook is exported under, so a dlsym caller asking for
- * cuDeviceGetUuid still gets the native v1 function, not the
- * cuDeviceGetUuid_v2 hook.
- */
-#define DLSYM_HOOK_STR(f) #f
-#define DLSYM_HOOK_NAME(f) DLSYM_HOOK_STR(f)
-
-#if defined(DLSYM_HOOK_DEBUG)
-#define DLSYM_HOOK_FUNC(f)                                       \
-    if (0 == strcmp(symbol, exported_names ? DLSYM_HOOK_NAME(f) : #f)) { \
-        LOG_DEBUG("Detect dlsym for %s\n", #f);                  \
-        return (void*) f; }                                      \
-
-#else
-
-#define DLSYM_HOOK_FUNC(f)                                       \
-    if (0 == strcmp(symbol, exported_names ? DLSYM_HOOK_NAME(f) : #f)) { \
-        return (void*) f; }                                      \
-
-#endif
+static inline uint32_t cuda_symbol_hash(const char *name, size_t length) {
+    uint64_t first = 0, last = 0;
+    if (length >= sizeof first) {
+        memcpy(&first, name, sizeof first);
+        memcpy(&last, name + length - sizeof last, sizeof last);
+    } else {
+        memcpy(&first, name, length);
+    }
+    return ((first * 31 + last + length) * UINT64_C(0x9e3779b97f4a7c15)) >> 48;
+}
 
 void* __dlsym_hook_section(void* handle, const char* symbol);
 void* __dlsym_hook_section_exported(const char* symbol);
