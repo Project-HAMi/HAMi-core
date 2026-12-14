@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Test CUDA wrapper detection
+        run: python3 test/test_hook_checker.py
       - name: Run CUDA hook static consistency check
         run: python3 hack/check_cuda_hook_consistency.py
 

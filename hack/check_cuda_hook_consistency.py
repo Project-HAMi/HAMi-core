@@ -58,12 +58,12 @@ def extract_wrapper_definitions(paths: Iterable[Path]) -> set[str]:
     # Match C function definitions with optional prefixes like CUDAAPI/FUNC_ATTR_VISIBLE.
     pattern = re.compile(
         r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*\s+)*(?:CUresult|void\s*\*)\s+"
-        r"(?:[A-Za-z_][A-Za-z0-9_]*\s+)*(cu[A-Za-z0-9_]+)\s*\(",
+        r"(?:[A-Za-z_][A-Za-z0-9_]*\s+)*(cu[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*\{",
         flags=re.M,
     )
     definitions: set[str] = set()
     for path in paths:
-        definitions.update(pattern.findall(read_text(path)))
+        definitions.update(pattern.findall(strip_c_comments(read_text(path))))
     return definitions
 
 
