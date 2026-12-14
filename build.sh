@@ -2,8 +2,7 @@
 
 set -e
 
-root_dir=$(cd $(dirname $0); pwd)
-cd $root_dir
+cd "$(dirname "$0")"
 
 mkdir -p build; cd build
 
