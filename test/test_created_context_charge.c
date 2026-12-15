@@ -53,8 +53,16 @@ void array_context_destroyed(CUcontext ctx, cuuint64_t id) { (void)ctx; (void)id
 void chunk_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; }
 void chunk_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)reset; }
 void chunk_context_destroyed(CUcontext ctx, cuuint64_t id) { (void)ctx; (void)id; }
-void memory_op_enter(void) {}
-void memory_op_leave(void) {}
+/* Depth of the memory-op gate, and whether creation and charging ran
+ * outside it. */
+static int memory_op_depth;
+static int outside_gate;
+/* How many of the next usage adds or removes miss the process slot. */
+static int add_misses;
+static int rm_misses;
+
+void memory_op_enter(void) { memory_op_depth++; }
+void memory_op_leave(void) { memory_op_depth--; }
 uint64_t graph_sync_begin(void) { return 0; }
 void graph_synchronized(CUcontext ctx, CUstream stream, int whole_context,
                         uint64_t submitted) {
@@ -62,17 +70,27 @@ void graph_synchronized(CUcontext ctx, CUstream stream, int whole_context,
 }
 int add_gpu_device_memory_usage(int32_t pid, int dev, size_t usage, int type) {
     (void)pid; (void)dev; (void)type;
+    if (memory_op_depth == 0) outside_gate = 1;
+    if (add_misses > 0) {
+        add_misses--;
+        return -1;
+    }
     charged += (long)usage;
     return 0;
 }
 int rm_gpu_device_memory_usage(int32_t pid, int dev, size_t usage, int type) {
     (void)pid; (void)dev; (void)type;
+    if (rm_misses > 0) {
+        rm_misses--;
+        return -1;
+    }
     charged -= (long)usage;
     return 0;
 }
 
 static CUresult driver_create_v2(CUcontext *ctx, unsigned int flags, CUdevice dev) {
     (void)flags; (void)dev;
+    if (memory_op_depth == 0) outside_gate = 1;
     if (create_result != CUDA_SUCCESS) return create_result;
     *ctx = (CUcontext)(uintptr_t)next_ctx++;
     return CUDA_SUCCESS;
@@ -134,6 +152,31 @@ int main(void) {
     lazy_size = 8192;
     EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
     EXPECT(charged == 8192);
+    EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
+    /* creation and its charge run inside the memory-op gate */
+    EXPECT(!outside_gate);
+    EXPECT(memory_op_depth == 0);
+
+    /* a charge that misses the slot once is retried and refunded once */
+    add_misses = 1;
+    EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
+    EXPECT(charged == 8192);
+    EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
+    /* a charge that never lands is not refunded later */
+    add_misses = 100;
+    EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+    add_misses = 0;
+    EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
+    /* a refund that misses the slot once is retried */
+    EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
+    rm_misses = 1;
     EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
     EXPECT(charged == 0);
 

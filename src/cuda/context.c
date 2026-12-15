@@ -75,22 +75,36 @@ typedef struct created_context {
 static created_context_t *created_contexts;
 static pthread_mutex_t created_context_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+/* Adding or removing usage misses this process's slot while another process
+ * compacts the slot table; the miss is transient, so try a few times. */
+#define CREATED_CONTEXT_USAGE_TRIES 3
+
 static void charge_created_context(CUcontext ctx, CUdevice dev) {
     created_context_t *entry;
+    size_t size;
+    int charged = 0;
 
     if (ctx == NULL || dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) return;
     if (context_size == 0) size_primary_context_lazily(dev);
-    if (context_size == 0) return;
+    size = context_size;
+    if (size == 0) return;
     entry = malloc(sizeof(*entry));
     if (entry == NULL) return;
+    for (int i = 0; i < CREATED_CONTEXT_USAGE_TRIES && !charged; i++)
+        charged = add_gpu_device_memory_usage(getpid(), dev, size, 0) == 0;
+    if (!charged) {
+        /* Only a charge that was taken may be refunded later. */
+        LOG_WARN("failed to charge context %p on dev=%d", (void *)ctx, dev);
+        free(entry);
+        return;
+    }
     entry->ctx = ctx;
     entry->dev = dev;
-    entry->size = context_size;
+    entry->size = size;
     pthread_mutex_lock(&created_context_mutex);
     entry->next = created_contexts;
     created_contexts = entry;
     pthread_mutex_unlock(&created_context_mutex);
-    add_gpu_device_memory_usage(getpid(), dev, entry->size, 0);
 }
 
 static void uncharge_created_context(CUcontext ctx) {
@@ -106,7 +120,14 @@ static void uncharge_created_context(CUcontext ctx) {
     }
     pthread_mutex_unlock(&created_context_mutex);
     if (entry == NULL) return;
-    rm_gpu_device_memory_usage(getpid(), entry->dev, entry->size, 0);
+    int refunded = 0;
+    for (int i = 0; i < CREATED_CONTEXT_USAGE_TRIES && !refunded; i++)
+        refunded = rm_gpu_device_memory_usage(getpid(), entry->dev, entry->size, 0) == 0;
+    if (!refunded) {
+        /* The context is gone; its charge stays until the process exits,
+         * which overcounts rather than undercounts. */
+        LOG_WARN("failed to refund context %p on dev=%d", (void *)ctx, entry->dev);
+    }
     free(entry);
 }
 
@@ -284,9 +305,15 @@ CUresult cuCtxGetDevice(CUdevice* device) {
 CUresult cuCtxCreate_v2 ( CUcontext* pctx, unsigned int  flags, CUdevice dev ){
     ensure_hostpid();
     pthread_mutex_t *legacy = legacy_context_lock();
+    CUresult res;
     LOG_DEBUG("into cuCtxCreate pctx=%p flags=%d dev=%d", pctx, flags, dev);
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v2,pctx,flags,dev);
+    /* Inside the memory-op gate, like a primary retain, so a module load
+     * never samples the new context before it is charged. */
+    memory_op_enter();
+    pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v2,pctx,flags,dev);
     if (res == CUDA_SUCCESS) charge_created_context(*pctx, dev);
+    pthread_cleanup_pop(1);
     if (legacy != NULL) pthread_mutex_unlock(legacy);
     return res;
 }
@@ -296,10 +323,14 @@ CUresult cuCtxCreate_v2 ( CUcontext* pctx, unsigned int  flags, CUdevice dev ){
 CUresult cuCtxCreate_v3 ( CUcontext* pctx, CUexecAffinityParam* paramsArray, int  numParams, unsigned int  flags, CUdevice dev ){
     ensure_hostpid();
     pthread_mutex_t *legacy = legacy_context_lock();
+    CUresult res;
     LOG_DEBUG("into cuCtxCreate_v3 pctx=%p paramsArray=%p numParams=%d flags=%d dev=%d",
               pctx, paramsArray, numParams, flags, dev);
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v3,pctx,paramsArray,numParams,flags,dev);
+    memory_op_enter();
+    pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v3,pctx,paramsArray,numParams,flags,dev);
     if (res == CUDA_SUCCESS) charge_created_context(*pctx, dev);
+    pthread_cleanup_pop(1);
     if (legacy != NULL) pthread_mutex_unlock(legacy);
     return res;
 }
@@ -336,9 +367,13 @@ CUresult cuGreenCtxDestroy(CUgreenCtx green) {
 CUresult cuCtxCreate_v4(CUcontext* pctx, CUctxCreateParams* ctxCreateParams, unsigned int flags, CUdevice dev) {
     ensure_hostpid();
     pthread_mutex_t *legacy = legacy_context_lock();
+    CUresult res;
     LOG_DEBUG("into cuCtxCreate_v4 pctx=%p ctxCreateParams=%p flags=%d dev=%d", pctx, ctxCreateParams, flags, dev);
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxCreate_v4, pctx, ctxCreateParams, flags, dev);
+    memory_op_enter();
+    pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxCreate_v4, pctx, ctxCreateParams, flags, dev);
     if (res == CUDA_SUCCESS) charge_created_context(*pctx, dev);
+    pthread_cleanup_pop(1);
     if (legacy != NULL) pthread_mutex_unlock(legacy);
     return res;
 }
