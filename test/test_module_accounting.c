@@ -308,9 +308,11 @@ static CUcontext primary_ctx = (CUcontext)(uintptr_t)0xabc0;
 static cuuint64_t primary_ctx_gen = 10;
 static int primary_refcount;
 
-/* Process memory samples taken so far, and the one (1-based) that fails. */
+/* Process memory samples taken so far, the first (1-based) that fails, and
+ * how many fail from there (0 means one). */
 static int nvml_samples;
 static int nvml_fail_sample;
+static int nvml_fail_count;
 
 int get_process_gpu_memory(pid_t hostpid, int cudadev, uint64_t *used) {
     if (hostpid != getpid() || cudadev != TEST_DEV || used == NULL) {
@@ -320,7 +322,9 @@ int get_process_gpu_memory(pid_t hostpid, int cudadev, uint64_t *used) {
         fail_next_nvml_sample = 0;
         return -1;
     }
-    if (++nvml_samples == nvml_fail_sample) {
+    ++nvml_samples;
+    if (nvml_fail_sample > 0 && nvml_samples >= nvml_fail_sample &&
+        nvml_samples < nvml_fail_sample + (nvml_fail_count > 0 ? nvml_fail_count : 1)) {
         return -1;
     }
     *used = fake_nvml_used;
@@ -1795,6 +1799,17 @@ static int test_ctx_set_limit_charge(void) {
     REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 64 * 1024) == CUDA_SUCCESS);
     REQUIRE(fake_stack_limit == 64 * 1024);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + (48 + 48) * MIB);
+
+    /* No sample after a raise, no restore and no second sample: the raise
+     * cannot be sized, so the rest of the quota is charged. */
+    nvml_samples = 0;
+    nvml_fail_sample = 2;
+    nvml_fail_count = 2;
+    fake_refused_stack_limit = 64 * 1024;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 128 * 1024) == CUDA_SUCCESS);
+    REQUIRE(fake_stack_limit == 128 * 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == get_current_device_memory_limit(TEST_DEV));
+    nvml_fail_count = 0;
     nvml_fail_sample = 0;
     fake_refused_stack_limit = 0;
 

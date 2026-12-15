@@ -168,8 +168,16 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
             delta = after - scope->before;
             measured = 1;
         } else {
-            LOG_ERROR("limit %d on dev=%d stays raised and could not be measured",
-                      (int)limit, scope->dev);
+            /* The raise stays and cannot be sized: charge what is left of
+             * the quota, so nothing more fits until the context is gone. */
+            uint64_t quota = get_current_device_memory_limit(scope->dev);
+            uint64_t used = get_gpu_memory_usage(cuda_to_nvml_map(scope->dev));
+            LOG_ERROR("limit %d on dev=%d stays raised and could not be measured; "
+                      "charging the rest of the quota", (int)limit, scope->dev);
+            if (quota > used) {
+                module_adjust_limit_reserve(scope->ctx, scope->ctx_id, scope->dev,
+                                            (int64_t)(quota - used), 1);
+            }
         }
     } else {
         /* A lower limit keeps its charge until a later change or teardown. */
