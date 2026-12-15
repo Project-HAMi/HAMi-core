@@ -9,6 +9,7 @@
  *   cuDevicePrimaryCtxReset_v2)
  * - Fork child reset without perturbing parent shared-region accounting
  * - Cancelled stream/context sync still completes post-sync bookkeeping
+ * - cuCtxSetLimit stack reservations: charge, refund, over-quota rollback
  */
 #include <inttypes.h>
 #include <pthread.h>
@@ -915,7 +916,43 @@ static uint64_t current_module_size(void) {
                                 memory_order_acquire);
 }
 
+/* The fake driver backs each stack byte per thread with 1 KiB of device
+ * memory, as if 1024 threads were resident. */
+static size_t fake_stack_limit;
+
+static CUresult stub_ctx_set_limit(CUlimit limit, size_t value) {
+    if (current_ctx == NULL) {
+        return CUDA_ERROR_INVALID_CONTEXT;
+    }
+    if (limit == CU_LIMIT_STACK_SIZE) {
+        fake_nvml_used = fake_nvml_used - fake_stack_limit * 1024 + value * 1024;
+        fake_stack_limit = value;
+    }
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_ctx_get_limit(size_t *value, CUlimit limit) {
+    if (current_ctx == NULL) {
+        return CUDA_ERROR_INVALID_CONTEXT;
+    }
+    *value = limit == CU_LIMIT_STACK_SIZE ? fake_stack_limit : 0;
+    return CUDA_SUCCESS;
+}
+
+static uint64_t current_context_size(void) {
+    shrreg_proc_slot_t *slot = find_proc_by_hostpid(getpid());
+    if (slot == NULL) {
+        return UINT64_MAX;
+    }
+    return atomic_load_explicit(&slot->used[TEST_DEV].context_size,
+                                memory_order_acquire);
+}
+
 static void init_stub_table(void) {
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxSetLimit)].fn_ptr =
+        (void *)stub_ctx_set_limit;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxGetLimit)].fn_ptr =
+        (void *)stub_ctx_get_limit;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxGetCurrent)].fn_ptr =
         (void *)stub_ctx_get_current;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxGetDevice)].fn_ptr =
@@ -1650,6 +1687,38 @@ static int check_pre_load_sample(int fail, int expected_warnings) {
     return 0;
 }
 
+/* Raising the stack limit is charged to the context as context memory,
+ * lowering it refunds, a change over quota is undone, and destroying the
+ * context refunds the rest. The quota is 512 MiB. */
+static int test_ctx_set_limit_charge(void) {
+    CUcontext ctx = (CUcontext)(uintptr_t)0x300;
+    current_ctx = ctx;
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    uint64_t base_ctx = current_context_size();
+
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 64 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 64 * MIB);
+    REQUIRE(current_context_size() == base_ctx + 64 * MIB);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 128 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 128 * MIB);
+
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 32 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 32 * MIB);
+    REQUIRE(current_context_size() == base_ctx + 32 * MIB);
+
+    uint64_t nvml_before = fake_nvml_used;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 1024 * 1024) ==
+            CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(fake_stack_limit == 32 * 1024);
+    REQUIRE(fake_nvml_used == nvml_before);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 32 * MIB);
+
+    REQUIRE(cuCtxDestroy_v2(ctx) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    REQUIRE(current_context_size() == base_ctx);
+    return 0;
+}
+
 static int run_tests(void) {
     CUcontext ctx_a = (CUcontext)(uintptr_t)0x100;
     CUcontext ctx_b = (CUcontext)(uintptr_t)0x200;
@@ -1977,6 +2046,8 @@ static int run_tests(void) {
 #endif
     extra_fails += run_isolated_case(test_b6_check_oom_trim_atomic,
                                      "b6_check_oom_trim_atomic");
+    extra_fails += run_isolated_case(test_ctx_set_limit_charge,
+                                     "ctx_set_limit_charge");
     REQUIRE(extra_fails == 0);
 
     return 0;

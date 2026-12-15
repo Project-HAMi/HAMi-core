@@ -382,11 +382,6 @@ CUresult cuCtxSetCurrent ( CUcontext ctx ){
     return res;
 }
 
-CUresult cuCtxSetLimit ( CUlimit limit, size_t value ){
-    LOG_DEBUG("cuCtxSetLimit");
-    return CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxSetLimit,limit,value);
-}
-
 CUresult cuCtxSetSharedMemConfig ( CUsharedconfig config ){
     LOG_DEBUG("cuCtxSetSharedMemConfig");
     return CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxSetSharedMemConfig,config);

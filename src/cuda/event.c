@@ -127,6 +127,64 @@ static CUresult finish_module_load(module_load_scope_t *scope,
     return CUDA_SUCCESS;
 }
 
+static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
+                                    int have_old, size_t old_value, CUresult res) {
+    if (res != CUDA_SUCCESS || !scope->sampled) {
+        module_load_scope_cleanup(scope);
+        return res;
+    }
+    allocator_no_cancel_enter();
+    int64_t after = 0;
+    int64_t delta = 0;
+    if (sample_unaccounted_self_bytes(scope->dev, &after) == 0) {
+        delta = after - scope->before;
+    } else {
+        LOG_WARN("failed to sample GPU memory after cuCtxSetLimit on dev=%d", scope->dev);
+    }
+    if (scope->graph_quiesced) {
+        module_graph_quiesce_leave();
+        scope->graph_quiesced = 0;
+    }
+    if (delta != 0) {
+        CUresult admit_res = module_adjust_limit_reserve(scope->ctx, scope->ctx_id,
+                                                         scope->dev, delta);
+        if (admit_res != CUDA_SUCCESS) {
+            if (have_old) {
+                CUresult undo_res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSetLimit,
+                                                       limit, old_value);
+                if (undo_res != CUDA_SUCCESS) {
+                    LOG_WARN("failed to restore limit %d after a rejected change: %d",
+                             (int)limit, undo_res);
+                }
+            }
+            res = admit_res;
+        }
+    }
+    module_load_scope_cleanup(scope);
+    allocator_no_cancel_leave();
+    return res;
+}
+
+/* A context limit can hold device memory as soon as it is set: raising
+ * CU_LIMIT_STACK_SIZE backs the new stack for every resident thread. Sample
+ * the change like a module load and charge it to the context; when the charge
+ * does not fit, restore the previous limit and report out of memory. */
+CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
+    LOG_DEBUG("cuCtxSetLimit limit=%d value=%zu", (int)limit, value);
+    size_t old_value = 0;
+    int have_old = CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetLimit) != NULL &&
+                   CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit,
+                                      &old_value, limit) == CUDA_SUCCESS;
+    module_load_scope_t scope = {0};
+    CUresult res;
+    pthread_cleanup_push(module_load_scope_cleanup, &scope);
+    begin_module_load(&scope);
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSetLimit, limit, value);
+    res = finish_limit_change(&scope, limit, have_old, old_value, res);
+    pthread_cleanup_pop(1);
+    return res;
+}
+
 CUresult cuEventCreate ( CUevent* phEvent, unsigned int  Flags ){
     LOG_DEBUG("cuEventCreate Event=%p",phEvent);
     return CUDA_OVERRIDE_CALL(cuda_library_entry,cuEventCreate,phEvent,Flags);
