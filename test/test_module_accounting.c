@@ -1827,6 +1827,28 @@ static int test_ctx_set_limit_charge(void) {
     REQUIRE(current_context_size() == base_ctx);
     /* Destroying the context lifts the block. */
     REQUIRE(oom_check(TEST_DEV, 1) == 0);
+
+    /* The quota is already full, so the unmeasured raise charges nothing;
+     * destroying its context must still lift the block. */
+    CUcontext filler = (CUcontext)(uintptr_t)0x310;
+    CUcontext full_ctx = (CUcontext)(uintptr_t)0x320;
+    uint64_t room = get_current_device_memory_limit(TEST_DEV) - get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(module_adjust_limit_reserve(filler, (cuuint64_t)(uintptr_t)filler, TEST_DEV,
+                                        (int64_t)room, 1) == CUDA_SUCCESS);
+    current_ctx = full_ctx;
+    nvml_samples = 0;
+    nvml_fail_sample = 2;
+    nvml_fail_count = 2;
+    fake_refused_stack_limit = fake_stack_limit;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, fake_stack_limit + 1024) == CUDA_SUCCESS);
+    nvml_fail_count = 0;
+    nvml_fail_sample = 0;
+    fake_refused_stack_limit = 0;
+    REQUIRE(cuCtxDestroy_v2(filler) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    REQUIRE(oom_check(TEST_DEV, 1) != 0);
+    REQUIRE(cuCtxDestroy_v2(full_ctx) == CUDA_SUCCESS);
+    REQUIRE(oom_check(TEST_DEV, 1) == 0);
     return 0;
 }
 

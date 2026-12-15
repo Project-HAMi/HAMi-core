@@ -2640,11 +2640,26 @@ void module_mark_limit_unmeasured(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev
     if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
         return;
     }
+    /* A full quota leaves nothing to charge and so no entry; an empty one
+     * holds the mark, so destroying the context still lifts the block. */
+    module_alloc_entry_t *fresh = malloc(sizeof(*fresh));
     lock_module_list();
     module_alloc_entry_t *entry = module_alloc_list;
     while (entry != NULL && !(entry->handle == NULL && entry->ctx == ctx &&
                               entry->ctx_id == ctx_id && entry->dev == dev)) {
         entry = entry->next;
+    }
+    if (entry == NULL && fresh != NULL) {
+        fresh->handle = NULL;
+        fresh->ctx = ctx;
+        fresh->ctx_id = ctx_id;
+        fresh->dev = dev;
+        fresh->size = 0;
+        fresh->unmeasured = 0;
+        fresh->next = module_alloc_list;
+        module_alloc_list = fresh;
+        entry = fresh;
+        fresh = NULL;
     }
     if (entry == NULL || !entry->unmeasured) {
         /* Without an entry nothing can lift the block before exit. */
@@ -2654,6 +2669,7 @@ void module_mark_limit_unmeasured(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev
         __atomic_add_fetch(&limit_unmeasured[dev], 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&module_list_mutex);
+    free(fresh);
 }
 
 void module_release_unloaded(CUmodule handle) {
