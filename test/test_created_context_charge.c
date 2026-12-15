@@ -1,0 +1,143 @@
+// Copyright 2026 The HAMi Authors.
+/* GPU-free regression: a context from cuCtxCreate holds device memory like
+ * the primary context, so it is charged while it lives. Only the primary
+ * context used to be charged, so a process could create contexts that the
+ * memory limit never saw. */
+#include <stdio.h>
+
+#include "include/libcuda_hook.h"
+#include "include/libvgpu.h"
+#include "allocator/allocator.h"
+
+cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
+size_t context_size = 4096;
+int ctx_activate[16];
+static long charged;
+static int failures;
+static int next_ctx = 1;
+static size_t lazy_size;
+static CUresult create_result = CUDA_SUCCESS;
+static CUresult destroy_result = CUDA_SUCCESS;
+
+#define EXPECT(x) do { \
+    if (!(x)) { \
+        fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); \
+        failures++; \
+    } \
+} while (0)
+
+void ensure_hostpid(void) {}
+int driver_admission_enabled(void) { return 0; }
+int driver_admission_acquire(hostpid_driver_admission_operation_t operation) {
+    (void)operation;
+    return -1;
+}
+void driver_admission_release(int *lease_fd) { *lease_fd = -1; }
+void driver_admission_cleanup(void *lease_fd) { driver_admission_release(lease_fd); }
+void size_primary_context_lazily(int cudadev) {
+    (void)cudadev;
+    if (context_size == 0) context_size = lazy_size;
+}
+cuuint64_t graph_context_id(CUcontext ctx) { (void)ctx; return 0; }
+void graph_context_prepare_destroy(CUcontext ctx, cuuint64_t id) { (void)ctx; (void)id; }
+void graph_context_destroyed(CUcontext ctx, cuuint64_t id) { (void)ctx; (void)id; }
+void graph_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; }
+void graph_primary_context_prepare_release(CUdevice dev) { (void)dev; }
+void graph_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)reset; }
+void module_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; }
+void module_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)reset; }
+void module_context_destroyed(CUcontext ctx, cuuint64_t id) { (void)ctx; (void)id; }
+void array_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; }
+void array_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)reset; }
+void array_context_destroyed(CUcontext ctx, cuuint64_t id) { (void)ctx; (void)id; }
+void chunk_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; }
+void chunk_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)reset; }
+void chunk_context_destroyed(CUcontext ctx, cuuint64_t id) { (void)ctx; (void)id; }
+void memory_op_enter(void) {}
+void memory_op_leave(void) {}
+uint64_t graph_sync_begin(void) { return 0; }
+void graph_synchronized(CUcontext ctx, CUstream stream, int whole_context,
+                        uint64_t submitted) {
+    (void)ctx; (void)stream; (void)whole_context; (void)submitted;
+}
+int add_gpu_device_memory_usage(int32_t pid, int dev, size_t usage, int type) {
+    (void)pid; (void)dev; (void)type;
+    charged += (long)usage;
+    return 0;
+}
+int rm_gpu_device_memory_usage(int32_t pid, int dev, size_t usage, int type) {
+    (void)pid; (void)dev; (void)type;
+    charged -= (long)usage;
+    return 0;
+}
+
+static CUresult driver_create_v2(CUcontext *ctx, unsigned int flags, CUdevice dev) {
+    (void)flags; (void)dev;
+    if (create_result != CUDA_SUCCESS) return create_result;
+    *ctx = (CUcontext)(uintptr_t)next_ctx++;
+    return CUDA_SUCCESS;
+}
+static CUresult driver_create_v3(CUcontext *ctx, CUexecAffinityParam *params,
+                                 int count, unsigned int flags, CUdevice dev) {
+    (void)params; (void)count;
+    return driver_create_v2(ctx, flags, dev);
+}
+static CUresult driver_create_v4(CUcontext *ctx, CUctxCreateParams *params,
+                                 unsigned int flags, CUdevice dev) {
+    (void)params;
+    return driver_create_v2(ctx, flags, dev);
+}
+static CUresult driver_destroy(CUcontext ctx) {
+    (void)ctx;
+    return destroy_result;
+}
+
+int main(void) {
+    CUcontext a, b, c, d;
+
+    log_utils_init();
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxCreate_v2)].fn_ptr = driver_create_v2;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxCreate_v3)].fn_ptr = driver_create_v3;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxCreate_v4)].fn_ptr = driver_create_v4;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxDestroy_v2)].fn_ptr = driver_destroy;
+
+    /* every created context is charged, whichever version made it */
+    EXPECT(cuCtxCreate_v2(&a, 0, 0) == CUDA_SUCCESS);
+    EXPECT(charged == 4096);
+    EXPECT(cuCtxCreate_v3(&b, NULL, 0, 0, 0) == CUDA_SUCCESS);
+    EXPECT(cuCtxCreate_v4(&c, NULL, 0, 0) == CUDA_SUCCESS);
+    EXPECT(charged == 3 * 4096);
+
+    /* destroying one refunds only that one, and only once */
+    EXPECT(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    EXPECT(charged == 2 * 4096);
+    EXPECT(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    EXPECT(charged == 2 * 4096);
+
+    /* a failed destroy keeps the charge */
+    destroy_result = CUDA_ERROR_INVALID_CONTEXT;
+    EXPECT(cuCtxDestroy_v2(a) == CUDA_ERROR_INVALID_CONTEXT);
+    EXPECT(charged == 2 * 4096);
+    destroy_result = CUDA_SUCCESS;
+    EXPECT(cuCtxDestroy_v2(a) == CUDA_SUCCESS);
+    EXPECT(cuCtxDestroy_v2(c) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
+    /* a failed create charges nothing */
+    create_result = CUDA_ERROR_OUT_OF_MEMORY;
+    EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_ERROR_OUT_OF_MEMORY);
+    EXPECT(charged == 0);
+    create_result = CUDA_SUCCESS;
+
+    /* with no primary context yet, the size is taken the same lazy way */
+    context_size = 0;
+    lazy_size = 8192;
+    EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
+    EXPECT(charged == 8192);
+    EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
+    if (failures) return 1;
+    puts("created context charge tests passed");
+    return 0;
+}

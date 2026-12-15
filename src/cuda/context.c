@@ -63,6 +63,53 @@ static void leave_ctx_memory_op_cleanup(void *unused) {
     memory_op_leave();
 }
 
+/* A context from cuCtxCreate holds device memory like the primary context,
+ * so it is charged context_size until cuCtxDestroy frees it. */
+typedef struct created_context {
+    CUcontext ctx;
+    int dev;
+    size_t size;
+    struct created_context *next;
+} created_context_t;
+
+static created_context_t *created_contexts;
+static pthread_mutex_t created_context_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void charge_created_context(CUcontext ctx, CUdevice dev) {
+    created_context_t *entry;
+
+    if (ctx == NULL || dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) return;
+    if (context_size == 0) size_primary_context_lazily(dev);
+    if (context_size == 0) return;
+    entry = malloc(sizeof(*entry));
+    if (entry == NULL) return;
+    entry->ctx = ctx;
+    entry->dev = dev;
+    entry->size = context_size;
+    pthread_mutex_lock(&created_context_mutex);
+    entry->next = created_contexts;
+    created_contexts = entry;
+    pthread_mutex_unlock(&created_context_mutex);
+    add_gpu_device_memory_usage(getpid(), dev, entry->size, 0);
+}
+
+static void uncharge_created_context(CUcontext ctx) {
+    created_context_t *entry = NULL;
+
+    pthread_mutex_lock(&created_context_mutex);
+    for (created_context_t **link = &created_contexts; *link != NULL; link = &(*link)->next) {
+        if ((*link)->ctx == ctx) {
+            entry = *link;
+            *link = entry->next;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&created_context_mutex);
+    if (entry == NULL) return;
+    rm_gpu_device_memory_usage(getpid(), entry->dev, entry->size, 0);
+    free(entry);
+}
+
 /* Successful retains minus releases through this hook, per device. */
 static int primary_context_retains[CUDA_DEVICE_MAX_COUNT];
 
@@ -239,6 +286,7 @@ CUresult cuCtxCreate_v2 ( CUcontext* pctx, unsigned int  flags, CUdevice dev ){
     pthread_mutex_t *legacy = legacy_context_lock();
     LOG_DEBUG("into cuCtxCreate pctx=%p flags=%d dev=%d", pctx, flags, dev);
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v2,pctx,flags,dev);
+    if (res == CUDA_SUCCESS) charge_created_context(*pctx, dev);
     if (legacy != NULL) pthread_mutex_unlock(legacy);
     return res;
 }
@@ -251,6 +299,7 @@ CUresult cuCtxCreate_v3 ( CUcontext* pctx, CUexecAffinityParam* paramsArray, int
     LOG_DEBUG("into cuCtxCreate_v3 pctx=%p paramsArray=%p numParams=%d flags=%d dev=%d",
               pctx, paramsArray, numParams, flags, dev);
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v3,pctx,paramsArray,numParams,flags,dev);
+    if (res == CUDA_SUCCESS) charge_created_context(*pctx, dev);
     if (legacy != NULL) pthread_mutex_unlock(legacy);
     return res;
 }
@@ -289,6 +338,7 @@ CUresult cuCtxCreate_v4(CUcontext* pctx, CUctxCreateParams* ctxCreateParams, uns
     pthread_mutex_t *legacy = legacy_context_lock();
     LOG_DEBUG("into cuCtxCreate_v4 pctx=%p ctxCreateParams=%p flags=%d dev=%d", pctx, ctxCreateParams, flags, dev);
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxCreate_v4, pctx, ctxCreateParams, flags, dev);
+    if (res == CUDA_SUCCESS) charge_created_context(*pctx, dev);
     if (legacy != NULL) pthread_mutex_unlock(legacy);
     return res;
 }
@@ -310,6 +360,7 @@ CUresult cuCtxDestroy_v2 ( CUcontext ctx ){
         module_context_destroyed(ctx, id);
         array_context_destroyed(ctx, id);
         chunk_context_destroyed(ctx, id);
+        uncharge_created_context(ctx);
     }
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
