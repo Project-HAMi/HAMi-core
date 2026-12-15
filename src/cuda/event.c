@@ -128,7 +128,8 @@ static CUresult finish_module_load(module_load_scope_t *scope,
 }
 
 static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
-                                    int have_old, size_t old_value, CUresult res) {
+                                    int have_old, size_t old_value, size_t value,
+                                    CUresult res) {
     if (res != CUDA_SUCCESS || !scope->sampled) {
         module_load_scope_cleanup(scope);
         return res;
@@ -138,7 +139,19 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
     int64_t delta = 0;
     if (sample_unaccounted_self_bytes(scope->dev, &after) == 0) {
         delta = after - scope->before;
+    } else if (have_old && value > old_value) {
+        /* The size of the new reservation is unknown, so it cannot be
+         * charged. Undo the raise rather than leave it uncharged. */
+        LOG_WARN("failed to sample GPU memory after cuCtxSetLimit on dev=%d; "
+                 "restoring limit %d", scope->dev, (int)limit);
+        CUresult undo_res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSetLimit,
+                                               limit, old_value);
+        if (undo_res != CUDA_SUCCESS) {
+            LOG_WARN("failed to restore limit %d: %d", (int)limit, undo_res);
+        }
+        res = CUDA_ERROR_OUT_OF_MEMORY;
     } else {
+        /* A lower limit keeps its charge until a later change or teardown. */
         LOG_WARN("failed to sample GPU memory after cuCtxSetLimit on dev=%d", scope->dev);
     }
     if (scope->graph_quiesced) {
@@ -172,15 +185,26 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
 CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
     LOG_DEBUG("cuCtxSetLimit limit=%d value=%zu", (int)limit, value);
     size_t old_value = 0;
-    int have_old = CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetLimit) != NULL &&
-                   CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit,
-                                      &old_value, limit) == CUDA_SUCCESS;
+    int have_old;
     module_load_scope_t scope = {0};
     CUresult res;
     pthread_cleanup_push(module_load_scope_cleanup, &scope);
     begin_module_load(&scope);
-    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSetLimit, limit, value);
-    res = finish_limit_change(&scope, limit, have_old, old_value, res);
+    /* Read the old limit under the lock, so a rollback restores the limit
+     * another thread may have just set instead of an older one. */
+    have_old = CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetLimit) != NULL &&
+               CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit,
+                                  &old_value, limit) == CUDA_SUCCESS;
+    if (scope.ctx != NULL && scope.dev >= 0 && !scope.sampled &&
+        (!have_old || value > old_value)) {
+        /* Without a baseline a raise could not be charged. */
+        LOG_WARN("failed to sample GPU memory before cuCtxSetLimit on dev=%d; "
+                 "refusing to raise limit %d", scope.dev, (int)limit);
+        res = CUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSetLimit, limit, value);
+        res = finish_limit_change(&scope, limit, have_old, old_value, value, res);
+    }
     pthread_cleanup_pop(1);
     return res;
 }
