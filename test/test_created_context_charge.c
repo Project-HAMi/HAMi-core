@@ -166,8 +166,15 @@ int main(void) {
     EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
     EXPECT(charged == 0);
 
-    /* a charge that never lands is not refunded later */
+    /* a long run of slot misses is still retried until the charge lands */
     add_misses = 100;
+    EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
+    EXPECT(charged == 8192);
+    EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
+    /* a charge that never lands is not refunded later */
+    add_misses = 1000000;
     EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
     EXPECT(charged == 0);
     add_misses = 0;
@@ -177,6 +184,17 @@ int main(void) {
     /* a refund that misses the slot once is retried */
     EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
     rm_misses = 1;
+    EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
+    /* a refund that keeps missing is kept and retried by the next call */
+    EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
+    rm_misses = 1000000;
+    EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
+    EXPECT(charged == 8192);
+    rm_misses = 0;
+    EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
+    EXPECT(charged == 8192);   /* old refund done, new context charged */
     EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
     EXPECT(charged == 0);
 
