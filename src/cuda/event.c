@@ -56,6 +56,9 @@ static int sample_unaccounted_self_bytes(CUdevice dev, int64_t *out) {
 }
 
 static void begin_module_load(module_load_scope_t *scope) {
+    /* module_load_lock protects the warning state across all cuModuleLoad* calls. */
+    static int pre_load_failed[CUDA_DEVICE_MAX_COUNT];
+
     memset(scope, 0, sizeof(*scope));
     scope->dev = -1;
     ENSURE_RUNNING();
@@ -69,8 +72,13 @@ static void begin_module_load(module_load_scope_t *scope) {
         scope->ctx != NULL &&
         CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetDevice, &scope->dev) == CUDA_SUCCESS) {
         scope->ctx_id = graph_context_id(scope->ctx);
-        if (sample_unaccounted_self_bytes(scope->dev, &scope->before) == 0) {
-            scope->sampled = 1;
+        scope->sampled = sample_unaccounted_self_bytes(scope->dev, &scope->before) == 0;
+        int valid_dev = scope->dev >= 0 && scope->dev < CUDA_DEVICE_MAX_COUNT;
+        if (!scope->sampled && (!valid_dev || !pre_load_failed[scope->dev])) {
+            LOG_WARN("failed to sample pre-load GPU memory on dev=%d, skipping module accounting", scope->dev);
+        }
+        if (valid_dev) {
+            pre_load_failed[scope->dev] = !scope->sampled;
         }
     }
 }
