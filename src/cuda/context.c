@@ -345,6 +345,8 @@ CUresult cuCtxGetDevice(CUdevice* device) {
 CUresult cuCtxCreate_v2 ( CUcontext* pctx, unsigned int  flags, CUdevice dev ){
     ensure_hostpid();
     created_context_t *entry = malloc(sizeof(*entry));
+    /* Without a record its charge could never be refunded. */
+    if (entry == NULL) return CUDA_ERROR_OUT_OF_MEMORY;
     pthread_mutex_t *legacy = legacy_context_lock();
     CUresult res;
     LOG_DEBUG("into cuCtxCreate pctx=%p flags=%d dev=%d", pctx, flags, dev);
@@ -370,6 +372,8 @@ CUresult cuCtxCreate_v2 ( CUcontext* pctx, unsigned int  flags, CUdevice dev ){
 CUresult cuCtxCreate_v3 ( CUcontext* pctx, CUexecAffinityParam* paramsArray, int  numParams, unsigned int  flags, CUdevice dev ){
     ensure_hostpid();
     created_context_t *entry = malloc(sizeof(*entry));
+    /* Without a record its charge could never be refunded. */
+    if (entry == NULL) return CUDA_ERROR_OUT_OF_MEMORY;
     pthread_mutex_t *legacy = legacy_context_lock();
     CUresult res;
     LOG_DEBUG("into cuCtxCreate_v3 pctx=%p paramsArray=%p numParams=%d flags=%d dev=%d",
@@ -420,6 +424,8 @@ CUresult cuGreenCtxDestroy(CUgreenCtx green) {
 CUresult cuCtxCreate_v4(CUcontext* pctx, CUctxCreateParams* ctxCreateParams, unsigned int flags, CUdevice dev) {
     ensure_hostpid();
     created_context_t *entry = malloc(sizeof(*entry));
+    /* Without a record its charge could never be refunded. */
+    if (entry == NULL) return CUDA_ERROR_OUT_OF_MEMORY;
     pthread_mutex_t *legacy = legacy_context_lock();
     CUresult res;
     LOG_DEBUG("into cuCtxCreate_v4 pctx=%p ctxCreateParams=%p flags=%d dev=%d", pctx, ctxCreateParams, flags, dev);
