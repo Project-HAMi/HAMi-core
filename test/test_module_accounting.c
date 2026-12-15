@@ -1813,9 +1813,20 @@ static int test_ctx_set_limit_charge(void) {
     nvml_fail_sample = 0;
     fake_refused_stack_limit = 0;
 
+    /* A later refund frees room, but nothing is admitted while the
+     * unmeasured reservation is held. */
+    REQUIRE(oom_check(TEST_DEV, 1) != 0);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 16 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) < get_current_device_memory_limit(TEST_DEV));
+    REQUIRE(oom_check(TEST_DEV, 1) != 0);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 32 * 1024) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(fake_stack_limit == 16 * 1024);
+
     REQUIRE(cuCtxDestroy_v2(ctx) == CUDA_SUCCESS);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
     REQUIRE(current_context_size() == base_ctx);
+    /* Destroying the context lifts the block. */
+    REQUIRE(oom_check(TEST_DEV, 1) == 0);
     return 0;
 }
 

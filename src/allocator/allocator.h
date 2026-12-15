@@ -124,6 +124,10 @@ void module_release_unloaded(CUmodule handle);
  * over quota, for memory the driver already holds and cannot give back. */
 CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
                                      CUdevice dev, int64_t delta, int force);
+/* Mark a context's limit reservation as unmeasured: no allocation on dev is
+ * admitted until that context is destroyed. */
+void module_mark_limit_unmeasured(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
+int module_limit_unmeasured(CUdevice dev);
 void module_context_destroyed(CUcontext ctx, cuuint64_t id);
 void module_primary_context(CUdevice dev, CUcontext ctx);
 void module_primary_context_released(CUdevice dev, int reset);

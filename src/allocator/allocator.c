@@ -34,6 +34,11 @@ static int oom_check_impl(const int dev, size_t addon, int already_locked) {
     if (limit == 0) {
         return 0;
     }
+    if (addon > 0 && module_limit_unmeasured(d)) {
+        LOG_ERROR("Device %d holds a limit reservation of unknown size; "
+                  "refusing %lu bytes", d, addon);
+        return 1;
+    }
 
     /* An addon this large would wrap the sum and slip under the limit. */
     size_t new_allocated = addon > SIZE_MAX - _usage ? SIZE_MAX : _usage + addon;
@@ -2449,11 +2454,24 @@ typedef struct module_alloc_entry {
     cuuint64_t ctx_id;
     CUdevice dev;
     size_t size;
+    int unmeasured;  /* the limit holds memory that could not be measured */
     struct module_alloc_entry *next;
 } module_alloc_entry_t;
 
+/* Limit reservations of unknown size, per device. While one is held, no
+ * allocation is admitted, as its real size may already exceed the quota. */
+static int limit_unmeasured[CUDA_DEVICE_MAX_COUNT];
+
 static void release_entry_memory(const module_alloc_entry_t *entry) {
     release_typed_memory(entry->dev, entry->size, entry->handle == NULL ? 0 : 1);
+    if (entry->unmeasured && entry->dev >= 0 && entry->dev < CUDA_DEVICE_MAX_COUNT) {
+        __atomic_sub_fetch(&limit_unmeasured[entry->dev], 1, __ATOMIC_RELEASE);
+    }
+}
+
+int module_limit_unmeasured(CUdevice dev) {
+    return dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT &&
+           __atomic_load_n(&limit_unmeasured[dev], __ATOMIC_ACQUIRE) > 0;
 }
 
 static pthread_mutex_t module_load_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -2472,6 +2490,7 @@ static void clear_local_module_entries_locked(void) {
     }
     memset(module_primary_ctx, 0, sizeof(module_primary_ctx));
     memset(module_primary_ctx_id, 0, sizeof(module_primary_ctx_id));
+    memset(limit_unmeasured, 0, sizeof(limit_unmeasured));
 }
 
 static void reset_module_tracking_after_fork(void) {
@@ -2530,6 +2549,7 @@ CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
     entry->ctx_id = ctx_id;
     entry->dev = dev;
     entry->size = size;
+    entry->unmeasured = 0;
 
     lock_module_list();
     entry->next = module_alloc_list;
@@ -2590,6 +2610,7 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
             fresh->ctx_id = ctx_id;
             fresh->dev = dev;
             fresh->size = (size_t)delta;
+            fresh->unmeasured = 0;
             fresh->next = module_alloc_list;
             module_alloc_list = fresh;
             fresh = NULL;
@@ -2598,7 +2619,8 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
         /* Refund at most what this context was charged. */
         refund = (size_t)(-delta) < (*pp)->size ? (size_t)(-delta) : (*pp)->size;
         (*pp)->size -= refund;
-        if ((*pp)->size == 0) {
+        /* An unmeasured entry stays until its context is destroyed. */
+        if ((*pp)->size == 0 && !(*pp)->unmeasured) {
             emptied = *pp;
             *pp = emptied->next;
         }
@@ -2612,6 +2634,26 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
     }
     no_cancel_leave();
     return CUDA_SUCCESS;
+}
+
+void module_mark_limit_unmeasured(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        return;
+    }
+    lock_module_list();
+    module_alloc_entry_t *entry = module_alloc_list;
+    while (entry != NULL && !(entry->handle == NULL && entry->ctx == ctx &&
+                              entry->ctx_id == ctx_id && entry->dev == dev)) {
+        entry = entry->next;
+    }
+    if (entry == NULL || !entry->unmeasured) {
+        /* Without an entry nothing can lift the block before exit. */
+        if (entry != NULL) {
+            entry->unmeasured = 1;
+        }
+        __atomic_add_fetch(&limit_unmeasured[dev], 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&module_list_mutex);
 }
 
 void module_release_unloaded(CUmodule handle) {
