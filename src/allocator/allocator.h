@@ -120,9 +120,10 @@ CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
                              CUdevice dev, size_t size);
 void module_release_unloaded(CUmodule handle);
 /* Charge (delta > 0) or refund (delta < 0) device memory that a context
- * limit holds; context teardown refunds what is left. */
+ * limit holds; context teardown refunds what is left. force charges even
+ * over quota, for memory the driver already holds and cannot give back. */
 CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
-                                     CUdevice dev, int64_t delta);
+                                     CUdevice dev, int64_t delta, int force);
 void module_context_destroyed(CUcontext ctx, cuuint64_t id);
 void module_primary_context(CUdevice dev, CUcontext ctx);
 void module_primary_context_released(CUdevice dev, int reset);

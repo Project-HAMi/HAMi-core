@@ -2540,7 +2540,7 @@ CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
 }
 
 CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
-                                     CUdevice dev, int64_t delta) {
+                                     CUdevice dev, int64_t delta, int force) {
     if (ctx == NULL || delta == 0) {
         return CUDA_SUCCESS;
     }
@@ -2552,11 +2552,17 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
             no_cancel_leave();
             return CUDA_ERROR_OUT_OF_MEMORY;
         }
-        CUresult ret = reserve_typed_memory(dev, (size_t)delta, 0);
-        if (ret != CUDA_SUCCESS) {
-            free(fresh);
-            no_cancel_leave();
-            return ret;
+        if (force) {
+            lock_shrreg();
+            add_gpu_device_memory_usage(getpid(), dev, (size_t)delta, 0);
+            unlock_shrreg();
+        } else {
+            CUresult ret = reserve_typed_memory(dev, (size_t)delta, 0);
+            if (ret != CUDA_SUCCESS) {
+                free(fresh);
+                no_cancel_leave();
+                return ret;
+            }
         }
     }
 

@@ -927,9 +927,18 @@ static uint64_t current_module_size(void) {
  * memory, as if 1024 threads were resident. */
 static size_t fake_stack_limit;
 
+/* A stack limit the fake driver refuses to set (0: none), to fail a restore. */
+static size_t fake_refused_stack_limit;
+
 static CUresult stub_ctx_set_limit(CUlimit limit, size_t value) {
     if (current_ctx == NULL) {
         return CUDA_ERROR_INVALID_CONTEXT;
+    }
+    if (limit == CU_LIMIT_PERSISTING_L2_CACHE_SIZE) {
+        return CUDA_ERROR_UNSUPPORTED_LIMIT;
+    }
+    if (limit == CU_LIMIT_STACK_SIZE && value == fake_refused_stack_limit) {
+        return CUDA_ERROR_UNKNOWN;
     }
     if (limit == CU_LIMIT_STACK_SIZE) {
         fake_nvml_used = fake_nvml_used - fake_stack_limit * 1024 + value * 1024;
@@ -947,6 +956,9 @@ static CUresult stub_ctx_get_limit(size_t *value, CUlimit limit) {
         return CUDA_ERROR_INVALID_CONTEXT;
     }
     nvml_samples_at_get_limit = nvml_samples;
+    if (limit == CU_LIMIT_PERSISTING_L2_CACHE_SIZE) {
+        return CUDA_ERROR_UNSUPPORTED_LIMIT;
+    }
     *value = limit == CU_LIMIT_STACK_SIZE ? fake_stack_limit : 0;
     return CUDA_SUCCESS;
 }
@@ -1755,6 +1767,36 @@ static int test_ctx_set_limit_charge(void) {
     REQUIRE(fake_stack_limit == 16 * 1024);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 48 * MIB);
     nvml_fail_sample = 0;
+
+    /* No baseline and an unsupported limit: the driver's error comes back. */
+    nvml_samples = 0;
+    nvml_fail_sample = 1;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, 1024) ==
+            CUDA_ERROR_UNSUPPORTED_LIMIT);
+    nvml_fail_sample = 0;
+
+    /* Over quota and the old limit cannot be restored: the raise stays, so
+     * the call succeeds and the raise is charged over quota. */
+    fake_refused_stack_limit = 16 * 1024;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 1024 * 1024) == CUDA_SUCCESS);
+    REQUIRE(fake_stack_limit == 1024 * 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + (48 + 1008) * MIB);
+
+    /* Lowering again refunds the measured drop. */
+    fake_refused_stack_limit = 0;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 16 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 48 * MIB);
+
+    /* No sample after a raise and no restore: a second sample sizes the
+     * raise, which stays charged. */
+    nvml_samples = 0;
+    nvml_fail_sample = 2;
+    fake_refused_stack_limit = 16 * 1024;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 64 * 1024) == CUDA_SUCCESS);
+    REQUIRE(fake_stack_limit == 64 * 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + (48 + 48) * MIB);
+    nvml_fail_sample = 0;
+    fake_refused_stack_limit = 0;
 
     REQUIRE(cuCtxDestroy_v2(ctx) == CUDA_SUCCESS);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
