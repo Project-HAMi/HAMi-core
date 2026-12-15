@@ -2548,10 +2548,12 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
     module_alloc_entry_t *fresh = NULL;
     if (delta > 0) {
         fresh = malloc(sizeof(*fresh));
-        if (fresh == NULL) {
+        if (fresh == NULL && !force) {
             no_cancel_leave();
             return CUDA_ERROR_OUT_OF_MEMORY;
         }
+        /* A forced charge is for memory the driver keeps whatever happens
+         * here, so it is charged even when the entry cannot be allocated. */
         if (force) {
             lock_shrreg();
             add_gpu_device_memory_usage(getpid(), dev, (size_t)delta, 0);
@@ -2577,6 +2579,11 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
     if (delta > 0) {
         if (*pp != NULL) {
             (*pp)->size += (size_t)delta;
+        } else if (fresh == NULL) {
+            /* No entry to refund it from: the charge stays until the
+             * process exits and its slot is cleared, never undercounted. */
+            LOG_WARN("no memory to track a limit charge of %" PRId64 " on dev=%d",
+                     delta, dev);
         } else {
             fresh->handle = NULL;
             fresh->ctx = ctx;
