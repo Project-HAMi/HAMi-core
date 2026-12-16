@@ -15,6 +15,7 @@ typedef struct {
     int sampled;
     int locked;
     int graph_quiesced;
+    uint64_t teardown_snapshot;
 } module_load_scope_t;
 
 static void module_load_scope_cleanup(void *arg) {
@@ -61,6 +62,9 @@ static void begin_module_load(module_load_scope_t *scope) {
 
     memset(scope, 0, sizeof(*scope));
     scope->dev = -1;
+    /* Taken before the baseline sample, so a context teardown that overlaps
+     * either sample is seen. */
+    scope->teardown_snapshot = module_teardown_snapshot();
     ENSURE_RUNNING();
     module_load_lock();
     scope->locked = 1;
@@ -156,9 +160,9 @@ static int limit_reserves_memory(CUlimit limit) {
     }
 }
 
-/* A change that cannot be measured stays as the driver made it, uncharged,
- * and marks the context's limit charge stale; the next measured change on the
- * device settles it from its baseline sample. Accounting fails the call only when a
+/* A change that cannot be measured, or whose samples a context teardown may
+ * have changed, stays as the driver made it and leaves the context's limits
+ * uncharged, as without limit accounting. Accounting fails the call only when a
  * measured raise does not fit the quota and the old limit can be put back;
  * if it cannot, the raise stays and is charged even over quota. */
 static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
@@ -170,20 +174,20 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
     allocator_no_cancel_enter();
     int64_t after = 0;
     int measured = scope->sampled &&
-                   sample_unaccounted_self_bytes(scope->dev, &after) == 0;
+                   sample_unaccounted_self_bytes(scope->dev, &after) == 0 &&
+                   !module_teardown_overlapped(scope->teardown_snapshot);
     if (scope->graph_quiesced) {
         module_graph_quiesce_leave();
         scope->graph_quiesced = 0;
     }
     if (!measured) {
         if (scope->ctx != NULL && scope->dev >= 0) {
-            LOG_WARN("could not measure limit %d on dev=%d; it is not charged",
+            LOG_WARN("could not measure limit %d on dev=%d; its limits are not charged",
                      (int)limit, scope->dev);
-            module_mark_limit_stale(scope->ctx, scope->ctx_id, scope->dev);
+            module_forget_limit_charge(scope->ctx, scope->ctx_id, scope->dev);
         }
     } else {
         int64_t delta = after - scope->before;
-        module_settle_stale_limits(scope->dev, scope->before);
         if (delta != 0) {
             CUresult admit_res = module_adjust_limit_reserve(scope->ctx, scope->ctx_id,
                                                              scope->dev, delta, 0);
@@ -225,7 +229,7 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
                    CUDA_SUCCESS;
     if (scope.ctx != NULL && scope.dev >= 0 &&
         module_prepare_limit_entry(scope.ctx, scope.ctx_id, scope.dev) != 0) {
-        /* Without an entry an unmeasured change could not be marked. */
+        /* Without an entry a charge would have no owner to refund it. */
         LOG_WARN("no memory to track limit %d on dev=%d; leaving it unchanged",
                  (int)limit, scope.dev);
         res = CUDA_ERROR_OUT_OF_MEMORY;

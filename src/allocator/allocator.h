@@ -124,17 +124,18 @@ void module_release_unloaded(CUmodule handle);
  * over quota, for memory the driver already holds and cannot give back. */
 CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
                                      CUdevice dev, int64_t delta, int force);
-/* Make sure a context has a limit entry before its limit changes, so an
- * unmeasured change can always be marked; -1 if it cannot be allocated. */
+/* Make sure a context has a limit entry before its limit changes, so its
+ * charge always has an owner; -1 if it cannot be allocated. */
 int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
-/* Mark a context's limit charge stale after a limit change that could not be
- * measured; the next measured change on the device settles it. */
-void module_mark_limit_stale(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
-/* Settle the stale limit charges on a device from the unaccounted bytes
- * sampled before a measured change (negative: overcharged). With one stale
- * context they become its charge; with several they stay charged to the
- * device until one is left. */
-void module_settle_stale_limits(CUdevice dev, int64_t unaccounted);
+/* Refund a context's whole limit charge after a change that could not be
+ * measured: its limits are then uncharged, as without limit accounting. */
+void module_forget_limit_charge(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
+/* Bracket a context teardown, so a limit measurement that overlaps one is
+ * treated as unmeasured instead of counting the freed memory as its own. */
+void module_teardown_begin(void);
+void module_teardown_end(void);
+uint64_t module_teardown_snapshot(void);
+int module_teardown_overlapped(uint64_t snapshot);
 void module_context_destroyed(CUcontext ctx, cuuint64_t id);
 void module_primary_context(CUdevice dev, CUcontext ctx);
 void module_primary_context_released(CUdevice dev, int reset);

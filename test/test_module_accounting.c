@@ -962,9 +962,18 @@ static uint64_t current_module_size(void) {
 /* A stack limit the fake driver refuses to set (0: none), to fail a restore. */
 static size_t fake_refused_stack_limit;
 
+/* Bytes another context's teardown frees while a limit is being set (0:
+ * none), as if cuCtxDestroy ran on another thread between the samples. */
+static size_t fake_teardown_frees;
+
 static CUresult stub_ctx_set_limit(CUlimit limit, size_t value) {
     if (current_ctx == NULL) {
         return CUDA_ERROR_INVALID_CONTEXT;
+    }
+    if (fake_teardown_frees > 0) {
+        module_teardown_begin();
+        fake_nvml_used -= fake_teardown_frees;
+        module_teardown_end();
     }
     if (limit == CU_LIMIT_PERSISTING_L2_CACHE_SIZE) {
         return CUDA_ERROR_UNSUPPORTED_LIMIT;
@@ -1776,45 +1785,33 @@ static int test_ctx_set_limit_charge(void) {
     REQUIRE(nvml_samples_at_get_limit == 1);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 48 * MIB);
 
-    /* No baseline: the raise is applied as without HAMi-core and left
-     * uncharged, instead of failing the call. */
+    /* No baseline: the raise is applied as without HAMi-core and the
+     * context's limits are left uncharged, instead of failing the call. */
     nvml_samples = 0;
     nvml_fail_sample = 1;
     REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 64 * 1024) == CUDA_SUCCESS);
     REQUIRE(fake_stack_limit == 64 * 1024);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 48 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    REQUIRE(current_context_size() == base_ctx);
     nvml_fail_sample = 0;
 
-    /* The next measured change settles the uncharged 16 MiB first. */
+    /* The next measured change charges only its own growth. */
     REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 80 * 1024) == CUDA_SUCCESS);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 80 * MIB);
-    REQUIRE(current_context_size() == base_ctx + 80 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 16 * MIB);
+    REQUIRE(current_context_size() == base_ctx + 16 * MIB);
 
-    /* No sample after a raise: it stays, uncharged, and the call succeeds. */
-    nvml_samples = 0;
-    nvml_fail_sample = 2;
-    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 96 * 1024) == CUDA_SUCCESS);
-    REQUIRE(fake_stack_limit == 96 * 1024);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 80 * MIB);
-
-    /* No sample after a lower limit: it applies and keeps its charge... */
+    /* No sample after a lower limit: it applies and the charge is dropped,
+     * so the lower limit is never over-counted. */
     nvml_samples = 0;
     nvml_fail_sample = 2;
     REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 16 * 1024) == CUDA_SUCCESS);
     REQUIRE(fake_stack_limit == 16 * 1024);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 80 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
     nvml_fail_sample = 0;
 
-    /* ...until the next measured raise settles the 64 MiB overcharge, so the
-     * raise is charged once and is not refused for the stale charge. */
-    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 64 * 1024) == CUDA_SUCCESS);
-    REQUIRE(fake_stack_limit == 64 * 1024);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 64 * MIB);
-    REQUIRE(current_context_size() == base_ctx + 64 * MIB);
-
-    /* A settled charge is not adjusted again by later changes. */
+    /* A raise after that is charged from the limit the driver now has. */
     REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 32 * 1024) == CUDA_SUCCESS);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 32 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 16 * MIB);
 
     /* Limits that hold no device memory are passed through, unsampled,
      * even when no sample could be taken. */
@@ -1825,7 +1822,7 @@ static int test_ctx_set_limit_charge(void) {
     REQUIRE(cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, 2 * MIB) ==
             CUDA_ERROR_UNSUPPORTED_LIMIT);
     REQUIRE(nvml_samples == 0);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 32 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 16 * MIB);
     nvml_fail_count = 0;
     nvml_fail_sample = 0;
 
@@ -1834,18 +1831,16 @@ static int test_ctx_set_limit_charge(void) {
     fake_refused_stack_limit = 32 * 1024;
     REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 1024 * 1024) == CUDA_SUCCESS);
     REQUIRE(fake_stack_limit == 1024 * 1024);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 1024 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 1008 * MIB);
     fake_refused_stack_limit = 0;
 
-    /* Lowering again refunds the measured drop. */
+    /* Lowering again refunds the measured drop, capped at the charge. */
     REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 16 * 1024) == CUDA_SUCCESS);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 16 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
 
-    /* Destroying the context refunds the rest, a stale charge included. */
-    nvml_samples = 0;
-    nvml_fail_sample = 2;
-    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 8 * 1024) == CUDA_SUCCESS);
-    nvml_fail_sample = 0;
+    /* Destroying the context refunds whatever is left. */
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 24 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 8 * MIB);
     REQUIRE(cuCtxDestroy_v2(ctx) == CUDA_SUCCESS);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
     REQUIRE(current_context_size() == base_ctx);
@@ -1874,42 +1869,29 @@ static int test_limit_charge_needs_entry(void) {
     return 0;
 }
 
-/* Two contexts with unmeasured stack raises on one device: a sample cannot
- * tell their bytes apart, so the residual stays charged to the device and
- * destroying one context never refunds the other's reservation. */
-static int test_ctx_set_limit_two_stale(void) {
-    CUcontext a = (CUcontext)(uintptr_t)0x310;
-    CUcontext b = (CUcontext)(uintptr_t)0x320;
+/* Another context's teardown between the two samples frees memory the
+ * samples see, so the change counts as unmeasured: nothing is refunded or
+ * charged from a delta that is not this context's own. */
+static int test_ctx_set_limit_teardown_overlap(void) {
+    CUcontext ctx = (CUcontext)(uintptr_t)0x340;
+    current_ctx = ctx;
     uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 32 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 32 * MIB);
 
-    current_ctx = a;
-    nvml_samples = 0;
-    nvml_fail_sample = 2;
-    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 64 * 1024) == CUDA_SUCCESS);
-    current_ctx = b;
-    nvml_samples = 0;
-    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 64 * 1024) == CUDA_SUCCESS);
-    nvml_fail_sample = 0;
+    /* The stack grows by 16 MiB while another context frees 32 MiB of
+     * memory no one charged: the process-wide change is -16 MiB. */
+    fake_nvml_used += 32 * MIB;
+    fake_teardown_frees = 32 * MIB;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 48 * 1024) == CUDA_SUCCESS);
+    fake_teardown_frees = 0;
+    REQUIRE(fake_stack_limit == 48 * 1024);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
 
-    /* Both raises are held for the device, and each new raise is charged. */
-    current_ctx = a;
-    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 80 * 1024) == CUDA_SUCCESS);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 144 * MIB);
-    current_ctx = b;
-    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 80 * 1024) == CUDA_SUCCESS);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 160 * MIB);
-
-    /* Destroying a refunds only its measured 16 MiB; b's 64 MiB stays held. */
-    REQUIRE(cuCtxDestroy_v2(a) == CUDA_SUCCESS);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) >= base + 80 * MIB);
-
-    /* b is now the only stale context: its next measured change takes the
-     * residual, releases a's freed part, and charges b exactly. */
-    current_ctx = b;
-    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 96 * 1024) == CUDA_SUCCESS);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 96 * MIB);
-    REQUIRE(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    /* Later measured changes are charged normally again. */
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 64 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 16 * MIB);
+    REQUIRE(cuCtxDestroy_v2(ctx) == CUDA_SUCCESS);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
     REQUIRE(oom_check(TEST_DEV, 1) == 0);
     return 0;
@@ -2244,8 +2226,8 @@ static int run_tests(void) {
                                      "b6_check_oom_trim_atomic");
     extra_fails += run_isolated_case(test_ctx_set_limit_charge,
                                      "ctx_set_limit_charge");
-    extra_fails += run_isolated_case(test_ctx_set_limit_two_stale,
-                                     "ctx_set_limit_two_stale");
+    extra_fails += run_isolated_case(test_ctx_set_limit_teardown_overlap,
+                                     "ctx_set_limit_teardown_overlap");
     extra_fails += run_isolated_case(test_limit_charge_needs_entry,
                                      "limit_charge_needs_entry");
     REQUIRE(extra_fails == 0);
