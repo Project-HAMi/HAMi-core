@@ -89,6 +89,7 @@ typedef struct {
 static fake_module_t fake_modules[64];
 static uintptr_t next_mod_handle = 0x1000;
 static _Atomic uint64_t fake_nvml_used;
+static int fail_next_nvml_sample;
 static size_t next_module_size;
 static size_t concurrent_data_alloc_during_load;
 static size_t spawn_inflight_during_load;
@@ -308,6 +309,10 @@ static int primary_refcount;
 
 int get_process_gpu_memory(pid_t hostpid, int cudadev, uint64_t *used) {
     if (hostpid != getpid() || cudadev != TEST_DEV || used == NULL) {
+        return -1;
+    }
+    if (fail_next_nvml_sample) {
+        fail_next_nvml_sample = 0;
         return -1;
     }
     *used = fake_nvml_used;
@@ -1617,6 +1622,34 @@ static int test_b6_check_oom_trim_atomic(void) {
     return 0;
 }
 
+static int check_pre_load_sample(int fail, int expected_warnings) {
+    CUmodule mod = NULL;
+    FILE *log = tmpfile();
+    int saved_stderr = dup(STDERR_FILENO);
+    REQUIRE(log != NULL && saved_stderr >= 0);
+    REQUIRE(dup2(fileno(log), STDERR_FILENO) >= 0);
+    fail_next_nvml_sample = fail;
+    CUresult res = cuModuleLoadData(&mod, "ptx");
+    fflush(stderr);
+    REQUIRE(dup2(saved_stderr, STDERR_FILENO) >= 0);
+    close(saved_stderr);
+
+    int warnings = 0;
+    char line[512];
+    rewind(log);
+    while (fgets(line, sizeof(line), log) != NULL) {
+        if (strstr(line, "failed to sample pre-load GPU memory on dev=0") != NULL) {
+            warnings++;
+        }
+    }
+    fclose(log);
+    REQUIRE(warnings == expected_warnings);
+    REQUIRE(res == CUDA_SUCCESS && mod != NULL);
+    REQUIRE(current_module_size() == (fail ? 0 : next_module_size));
+    REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
+    return 0;
+}
+
 static int run_tests(void) {
     CUcontext ctx_a = (CUcontext)(uintptr_t)0x100;
     CUcontext ctx_b = (CUcontext)(uintptr_t)0x200;
@@ -1624,6 +1657,13 @@ static int run_tests(void) {
 
     REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
     current_ctx = ctx_a;
+
+    /* Warn once per run of failed samples. A valid zero baseline restores accounting. */
+    next_module_size = 64 * MIB;
+    REQUIRE(check_pre_load_sample(1, 1) == 0);
+    REQUIRE(check_pre_load_sample(1, 0) == 0);
+    REQUIRE(check_pre_load_sample(0, 0) == 0);
+    REQUIRE(check_pre_load_sample(1, 1) == 0);
 
     /* 1. All four cuModuleLoad* entry points charge module_size and unload releases. */
     next_module_size = 64 * MIB;
