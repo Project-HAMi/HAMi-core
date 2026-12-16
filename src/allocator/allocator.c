@@ -2548,33 +2548,58 @@ CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
     return CUDA_SUCCESS;
 }
 
+static module_alloc_entry_t *find_limit_entry_locked(CUcontext ctx, cuuint64_t ctx_id,
+                                                     CUdevice dev) {
+    module_alloc_entry_t *entry = module_alloc_list;
+    while (entry != NULL && !(entry->handle == NULL && entry->ctx == ctx &&
+                              entry->ctx_id == ctx_id && entry->dev == dev)) {
+        entry = entry->next;
+    }
+    return entry;
+}
+
 CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
                                      CUdevice dev, int64_t delta, int force) {
     if (ctx == NULL || delta == 0) {
         return CUDA_SUCCESS;
     }
     no_cancel_enter();
-    module_alloc_entry_t *fresh = NULL;
     if (delta > 0) {
-        fresh = malloc(sizeof(*fresh));
-        if (fresh == NULL && !force) {
+        /* cuCtxSetLimit creates the context's entry before the driver call
+         * (module_prepare_limit_entry), so a charge always has an entry to
+         * land on and nothing is allocated here. */
+        lock_module_list();
+        int tracked = find_limit_entry_locked(ctx, ctx_id, dev) != NULL;
+        pthread_mutex_unlock(&module_list_mutex);
+        if (!tracked && !force) {
             no_cancel_leave();
             return CUDA_ERROR_OUT_OF_MEMORY;
         }
-        /* A forced charge is for memory the driver keeps whatever happens
-         * here, so it is charged even when the entry cannot be allocated. */
         if (force) {
+            /* Memory the driver keeps whatever happens here. */
             lock_shrreg();
             add_gpu_device_memory_usage(getpid(), dev, (size_t)delta, 0);
             unlock_shrreg();
         } else {
             CUresult ret = reserve_typed_memory(dev, (size_t)delta, 0);
             if (ret != CUDA_SUCCESS) {
-                free(fresh);
                 no_cancel_leave();
                 return ret;
             }
         }
+        lock_module_list();
+        module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
+        if (entry != NULL) {
+            entry->size += (size_t)delta;
+        } else {
+            /* Only if the context is destroyed while its limit is being set:
+             * the charge stays until the process exits, never undercounted. */
+            LOG_WARN("no limit entry for a charge of %" PRId64 " on dev=%d",
+                     delta, dev);
+        }
+        pthread_mutex_unlock(&module_list_mutex);
+        no_cancel_leave();
+        return CUDA_SUCCESS;
     }
 
     size_t refund = 0;
@@ -2585,26 +2610,7 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
                             (*pp)->ctx_id == ctx_id && (*pp)->dev == dev)) {
         pp = &(*pp)->next;
     }
-    if (delta > 0) {
-        if (*pp != NULL) {
-            (*pp)->size += (size_t)delta;
-        } else if (fresh == NULL) {
-            /* No entry to refund it from: the charge stays until the
-             * process exits and its slot is cleared, never undercounted. */
-            LOG_WARN("no memory to track a limit charge of %" PRId64 " on dev=%d",
-                     delta, dev);
-        } else {
-            fresh->handle = NULL;
-            fresh->ctx = ctx;
-            fresh->ctx_id = ctx_id;
-            fresh->dev = dev;
-            fresh->size = (size_t)delta;
-            fresh->stale = 0;
-            fresh->next = module_alloc_list;
-            module_alloc_list = fresh;
-            fresh = NULL;
-        }
-    } else if (*pp != NULL) {
+    if (*pp != NULL) {
         /* Refund at most what this context was charged. */
         refund = (size_t)(-delta) < (*pp)->size ? (size_t)(-delta) : (*pp)->size;
         (*pp)->size -= refund;
@@ -2616,23 +2622,12 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
     }
     pthread_mutex_unlock(&module_list_mutex);
 
-    free(fresh);
     free(emptied);
     if (refund > 0) {
         release_typed_memory(dev, refund, 0);
     }
     no_cancel_leave();
     return CUDA_SUCCESS;
-}
-
-static module_alloc_entry_t *find_limit_entry_locked(CUcontext ctx, cuuint64_t ctx_id,
-                                                     CUdevice dev) {
-    module_alloc_entry_t *entry = module_alloc_list;
-    while (entry != NULL && !(entry->handle == NULL && entry->ctx == ctx &&
-                              entry->ctx_id == ctx_id && entry->dev == dev)) {
-        entry = entry->next;
-    }
-    return entry;
 }
 
 int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {

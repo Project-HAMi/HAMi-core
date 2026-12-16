@@ -1853,6 +1853,27 @@ static int test_ctx_set_limit_charge(void) {
     return 0;
 }
 
+/* A limit charge only lands on the entry cuCtxSetLimit created before the
+ * driver call; without one it is refused and nothing is charged, so no
+ * charge is ever left without an owner to refund it. */
+static int test_limit_charge_needs_entry(void) {
+    CUcontext ctx = (CUcontext)(uintptr_t)0x330;
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(module_adjust_limit_reserve(ctx, 0, TEST_DEV, 16 * MIB, 0) ==
+            CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+
+    REQUIRE(module_prepare_limit_entry(ctx, 0, TEST_DEV) == 0);
+    REQUIRE(module_adjust_limit_reserve(ctx, 0, TEST_DEV, 16 * MIB, 0) ==
+            CUDA_SUCCESS);
+    REQUIRE(module_adjust_limit_reserve(ctx, 0, TEST_DEV, 8 * MIB, 1) ==
+            CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 24 * MIB);
+    module_context_destroyed(ctx, 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    return 0;
+}
+
 /* Two contexts with unmeasured stack raises on one device: a sample cannot
  * tell their bytes apart, so the residual stays charged to the device and
  * destroying one context never refunds the other's reservation. */
@@ -2225,6 +2246,8 @@ static int run_tests(void) {
                                      "ctx_set_limit_charge");
     extra_fails += run_isolated_case(test_ctx_set_limit_two_stale,
                                      "ctx_set_limit_two_stale");
+    extra_fails += run_isolated_case(test_limit_charge_needs_entry,
+                                     "limit_charge_needs_entry");
     REQUIRE(extra_fails == 0);
 
     return 0;
