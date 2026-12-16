@@ -6,6 +6,8 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
 
 struct allocated_device_memory_struct{
     CUdeviceptr address;
@@ -21,6 +23,8 @@ typedef struct allocated_device_memory_struct allocated_device_memory;
 struct allocated_list_entry_struct{
     allocated_device_memory *entry;
     struct allocated_list_entry_struct *next,*prev;
+    /* Next entry in the same address index bucket, oldest first. */
+    struct allocated_list_entry_struct *bucket_next;
 };
 typedef struct allocated_list_entry_struct allocated_list_entry;
 
@@ -29,8 +33,107 @@ struct allocated_list_struct{
     allocated_list_entry *tail;
     size_t length;
     size_t limit;
+    /* Address index over every entry, so a free does not walk the list.
+     * NULL until the first LIST_ADD, or while it cannot be allocated: lookups
+     * then walk the list. bucket_count is a power of two. */
+    allocated_list_entry **buckets;
+    size_t bucket_count;
 };
 typedef struct allocated_list_struct allocated_list;
+
+#define ALLOCATED_LIST_MIN_BUCKETS 64
+
+static inline size_t allocated_list_bucket(size_t bucket_count, CUdeviceptr address) {
+    uint64_t h = address;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h & (bucket_count - 1);
+}
+
+/* Rebuilds the index with at least `want` buckets. Entries keep list order in
+ * each bucket. Returns 0 on success; on failure the old index is kept. */
+static inline int allocated_list_index_rebuild(allocated_list *list, size_t want) {
+    size_t count = ALLOCATED_LIST_MIN_BUCKETS;
+    allocated_list_entry **buckets;
+    allocated_list_entry *e;
+
+    while (count < want) {
+        count <<= 1;
+    }
+    buckets = calloc(count, sizeof(*buckets));
+    if (buckets == NULL) {
+        return -1;
+    }
+    /* Walk from the tail and push to the front: oldest first per bucket. */
+    for (e = list->tail; e != NULL; e = e->prev) {
+        size_t b = allocated_list_bucket(count, e->entry->address);
+        e->bucket_next = buckets[b];
+        buckets[b] = e;
+    }
+    free(list->buckets);
+    list->buckets = buckets;
+    list->bucket_count = count;
+    return 0;
+}
+
+/* Indexes e, already linked at the tail of list. */
+static inline void allocated_list_index_add(allocated_list *list, allocated_list_entry *e) {
+    allocated_list_entry **slot;
+
+    e->bucket_next = NULL;
+    if (list->buckets == NULL || list->length > list->bucket_count) {
+        if (allocated_list_index_rebuild(list, list->length) == 0) {
+            return;
+        }
+        if (list->buckets == NULL) {
+            /* No index: lookups walk the list. */
+            return;
+        }
+    }
+    slot = &list->buckets[allocated_list_bucket(list->bucket_count, e->entry->address)];
+    while (*slot != NULL) {
+        slot = &(*slot)->bucket_next;
+    }
+    *slot = e;
+}
+
+static inline void allocated_list_index_remove(allocated_list *list, allocated_list_entry *e) {
+    allocated_list_entry **slot;
+
+    if (list->buckets == NULL) {
+        return;
+    }
+    slot = &list->buckets[allocated_list_bucket(list->bucket_count, e->entry->address)];
+    while (*slot != NULL && *slot != e) {
+        slot = &(*slot)->bucket_next;
+    }
+    if (*slot == e) {
+        *slot = e->bucket_next;
+    }
+    e->bucket_next = NULL;
+}
+
+/* The oldest entry for address, as a walk from the head would find it. */
+static inline allocated_list_entry *allocated_list_find(allocated_list *list, CUdeviceptr address) {
+    allocated_list_entry *e;
+
+    if (list->buckets == NULL) {
+        for (e = list->head; e != NULL; e = e->next) {
+            if (e->entry->address == address) {
+                return e;
+            }
+        }
+        return NULL;
+    }
+    for (e = list->buckets[allocated_list_bucket(list->bucket_count, address)];
+         e != NULL; e = e->bucket_next) {
+        if (e->entry->address == address) {
+            return e;
+        }
+    }
+    return NULL;
+}
 
 extern allocated_list *device_overallocated;
 extern allocated_list *device_allocasync;
@@ -41,6 +144,8 @@ extern pthread_mutex_t mutex;
     list->tail=NULL;         \
     list->length=0;          \
     list->limit=0;           \
+    list->buckets = NULL;    \
+    list->bucket_count = 0;  \
     }
 
 #define QUIT_WITH_ERROR(__message) {    \
@@ -49,6 +154,7 @@ extern pthread_mutex_t mutex;
 }
 
 #define LIST_REMOVE(list,val) {             \
+    allocated_list_index_remove(list, val); \
     if (val->prev!=NULL)                    \
         val->prev->next=val->next;          \
     if (val->next!=NULL)                    \
@@ -74,6 +180,7 @@ extern pthread_mutex_t mutex;
     __list_entry->entry->ctx_id = 0;                                           \
     __list_entry->next=NULL;                                                   \
     __list_entry->prev=NULL;                                                   \
+    __list_entry->bucket_next = NULL;                                          \
 }
 
 #define LIST_ADD(list,__entry) { \
@@ -87,6 +194,7 @@ extern pthread_mutex_t mutex;
         list->tail = __entry;       \
         list->length++;             \
     }                               \
+    allocated_list_index_add(list, __entry); \
 }                                   
 
 

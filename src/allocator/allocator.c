@@ -561,21 +561,19 @@ int remove_chunk(allocated_list *a_list, CUdeviceptr dptr) {
         return ret;
     }
 
-    allocated_list_entry *val;
-    for (val = a_list->head; val != NULL; val = val->next) {
-        if (val->entry->address == dptr) {
-            t_size = val->entry->length;
-            t_dev = val->entry->dev;
-            LIST_REMOVE(a_list, val);
-            rm_gpu_device_memory_usage(getpid(), t_dev, t_size, 2);
+    allocated_list_entry *val = allocated_list_find(a_list, dptr);
+    if (val != NULL) {
+        t_size = val->entry->length;
+        t_dev = val->entry->dev;
+        LIST_REMOVE(a_list, val);
+        rm_gpu_device_memory_usage(getpid(), t_dev, t_size, 2);
 
-            pthread_mutex_unlock(&mutex);
+        pthread_mutex_unlock(&mutex);
 
-            /* GPU free outside lock */
-            cuMemoryFree(dptr);
-            memory_op_leave();
-            return 0;
-        }
+        /* GPU free outside lock */
+        cuMemoryFree(dptr);
+        memory_op_leave();
+        return 0;
     }
 
     pthread_mutex_unlock(&mutex);
@@ -599,16 +597,14 @@ int remove_chunk_only(CUdeviceptr dptr) {
         pthread_mutex_unlock(&mutex);
         return -1;
     }
-    allocated_list_entry *val;
-    for (val = a_list->head; val != NULL; val = val->next) {
-        if (val->entry->address == dptr) {
-            t_size = val->entry->length;
-            t_dev = val->entry->dev;
-            LIST_REMOVE(a_list, val);
-            rm_gpu_device_memory_usage(getpid(), t_dev, t_size, 2);
-            pthread_mutex_unlock(&mutex);
-            return 0;
-        }
+    allocated_list_entry *val = allocated_list_find(a_list, dptr);
+    if (val != NULL) {
+        t_size = val->entry->length;
+        t_dev = val->entry->dev;
+        LIST_REMOVE(a_list, val);
+        rm_gpu_device_memory_usage(getpid(), t_dev, t_size, 2);
+        pthread_mutex_unlock(&mutex);
+        return 0;
     }
     pthread_mutex_unlock(&mutex);
     return -1;
@@ -751,23 +747,21 @@ int remove_chunk_async(
     allocated_list *a_list, CUdeviceptr dptr, CUstream hStream) {
     size_t t_size;
     CUdevice t_dev;
-    allocated_list_entry *val;
-    for (val = a_list->head; val != NULL; val = val->next) {
-        if (val->entry->address == dptr) {
-            t_size=val->entry->length;
-            /* Release against the device recorded when the allocation was
-             * charged, captured before LIST_REMOVE frees the entry. The
-             * freeing thread may have no current context, or a different
-             * current device, so asking cuCtxGetDevice here would skip or
-             * misattribute the release and leave the usage charged, which
-             * later surfaces as a spurious OOM. */
-            t_dev = val->entry->dev;
-            CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemFreeAsync,dptr,hStream);
-            LIST_REMOVE(a_list,val);
-            a_list->limit-=t_size;
-            rm_gpu_device_memory_usage(getpid(), t_dev, t_size, 2);
-            return 0;
-        }
+    allocated_list_entry *val = allocated_list_find(a_list, dptr);
+    if (val != NULL) {
+        t_size=val->entry->length;
+        /* Release against the device recorded when the allocation was
+         * charged, captured before LIST_REMOVE frees the entry. The
+         * freeing thread may have no current context, or a different
+         * current device, so asking cuCtxGetDevice here would skip or
+         * misattribute the release and leave the usage charged, which
+         * later surfaces as a spurious OOM. */
+        t_dev = val->entry->dev;
+        CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemFreeAsync,dptr,hStream);
+        LIST_REMOVE(a_list,val);
+        a_list->limit-=t_size;
+        rm_gpu_device_memory_usage(getpid(), t_dev, t_size, 2);
+        return 0;
     }
     /* Not tracked by libvgpu: free it for real instead of returning -1, which
      * leaked and surfaced as an "unrecognized error code". */

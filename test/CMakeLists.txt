@@ -298,6 +298,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections")
     elseif (TEST_TARGET_NAME STREQUAL "test_allocator_lock"
+            OR TEST_TARGET_NAME STREQUAL "test_allocator_index"
             OR TEST_TARGET_NAME STREQUAL "test_context_memory_accounting")
         add_executable(${TEST_TARGET_NAME}
             ${TEST_SCRIPT}
@@ -400,6 +401,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
     elseif (TEST_TARGET_NAME STREQUAL "test_nvml_v2_signatures"
             OR TEST_TARGET_NAME STREQUAL "test_nvml_meminfo_null"
             OR TEST_TARGET_NAME STREQUAL "test_allocator_lock"
+            OR TEST_TARGET_NAME STREQUAL "test_allocator_index"
             OR TEST_TARGET_NAME STREQUAL "test_context_memory_accounting"
             OR TEST_TARGET_NAME STREQUAL "test_utilization_nvml_index"
             OR TEST_TARGET_NAME STREQUAL "test_rate_limiter_recent_kernel"
@@ -544,6 +546,11 @@ set_tests_properties(nvml_meminfo_null PROPERTIES TIMEOUT 10)
 add_test(NAME allocator_lock
     COMMAND test_allocator_lock)
 set_tests_properties(allocator_lock PROPERTIES TIMEOUT 20)
+
+# Frees find their entry through the address index in any order (#496).
+add_test(NAME allocator_index
+    COMMAND test_allocator_index)
+set_tests_properties(allocator_index PROPERTIES TIMEOUT 20)
 
 # Context teardown frees cuMemAlloc, pitch and managed memory without
 # cuMemFree; its charge is refunded once, for that context generation only.
