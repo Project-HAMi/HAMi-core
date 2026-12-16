@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := build
 
-current_dir := $(shell cd "$$(dirname -- "$(MAKEFILE_LIST)")" && pwd)
+current_dir := $(shell cd "$$(dirname -- "$$(printf '%s\n' "$(MAKEFILE_LIST)" | sed 's/^ //')")" && pwd)
 
 # Derived from dockerfiles/Dockerfile (kept in sync with Project-HAMi/HAMi's NVIDIA_IMAGE).
 CUDA_IMAGE ?= $(shell awk '/^FROM / {print $$2; exit}' "$(current_dir)/dockerfiles/Dockerfile")
