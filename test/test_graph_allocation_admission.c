@@ -24,6 +24,8 @@ static int v3_calls;
 static uintptr_t serial = 10;
 static CUgraph captured_graph;
 static CUresult end_result, capture_query_result, device_count_result;
+static int other_queries;
+static const CUstream other_origin = (CUstream)7;
 static int device_count = 1;
 static allocated_list async_list;
 static CUcontext current_context = (CUcontext)1, saved_context;
@@ -187,12 +189,17 @@ static CUresult native_undo(CUgraphNode node) {
 /** Return the simulated capture identity and status. */
 static CUresult native_capture(CUstream stream, CUstreamCaptureStatus *status, cuuint64_t *id,
                                 CUgraph *graph, const CUgraphNode **deps, size_t *count) {
-    (void)stream; (void)deps; (void)count;
+    (void)deps; (void)count;
     if (capture_query_result != CUDA_SUCCESS) {
         *id = 999; *graph = (CUgraph)999; return capture_query_result;
     }
     *status = captured_graph ? CU_STREAM_CAPTURE_STATUS_ACTIVE : CU_STREAM_CAPTURE_STATUS_NONE;
     *id = captured_graph ? 123 : 0; *graph = captured_graph;
+    if (stream == other_origin && captured_graph) {
+        other_queries++;
+        *id = 456;
+        *graph = (CUgraph)7;
+    }
     return CUDA_SUCCESS;
 }
 
@@ -258,23 +265,30 @@ static void check_invalid_device(void) {
     }
 }
 
-/** Recover capture identity after the initial query fails without trusting failed outputs. */
-static void check_capture_id_recovery(int from_pool) {
-    CUstream stream = (CUstream)3;
+/** Recover the origin ID on the first allocation from either the origin or a joined stream. */
+static void check_capture_id_recovery(CUstream origin, int from_pool) {
     capture_query_result = CUDA_ERROR_UNKNOWN;
-    REQUIRE(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
+    REQUIRE(cuStreamBeginCapture_v2(origin, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
     cuuint64_t id;
-    uint64_t token = graph_capture_token(stream, &id);
+    uint64_t token = graph_capture_token(origin, &id);
     REQUIRE(token != 0 && id == 0);
+    uint64_t other;
+    REQUIRE(graph_capture_prepare(other_origin, CU_STREAM_CAPTURE_MODE_RELAXED, &other) == CUDA_SUCCESS);
+    graph_capture_started(other, CUDA_SUCCESS);
     capture_query_result = CUDA_SUCCESS;
     CUdeviceptr ptr;
     REQUIRE(allocate(from_pool ? 2 : 1, 100 * MIB, &ptr) == CUDA_SUCCESS);
-    REQUIRE(graph_capture_token(stream, &id) == token && id == 123 && used == 356 * MIB);
+    REQUIRE(graph_capture_token(origin, &id) == token && id == 123 && used == 356 * MIB);
+    int before = other_queries;
+    REQUIRE(allocate(from_pool ? 2 : 1, 100 * MIB, &ptr) == CUDA_SUCCESS);
+    REQUIRE(other_queries == before && used == 456 * MIB);
+    REQUIRE(graph_capture_token(other_origin, &id) == other && id == 0);
+    graph_capture_finish(other);
     capture_query_result = CUDA_ERROR_UNKNOWN;
     end_result = CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
     CUgraph graph;
-    REQUIRE(cuStreamEndCapture(stream, &graph) == end_result);
-    REQUIRE(used == 256 * MIB && graph_capture_token(stream, &id) == 0);
+    REQUIRE(cuStreamEndCapture(origin, &graph) == end_result);
+    REQUIRE(used == 256 * MIB && graph_capture_token(origin, &id) == 0);
     capture_query_result = end_result = CUDA_SUCCESS;
 }
 
@@ -414,7 +428,10 @@ int main(void) {
     REQUIRE(cuGraphAddNode_v3(&node, (CUgraph)2, NULL, NULL, 0, &empty) == CUDA_ERROR_NOT_SUPPORTED);
     cuda_library_entry[OVERRIDE_cuGraphAddNode_v3].fn_ptr = native_generic_v3;
     check_invalid_device(); check_device_query_failure();
-    check_capture_id_recovery(0); check_capture_id_recovery(1);
+    for (int from_pool = 0; from_pool < 2; from_pool++) {
+        check_capture_id_recovery((CUstream)3, from_pool);
+        check_capture_id_recovery((CUstream)6, from_pool);
+    }
     CUdeviceptr ptr;
     CUgraph graph;
     REQUIRE(cuStreamBeginCapture_v2((CUstream)3, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
