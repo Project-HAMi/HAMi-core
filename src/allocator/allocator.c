@@ -34,11 +34,6 @@ static int oom_check_impl(const int dev, size_t addon, int already_locked) {
     if (limit == 0) {
         return 0;
     }
-    if (addon > 0 && module_limit_unmeasured(d)) {
-        LOG_ERROR("Device %d holds a limit reservation of unknown size; "
-                  "refusing %lu bytes", d, addon);
-        return 1;
-    }
 
     /* An addon this large would wrap the sum and slip under the limit. */
     size_t new_allocated = addon > SIZE_MAX - _usage ? SIZE_MAX : _usage + addon;
@@ -2454,24 +2449,12 @@ typedef struct module_alloc_entry {
     cuuint64_t ctx_id;
     CUdevice dev;
     size_t size;
-    int unmeasured;  /* the limit holds memory that could not be measured */
+    int stale;  /* a limit change since the last charge could not be measured */
     struct module_alloc_entry *next;
 } module_alloc_entry_t;
 
-/* Limit reservations of unknown size, per device. While one is held, no
- * allocation is admitted, as its real size may already exceed the quota. */
-static int limit_unmeasured[CUDA_DEVICE_MAX_COUNT];
-
 static void release_entry_memory(const module_alloc_entry_t *entry) {
     release_typed_memory(entry->dev, entry->size, entry->handle == NULL ? 0 : 1);
-    if (entry->unmeasured && entry->dev >= 0 && entry->dev < CUDA_DEVICE_MAX_COUNT) {
-        __atomic_sub_fetch(&limit_unmeasured[entry->dev], 1, __ATOMIC_RELEASE);
-    }
-}
-
-int module_limit_unmeasured(CUdevice dev) {
-    return dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT &&
-           __atomic_load_n(&limit_unmeasured[dev], __ATOMIC_ACQUIRE) > 0;
 }
 
 static pthread_mutex_t module_load_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -2490,7 +2473,6 @@ static void clear_local_module_entries_locked(void) {
     }
     memset(module_primary_ctx, 0, sizeof(module_primary_ctx));
     memset(module_primary_ctx_id, 0, sizeof(module_primary_ctx_id));
-    memset(limit_unmeasured, 0, sizeof(limit_unmeasured));
 }
 
 static void reset_module_tracking_after_fork(void) {
@@ -2549,7 +2531,7 @@ CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
     entry->ctx_id = ctx_id;
     entry->dev = dev;
     entry->size = size;
-    entry->unmeasured = 0;
+    entry->stale = 0;
 
     lock_module_list();
     entry->next = module_alloc_list;
@@ -2610,7 +2592,7 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
             fresh->ctx_id = ctx_id;
             fresh->dev = dev;
             fresh->size = (size_t)delta;
-            fresh->unmeasured = 0;
+            fresh->stale = 0;
             fresh->next = module_alloc_list;
             module_alloc_list = fresh;
             fresh = NULL;
@@ -2619,8 +2601,8 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
         /* Refund at most what this context was charged. */
         refund = (size_t)(-delta) < (*pp)->size ? (size_t)(-delta) : (*pp)->size;
         (*pp)->size -= refund;
-        /* An unmeasured entry stays until its context is destroyed. */
-        if ((*pp)->size == 0 && !(*pp)->unmeasured) {
+        /* A stale entry stays until the next measured change settles it. */
+        if ((*pp)->size == 0 && !(*pp)->stale) {
             emptied = *pp;
             *pp = emptied->next;
         }
@@ -2636,40 +2618,61 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
     return CUDA_SUCCESS;
 }
 
-void module_mark_limit_unmeasured(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
-    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
-        return;
-    }
-    /* A full quota leaves nothing to charge and so no entry; an empty one
-     * holds the mark, so destroying the context still lifts the block. */
-    module_alloc_entry_t *fresh = malloc(sizeof(*fresh));
-    lock_module_list();
+static module_alloc_entry_t *find_limit_entry_locked(CUcontext ctx, cuuint64_t ctx_id,
+                                                     CUdevice dev) {
     module_alloc_entry_t *entry = module_alloc_list;
     while (entry != NULL && !(entry->handle == NULL && entry->ctx == ctx &&
                               entry->ctx_id == ctx_id && entry->dev == dev)) {
         entry = entry->next;
     }
+    return entry;
+}
+
+void module_mark_limit_stale(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
+    if (ctx == NULL) {
+        return;
+    }
+    module_alloc_entry_t *fresh = malloc(sizeof(*fresh));
+    lock_module_list();
+    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
     if (entry == NULL && fresh != NULL) {
         fresh->handle = NULL;
         fresh->ctx = ctx;
         fresh->ctx_id = ctx_id;
         fresh->dev = dev;
         fresh->size = 0;
-        fresh->unmeasured = 0;
         fresh->next = module_alloc_list;
         module_alloc_list = fresh;
         entry = fresh;
         fresh = NULL;
     }
-    if (entry == NULL || !entry->unmeasured) {
-        /* Without an entry nothing can lift the block before exit. */
-        if (entry != NULL) {
-            entry->unmeasured = 1;
-        }
-        __atomic_add_fetch(&limit_unmeasured[dev], 1, __ATOMIC_RELEASE);
+    if (entry != NULL) {
+        entry->stale = 1;
     }
     pthread_mutex_unlock(&module_list_mutex);
     free(fresh);
+}
+
+void module_settle_stale_limit(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
+                               int64_t unaccounted) {
+    int64_t adjust = 0;
+    no_cancel_enter();
+    lock_module_list();
+    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
+    if (entry != NULL && entry->stale) {
+        entry->stale = 0;
+        adjust = unaccounted;
+        /* Refund at most what the context's limits were charged. */
+        if (adjust < 0 && (uint64_t)(-adjust) > entry->size) {
+            adjust = -(int64_t)entry->size;
+        }
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    if (adjust != 0) {
+        /* Memory the context already holds, so it is charged even over quota. */
+        module_adjust_limit_reserve(ctx, ctx_id, dev, adjust, 1);
+    }
+    no_cancel_leave();
 }
 
 void module_release_unloaded(CUmodule handle) {

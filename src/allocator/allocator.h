@@ -124,10 +124,13 @@ void module_release_unloaded(CUmodule handle);
  * over quota, for memory the driver already holds and cannot give back. */
 CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
                                      CUdevice dev, int64_t delta, int force);
-/* Mark a context's limit reservation as unmeasured: no allocation on dev is
- * admitted until that context is destroyed. */
-void module_mark_limit_unmeasured(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
-int module_limit_unmeasured(CUdevice dev);
+/* Mark a context's limit charge stale after a limit change that could not be
+ * measured; the next measured change settles it (module_settle_stale_limit). */
+void module_mark_limit_stale(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
+/* If the context's limit charge is stale, move it by the unaccounted bytes
+ * sampled before a measured change (negative: overcharged), and clear the mark. */
+void module_settle_stale_limit(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
+                               int64_t unaccounted);
 void module_context_destroyed(CUcontext ctx, cuuint64_t id);
 void module_primary_context(CUdevice dev, CUcontext ctx);
 void module_primary_context_released(CUdevice dev, int reset);
