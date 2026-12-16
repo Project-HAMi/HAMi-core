@@ -1,9 +1,9 @@
 .DEFAULT_GOAL := build
 
-current_dir := $(dir $(abspath $(firstword $(MAKEFILE_LIST))))
+current_dir := $(shell cd "$$(dirname -- "$(MAKEFILE_LIST)")" && pwd)
 
 # Derived from dockerfiles/Dockerfile (kept in sync with Project-HAMi/HAMi's NVIDIA_IMAGE).
-CUDA_IMAGE ?= $(shell awk '/^FROM / {print $$2; exit}' $(current_dir)dockerfiles/Dockerfile)
+CUDA_IMAGE ?= $(shell awk '/^FROM / {print $$2; exit}' "$(current_dir)/dockerfiles/Dockerfile")
 DOCKER_IMAGE ?= hami-core:dev
 
 build:
@@ -12,9 +12,9 @@ build:
 
 build-in-docker:
 	docker run -i --rm \
-		-v $(current_dir):/libvgpu \
+		-v "$(current_dir):/libvgpu" \
 		-w /libvgpu \
-		$(CUDA_IMAGE) \
+		"$(CUDA_IMAGE)" \
 		sh -c "dnf install -y cmake git && \
            git config --global --add safe.directory /libvgpu && \
            rm -rf /libvgpu/build && \
@@ -25,7 +25,7 @@ build-in-docker:
 .PHONY: build-in-docker
 
 docker-build:
-	docker build -f $(current_dir)dockerfiles/Dockerfile -t $(DOCKER_IMAGE) $(current_dir)
+	docker build -f "$(current_dir)/dockerfiles/Dockerfile" -t "$(DOCKER_IMAGE)" "$(current_dir)"
 .PHONY: docker-build
 
 check-cuda-hook-consistency:
