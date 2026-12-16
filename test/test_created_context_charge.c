@@ -18,6 +18,8 @@ static int next_ctx = 1;
 static size_t lazy_size;
 static CUresult create_result = CUDA_SUCCESS;
 static CUresult destroy_result = CUDA_SUCCESS;
+static CUresult detach_result = CUDA_SUCCESS;
+static CUcontext current_ctx;
 
 #define EXPECT(x) do { \
     if (!(x)) { \
@@ -109,6 +111,15 @@ static CUresult driver_destroy(CUcontext ctx) {
     (void)ctx;
     return destroy_result;
 }
+static CUresult driver_attach(CUcontext *ctx, unsigned int flags) {
+    (void)flags;
+    *ctx = current_ctx;
+    return CUDA_SUCCESS;
+}
+static CUresult driver_detach(CUcontext ctx) {
+    (void)ctx;
+    return detach_result;
+}
 
 int main(void) {
     CUcontext a, b, c, d;
@@ -118,6 +129,8 @@ int main(void) {
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxCreate_v3)].fn_ptr = driver_create_v3;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxCreate_v4)].fn_ptr = driver_create_v4;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxDestroy_v2)].fn_ptr = driver_destroy;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxAttach)].fn_ptr = driver_attach;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxDetach)].fn_ptr = driver_detach;
 
     /* every created context is charged, whichever version made it */
     EXPECT(cuCtxCreate_v2(&a, 0, 0) == CUDA_SUCCESS);
@@ -195,6 +208,51 @@ int main(void) {
     rm_misses = 0;
     EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
     EXPECT(charged == 8192);   /* old refund done, new context charged */
+    EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
+    /* cuCtxDetach dropping the last reference frees the context like
+     * cuCtxDestroy, so it refunds the charge, once */
+    for (int i = 0; i < 3; i++) {
+        EXPECT(cuCtxCreate_v4(&d, NULL, 0, 0) == CUDA_SUCCESS);
+        EXPECT(charged == 8192);
+        EXPECT(cuCtxDetach(d) == CUDA_SUCCESS);
+        EXPECT(charged == 0);
+    }
+    EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
+    /* each cuCtxAttach adds a reference, so only the last detach refunds */
+    EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
+    current_ctx = d;
+    EXPECT(cuCtxAttach(&a, 0) == CUDA_SUCCESS);
+    EXPECT(cuCtxAttach(&a, 0) == CUDA_SUCCESS);
+    EXPECT(cuCtxDetach(d) == CUDA_SUCCESS);
+    EXPECT(cuCtxDetach(d) == CUDA_SUCCESS);
+    EXPECT(charged == 8192);
+    EXPECT(cuCtxDetach(d) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
+    /* a failed detach keeps the charge and the reference */
+    EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
+    detach_result = CUDA_ERROR_INVALID_CONTEXT;
+    EXPECT(cuCtxDetach(d) == CUDA_ERROR_INVALID_CONTEXT);
+    EXPECT(charged == 8192);
+    detach_result = CUDA_SUCCESS;
+    EXPECT(cuCtxDetach(d) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
+    /* destroying an attached context refunds it whatever its count */
+    EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
+    current_ctx = d;
+    EXPECT(cuCtxAttach(&a, 0) == CUDA_SUCCESS);
+    EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
+    /* detaching a context this hook did not create changes nothing */
+    EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
+    EXPECT(cuCtxDetach((CUcontext)(uintptr_t)0x7777) == CUDA_SUCCESS);
+    EXPECT(charged == 8192);
     EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
     EXPECT(charged == 0);
 

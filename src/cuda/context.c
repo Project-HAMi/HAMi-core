@@ -66,11 +66,13 @@ static void leave_ctx_memory_op_cleanup(void *unused) {
 }
 
 /* A context from cuCtxCreate holds device memory like the primary context,
- * so it is charged context_size until cuCtxDestroy frees it. */
+ * so it is charged context_size until the driver frees it: on cuCtxDestroy,
+ * or on the cuCtxDetach that drops its last reference. */
 typedef struct created_context {
     CUcontext ctx;
     int dev;
     size_t size;
+    int refs;  /* the driver's usage count: 1 from cuCtxCreate, +1 per cuCtxAttach */
     struct created_context *next;
 } created_context_t;
 
@@ -139,6 +141,7 @@ static void charge_created_context(CUcontext ctx, CUdevice dev, created_context_
         entry->ctx = ctx;
         entry->dev = dev;
         entry->size = size;
+        entry->refs = 1;
         entry->next = created_contexts;
         created_contexts = entry;
     }
@@ -168,6 +171,32 @@ static void uncharge_created_context(CUcontext ctx) {
     pthread_mutex_lock(&created_context_mutex);
     entry->next = pending_refunds;
     pending_refunds = entry;
+    pthread_mutex_unlock(&created_context_mutex);
+}
+
+/* The usage count of a charged created context, or 0 when it is not one. */
+static int created_context_refs(CUcontext ctx) {
+    int refs = 0;
+    pthread_mutex_lock(&created_context_mutex);
+    for (created_context_t *entry = created_contexts; entry != NULL; entry = entry->next) {
+        if (entry->ctx == ctx) {
+            refs = entry->refs;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&created_context_mutex);
+    return refs;
+}
+
+/* Follow cuCtxAttach (+1) and a cuCtxDetach that leaves the context alive (-1). */
+static void created_context_add_ref(CUcontext ctx, int delta) {
+    pthread_mutex_lock(&created_context_mutex);
+    for (created_context_t *entry = created_contexts; entry != NULL; entry = entry->next) {
+        if (entry->ctx == ctx) {
+            entry->refs += delta;
+            break;
+        }
+    }
     pthread_mutex_unlock(&created_context_mutex);
 }
 
@@ -555,5 +584,44 @@ CUresult cuCtxSynchronize(void) {
         graph_synchronized(ctx, NULL, 1, submitted);
         memory_op_leave();
     }
+    return res;
+}
+
+/** Attach to the current context, counting the reference a later cuCtxDetach drops. */
+CUresult cuCtxAttach(CUcontext *pctx, unsigned int flags) {
+    LOG_DEBUG("into cuCtxAttach pctx=%p flags=%u", pctx, flags);
+    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxAttach, pctx, flags);
+    if (res == CUDA_SUCCESS && pctx != NULL) {
+        created_context_add_ref(*pctx, 1);
+    }
+    return res;
+}
+
+/** Detach from a context. Dropping the last reference destroys it like
+ * cuCtxDestroy, so the same cleanup runs and its charge is refunded. */
+CUresult cuCtxDetach(CUcontext ctx) {
+    pthread_mutex_t *legacy = legacy_context_lock();
+    CUresult res;
+    pthread_cleanup_push(unlock_legacy_context_cleanup, legacy);
+    cuuint64_t id = graph_context_id(ctx);
+    LOG_DEBUG("into cuCtxDetach ctx=%p", ctx);
+    memory_op_enter();
+    pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    int last = created_context_refs(ctx) == 1;
+    if (last) graph_context_prepare_destroy(ctx, id);
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxDetach, ctx);
+    if (res == CUDA_SUCCESS) {
+        if (last) {
+            graph_context_destroyed(ctx, id);
+            module_context_destroyed(ctx, id);
+            array_context_destroyed(ctx, id);
+            chunk_context_destroyed(ctx, id);
+            uncharge_created_context(ctx);
+        } else {
+            created_context_add_ref(ctx, -1);
+        }
+    }
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
     return res;
 }
