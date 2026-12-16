@@ -308,6 +308,31 @@ static CUcontext primary_ctx = (CUcontext)(uintptr_t)0xabc0;
 static cuuint64_t primary_ctx_gen = 10;
 static int primary_refcount;
 
+/* The fake driver backs each stack byte per thread with 1 KiB of device
+ * memory, as if 1024 threads were resident, per context; destroying a
+ * context frees its stack. */
+#define FAKE_STACK_CTXS 4
+static CUcontext fake_stack_ctx[FAKE_STACK_CTXS];
+static size_t fake_stack_val[FAKE_STACK_CTXS];
+static size_t fake_stack_none;
+
+static size_t *fake_stack_slot(CUcontext ctx) {
+    for (int i = 0; i < FAKE_STACK_CTXS; i++) {
+        if (fake_stack_ctx[i] == ctx) {
+            return &fake_stack_val[i];
+        }
+    }
+    for (int i = 0; i < FAKE_STACK_CTXS; i++) {
+        if (fake_stack_ctx[i] == NULL) {
+            fake_stack_ctx[i] = ctx;
+            fake_stack_val[i] = 0;
+            return &fake_stack_val[i];
+        }
+    }
+    return &fake_stack_none;
+}
+#define fake_stack_limit (*fake_stack_slot(current_ctx))
+
 /* Process memory samples taken so far, the first (1-based) that fails, and
  * how many fail from there (0 means one). */
 static int nvml_samples;
@@ -586,6 +611,13 @@ static CUresult stub_module_unload(CUmodule hmod) {
 static CUresult stub_ctx_destroy(CUcontext ctx) {
     if (ctx == NULL) {
         return CUDA_ERROR_INVALID_CONTEXT;
+    }
+    for (int i = 0; i < FAKE_STACK_CTXS; i++) {
+        if (fake_stack_ctx[i] == ctx) {
+            fake_nvml_used = fake_nvml_used - fake_stack_val[i] * 1024;
+            fake_stack_ctx[i] = NULL;
+            fake_stack_val[i] = 0;
+        }
     }
     if (current_ctx == ctx) {
         current_ctx = NULL;
@@ -926,10 +958,6 @@ static uint64_t current_module_size(void) {
     return atomic_load_explicit(&slot->used[TEST_DEV].module_size,
                                 memory_order_acquire);
 }
-
-/* The fake driver backs each stack byte per thread with 1 KiB of device
- * memory, as if 1024 threads were resident. */
-static size_t fake_stack_limit;
 
 /* A stack limit the fake driver refuses to set (0: none), to fail a restore. */
 static size_t fake_refused_stack_limit;
@@ -1825,6 +1853,47 @@ static int test_ctx_set_limit_charge(void) {
     return 0;
 }
 
+/* Two contexts with unmeasured stack raises on one device: a sample cannot
+ * tell their bytes apart, so the residual stays charged to the device and
+ * destroying one context never refunds the other's reservation. */
+static int test_ctx_set_limit_two_stale(void) {
+    CUcontext a = (CUcontext)(uintptr_t)0x310;
+    CUcontext b = (CUcontext)(uintptr_t)0x320;
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+
+    current_ctx = a;
+    nvml_samples = 0;
+    nvml_fail_sample = 2;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 64 * 1024) == CUDA_SUCCESS);
+    current_ctx = b;
+    nvml_samples = 0;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 64 * 1024) == CUDA_SUCCESS);
+    nvml_fail_sample = 0;
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+
+    /* Both raises are held for the device, and each new raise is charged. */
+    current_ctx = a;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 80 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 144 * MIB);
+    current_ctx = b;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 80 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 160 * MIB);
+
+    /* Destroying a refunds only its measured 16 MiB; b's 64 MiB stays held. */
+    REQUIRE(cuCtxDestroy_v2(a) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) >= base + 80 * MIB);
+
+    /* b is now the only stale context: its next measured change takes the
+     * residual, releases a's freed part, and charges b exactly. */
+    current_ctx = b;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 96 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 96 * MIB);
+    REQUIRE(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    REQUIRE(oom_check(TEST_DEV, 1) == 0);
+    return 0;
+}
+
 static int run_tests(void) {
     CUcontext ctx_a = (CUcontext)(uintptr_t)0x100;
     CUcontext ctx_b = (CUcontext)(uintptr_t)0x200;
@@ -2154,6 +2223,8 @@ static int run_tests(void) {
                                      "b6_check_oom_trim_atomic");
     extra_fails += run_isolated_case(test_ctx_set_limit_charge,
                                      "ctx_set_limit_charge");
+    extra_fails += run_isolated_case(test_ctx_set_limit_two_stale,
+                                     "ctx_set_limit_two_stale");
     REQUIRE(extra_fails == 0);
 
     return 0;

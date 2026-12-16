@@ -157,8 +157,8 @@ static int limit_reserves_memory(CUlimit limit) {
 }
 
 /* A change that cannot be measured stays as the driver made it, uncharged,
- * and marks the context's limit charge stale; the next measured change
- * settles it from its baseline sample. Accounting fails the call only when a
+ * and marks the context's limit charge stale; the next measured change on the
+ * device settles it from its baseline sample. Accounting fails the call only when a
  * measured raise does not fit the quota and the old limit can be put back;
  * if it cannot, the raise stays and is charged even over quota. */
 static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
@@ -183,7 +183,7 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
         }
     } else {
         int64_t delta = after - scope->before;
-        module_settle_stale_limit(scope->ctx, scope->ctx_id, scope->dev, scope->before);
+        module_settle_stale_limits(scope->dev, scope->before);
         if (delta != 0) {
             CUresult admit_res = module_adjust_limit_reserve(scope->ctx, scope->ctx_id,
                                                              scope->dev, delta, 0);
@@ -223,8 +223,16 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
     have_old = CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetLimit) != NULL &&
                CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit, &old_value, limit) ==
                    CUDA_SUCCESS;
-    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSetLimit, limit, value);
-    res = finish_limit_change(&scope, limit, have_old, old_value, res);
+    if (scope.ctx != NULL && scope.dev >= 0 &&
+        module_prepare_limit_entry(scope.ctx, scope.ctx_id, scope.dev) != 0) {
+        /* Without an entry an unmeasured change could not be marked. */
+        LOG_WARN("no memory to track limit %d on dev=%d; leaving it unchanged",
+                 (int)limit, scope.dev);
+        res = CUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSetLimit, limit, value);
+        res = finish_limit_change(&scope, limit, have_old, old_value, res);
+    }
     pthread_cleanup_pop(1);
     return res;
 }

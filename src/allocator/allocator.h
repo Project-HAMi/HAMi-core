@@ -124,13 +124,17 @@ void module_release_unloaded(CUmodule handle);
  * over quota, for memory the driver already holds and cannot give back. */
 CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
                                      CUdevice dev, int64_t delta, int force);
+/* Make sure a context has a limit entry before its limit changes, so an
+ * unmeasured change can always be marked; -1 if it cannot be allocated. */
+int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
 /* Mark a context's limit charge stale after a limit change that could not be
- * measured; the next measured change settles it (module_settle_stale_limit). */
+ * measured; the next measured change on the device settles it. */
 void module_mark_limit_stale(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
-/* If the context's limit charge is stale, move it by the unaccounted bytes
- * sampled before a measured change (negative: overcharged), and clear the mark. */
-void module_settle_stale_limit(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
-                               int64_t unaccounted);
+/* Settle the stale limit charges on a device from the unaccounted bytes
+ * sampled before a measured change (negative: overcharged). With one stale
+ * context they become its charge; with several they stay charged to the
+ * device until one is left. */
+void module_settle_stale_limits(CUdevice dev, int64_t unaccounted);
 void module_context_destroyed(CUcontext ctx, cuuint64_t id);
 void module_primary_context(CUdevice dev, CUcontext ctx);
 void module_primary_context_released(CUdevice dev, int reset);

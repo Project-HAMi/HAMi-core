@@ -2461,6 +2461,11 @@ static pthread_mutex_t module_load_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t module_list_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t module_atfork_once = PTHREAD_ONCE_INIT;
 static module_alloc_entry_t *module_alloc_list;
+/* Context limit memory whose owner is not known: while several contexts on a
+ * device hold stale limit charges, a sample cannot tell their changes apart,
+ * so the residual is charged here until one stale context is left. */
+static size_t limit_unattributed[CUDA_DEVICE_MAX_COUNT];
+static int limit_stale_count[CUDA_DEVICE_MAX_COUNT];
 static CUcontext module_primary_ctx[CUDA_DEVICE_MAX_COUNT];
 static cuuint64_t module_primary_ctx_id[CUDA_DEVICE_MAX_COUNT];
 static pid_t module_owner_pid;
@@ -2473,6 +2478,8 @@ static void clear_local_module_entries_locked(void) {
     }
     memset(module_primary_ctx, 0, sizeof(module_primary_ctx));
     memset(module_primary_ctx_id, 0, sizeof(module_primary_ctx_id));
+    memset(limit_unattributed, 0, sizeof(limit_unattributed));
+    memset(limit_stale_count, 0, sizeof(limit_stale_count));
 }
 
 static void reset_module_tracking_after_fork(void) {
@@ -2628,49 +2635,93 @@ static module_alloc_entry_t *find_limit_entry_locked(CUcontext ctx, cuuint64_t c
     return entry;
 }
 
-void module_mark_limit_stale(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
-    if (ctx == NULL) {
-        return;
+int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
+    if (ctx == NULL || dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        return 0;
     }
     module_alloc_entry_t *fresh = malloc(sizeof(*fresh));
+    int ret = 0;
     lock_module_list();
-    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
-    if (entry == NULL && fresh != NULL) {
-        fresh->handle = NULL;
-        fresh->ctx = ctx;
-        fresh->ctx_id = ctx_id;
-        fresh->dev = dev;
-        fresh->size = 0;
-        fresh->next = module_alloc_list;
-        module_alloc_list = fresh;
-        entry = fresh;
-        fresh = NULL;
-    }
-    if (entry != NULL) {
-        entry->stale = 1;
-    }
-    pthread_mutex_unlock(&module_list_mutex);
-    free(fresh);
-}
-
-void module_settle_stale_limit(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
-                               int64_t unaccounted) {
-    int64_t adjust = 0;
-    no_cancel_enter();
-    lock_module_list();
-    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
-    if (entry != NULL && entry->stale) {
-        entry->stale = 0;
-        adjust = unaccounted;
-        /* Refund at most what the context's limits were charged. */
-        if (adjust < 0 && (uint64_t)(-adjust) > entry->size) {
-            adjust = -(int64_t)entry->size;
+    if (find_limit_entry_locked(ctx, ctx_id, dev) == NULL) {
+        if (fresh == NULL) {
+            ret = -1;
+        } else {
+            fresh->handle = NULL;
+            fresh->ctx = ctx;
+            fresh->ctx_id = ctx_id;
+            fresh->dev = dev;
+            fresh->size = 0;
+            fresh->stale = 0;
+            fresh->next = module_alloc_list;
+            module_alloc_list = fresh;
+            fresh = NULL;
         }
     }
     pthread_mutex_unlock(&module_list_mutex);
-    if (adjust != 0) {
-        /* Memory the context already holds, so it is charged even over quota. */
-        module_adjust_limit_reserve(ctx, ctx_id, dev, adjust, 1);
+    free(fresh);
+    return ret;
+}
+
+void module_mark_limit_stale(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
+    if (ctx == NULL || dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        return;
+    }
+    lock_module_list();
+    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
+    if (entry != NULL && !entry->stale) {
+        entry->stale = 1;
+        limit_stale_count[dev]++;
+    } else if (entry == NULL) {
+        /* module_prepare_limit_entry runs before every change it tracks. */
+        LOG_WARN("no limit entry to mark stale on dev=%d", dev);
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+}
+
+void module_settle_stale_limits(CUdevice dev, int64_t unaccounted) {
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        return;
+    }
+    int64_t charge = 0;
+    no_cancel_enter();
+    lock_module_list();
+    if (limit_stale_count[dev] == 1) {
+        /* One stale context: the unmeasured bytes and the held residual are
+         * all its own, so they move to its charge. */
+        module_alloc_entry_t *entry = module_alloc_list;
+        while (entry != NULL && !(entry->handle == NULL && entry->stale && entry->dev == dev)) {
+            entry = entry->next;
+        }
+        if (entry != NULL) {
+            entry->size += limit_unattributed[dev];
+            limit_unattributed[dev] = 0;
+            charge = unaccounted;
+            /* Refund at most what the context's limits were charged. */
+            if (charge < 0 && (uint64_t)(-charge) > entry->size) {
+                charge = -(int64_t)entry->size;
+            }
+            entry->size = (size_t)((int64_t)entry->size + charge);
+            entry->stale = 0;
+            limit_stale_count[dev] = 0;
+        }
+    } else if (limit_stale_count[dev] > 1) {
+        /* Several stale contexts: keep the residual charged to the device,
+         * never to one of them, so destroying one cannot refund another's. */
+        int64_t target = (int64_t)limit_unattributed[dev] + unaccounted;
+        if (target < 0) {
+            target = 0;
+        }
+        charge = target - (int64_t)limit_unattributed[dev];
+        limit_unattributed[dev] = (size_t)target;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    if (charge > 0) {
+        /* Memory the process already holds, so it is charged even over quota. */
+        lock_shrreg();
+        add_gpu_device_memory_usage(getpid(), dev, (size_t)charge, 0);
+        unlock_shrreg();
+    } else if (charge < 0) {
+        release_typed_memory(dev, (size_t)(-charge), 0);
     }
     no_cancel_leave();
 }
@@ -2706,6 +2757,7 @@ void module_context_destroyed(CUcontext ctx, cuuint64_t id) {
         return;
     }
     module_alloc_entry_t *detached = NULL;
+    size_t residual[CUDA_DEVICE_MAX_COUNT] = {0};
     no_cancel_enter();
     lock_module_list();
     module_alloc_entry_t **pp = &module_alloc_list;
@@ -2715,6 +2767,12 @@ void module_context_destroyed(CUcontext ctx, cuuint64_t id) {
             *pp = cur->next;
             cur->next = detached;
             detached = cur;
+            /* The last stale context takes the held residual with it. */
+            if (cur->stale && cur->dev >= 0 && cur->dev < CUDA_DEVICE_MAX_COUNT &&
+                --limit_stale_count[cur->dev] == 0) {
+                residual[cur->dev] = limit_unattributed[cur->dev];
+                limit_unattributed[cur->dev] = 0;
+            }
         } else {
             pp = &cur->next;
         }
@@ -2726,6 +2784,11 @@ void module_context_destroyed(CUcontext ctx, cuuint64_t id) {
         release_entry_memory(detached);
         free(detached);
         detached = next;
+    }
+    for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
+        if (residual[dev] > 0) {
+            release_typed_memory(dev, residual[dev], 0);
+        }
     }
     no_cancel_leave();
 }
