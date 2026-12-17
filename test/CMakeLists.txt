@@ -730,7 +730,8 @@ add_executable(test_vulkan_instance
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/vulkan/dispatch.c)
 target_include_directories(test_vulkan_instance PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 # layer.c uses RTLD_DEFAULT, which needs _GNU_SOURCE as in the library build.
-target_compile_definitions(test_vulkan_instance PRIVATE _GNU_SOURCE)
+target_compile_definitions(test_vulkan_instance PRIVATE
+    _GNU_SOURCE HAMI_VK_DISPATCH_TESTING)
 target_link_libraries(test_vulkan_instance vulkan_headers -lpthread -ldl)
 target_link_options(test_vulkan_instance PRIVATE -Wl,--wrap=malloc)
 add_test(NAME vulkan_instance COMMAND test_vulkan_instance)

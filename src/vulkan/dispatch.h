@@ -46,7 +46,10 @@ typedef struct hami_device_dispatch {
     struct hami_device_dispatch *next;
 } hami_device_dispatch_t;
 
-hami_instance_dispatch_t *hami_instance_lookup(VkInstance inst);
+/* Copies the dispatch of `inst` into *out under the registry lock so
+ * concurrent unregistration cannot free the entry while it is read.
+ * Returns 0 when `inst` is registered, -1 otherwise. */
+int hami_instance_snapshot(VkInstance inst, hami_instance_dispatch_t *out);
 hami_instance_dispatch_t *hami_instance_register(VkInstance inst, PFN_vkGetInstanceProcAddr gipa);
 /* Returns how many instances are still registered afterwards. */
 int hami_instance_unregister(VkInstance inst);
@@ -58,8 +61,15 @@ int hami_instance_unregister(VkInstance inst);
  * Returns 0 when the owner is registered, -1 otherwise. */
 int hami_instance_snapshot_for(VkPhysicalDevice phys, hami_instance_dispatch_t *out);
 
-hami_device_dispatch_t *hami_device_lookup(VkDevice dev);
+/* Copies the dispatch of `dev` into *out under the registry lock.
+ * Returns 0 when `dev` is registered, -1 otherwise. */
+int hami_device_snapshot(VkDevice dev, hami_device_dispatch_t *out);
 hami_device_dispatch_t *hami_device_register(VkDevice dev, VkPhysicalDevice phys, PFN_vkGetDeviceProcAddr gdpa);
 void hami_device_unregister(VkDevice dev);
+
+#ifdef HAMI_VK_DISPATCH_TESTING
+/* Test hook compiled only into unit tests. */
+void hami_dispatch_test_set_lock_hold_hook(void (*hook)(void));
+#endif
 
 #endif  // SRC_VULKAN_DISPATCH_H_
