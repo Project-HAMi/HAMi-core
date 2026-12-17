@@ -68,10 +68,8 @@ hami_device_dispatch_t *hami_device_register(VkDevice dev, VkPhysicalDevice phys
 void hami_device_unregister(VkDevice dev);
 
 #ifdef HAMI_VK_DISPATCH_TESTING
-/* Test hooks compiled only into unit tests. */
-void hami_dispatch_test_set_atfork_hook(int (*hook)(void));
+/* Test hook compiled only into unit tests. */
 void hami_dispatch_test_set_lock_hold_hook(void (*hook)(void));
-void hami_dispatch_test_set_prepare_hook(void (*hook)(void));
 #endif
 
 #endif  // SRC_VULKAN_DISPATCH_H_
