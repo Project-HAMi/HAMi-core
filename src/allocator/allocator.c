@@ -2278,15 +2278,29 @@ static int account_async_chunk(allocated_list_entry *e, size_t size, CUmemoryPoo
     return 0;
 }
 
-/** Bind a previously unknown capture ID before recording its first allocation. */
+/** Recover an unknown capture ID from the origin or a joined stream while capture is active. */
 static CUresult graph_capture_observe(CUstream stream, cuuint64_t id, CUgraph graph) {
+    if (stream != CU_STREAM_PER_THREAD && id != 0 && graph_capture_id_of(graph) == id) return CUDA_SUCCESS;
     cuuint64_t cached;
     uint64_t token;
     CUresult res = graph_capture_resolve(stream, &cached, &token);
-    if (res != CUDA_SUCCESS || token == 0 || cached != 0) return res;
+    if (res != CUDA_SUCCESS || cached != 0 || id == 0) return res;
     graph_lock();
     for (capture_link *l = capture_links; l != NULL; l = l->next) {
-        if (l->token != token) continue;
+        if (l->id != 0 || (token != 0 && l->token != token)) continue;
+        if (token == 0) {
+            if (l->stream == CU_STREAM_PER_THREAD) {
+                CUcontext ctx;
+                if (l->thread != graph_thread_id || l->ctx == NULL || l->ctx_id == UINT64_MAX ||
+                    CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetCurrent, &ctx) != CUDA_SUCCESS ||
+                    ctx != l->ctx || graph_context_id(ctx) != l->ctx_id) continue;
+            }
+            CUstreamCaptureStatus status;
+            cuuint64_t origin_id;
+            CUgraph origin_graph;
+            if (graph_capture_info(l->stream, &status, &origin_id, &origin_graph) != CUDA_SUCCESS ||
+                status != CU_STREAM_CAPTURE_STATUS_ACTIVE || origin_id != id || origin_graph != graph) continue;
+        }
         l->id = id;
         l->graph = graph;
         break;
