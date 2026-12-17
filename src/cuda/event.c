@@ -15,6 +15,7 @@ typedef struct {
     int sampled;
     int locked;
     int graph_quiesced;
+    uint64_t teardown_snapshot;
 } module_load_scope_t;
 
 static void module_load_scope_cleanup(void *arg) {
@@ -61,6 +62,9 @@ static void begin_module_load(module_load_scope_t *scope) {
 
     memset(scope, 0, sizeof(*scope));
     scope->dev = -1;
+    /* Taken before the baseline sample, so a context teardown that overlaps
+     * either sample is seen. */
+    scope->teardown_snapshot = module_teardown_snapshot();
     ENSURE_RUNNING();
     module_load_lock();
     scope->locked = 1;
@@ -125,6 +129,116 @@ static CUresult finish_module_load(module_load_scope_t *scope,
     module_load_scope_cleanup(scope);
     allocator_no_cancel_leave();
     return CUDA_SUCCESS;
+}
+
+/* Put the previous limit back. Returns 1 when the driver accepted it. */
+static int restore_limit(CUlimit limit, int have_old, size_t old_value) {
+    if (!have_old) {
+        return 0;
+    }
+    CUresult undo_res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSetLimit,
+                                           limit, old_value);
+    if (undo_res != CUDA_SUCCESS) {
+        LOG_WARN("failed to restore limit %d: %d", (int)limit, undo_res);
+        return 0;
+    }
+    return 1;
+}
+
+/* Limits the driver backs with device memory. The others (L2 cache, shared
+ * memory, ...) hold none and are passed straight through. */
+static int limit_reserves_memory(CUlimit limit) {
+    switch (limit) {
+    case CU_LIMIT_STACK_SIZE:
+    case CU_LIMIT_PRINTF_FIFO_SIZE:
+    case CU_LIMIT_MALLOC_HEAP_SIZE:
+    case CU_LIMIT_DEV_RUNTIME_SYNC_DEPTH:
+    case CU_LIMIT_DEV_RUNTIME_PENDING_LAUNCH_COUNT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* A change that cannot be measured, or whose samples a context teardown may
+ * have changed, stays as the driver made it and leaves the context's limits
+ * uncharged, as without limit accounting. Accounting fails the call only when a
+ * measured raise does not fit the quota and the old limit can be put back;
+ * if it cannot, the raise stays and is charged even over quota. */
+static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
+                                    int have_old, size_t old_value, CUresult res) {
+    if (res != CUDA_SUCCESS) {
+        module_load_scope_cleanup(scope);
+        return res;
+    }
+    allocator_no_cancel_enter();
+    int64_t after = 0;
+    int measured = scope->sampled &&
+                   sample_unaccounted_self_bytes(scope->dev, &after) == 0 &&
+                   !module_teardown_overlapped(scope->teardown_snapshot);
+    if (scope->graph_quiesced) {
+        module_graph_quiesce_leave();
+        scope->graph_quiesced = 0;
+    }
+    if (!measured) {
+        if (scope->ctx != NULL && scope->dev >= 0) {
+            LOG_WARN("could not measure limit %d on dev=%d; its limits are not charged",
+                     (int)limit, scope->dev);
+            module_forget_limit_charge(scope->ctx, scope->ctx_id, scope->dev);
+        }
+    } else {
+        int64_t delta = after - scope->before;
+        if (delta != 0) {
+            CUresult admit_res = module_adjust_limit_reserve(scope->ctx, scope->ctx_id,
+                                                             scope->dev, delta, 0);
+            if (admit_res != CUDA_SUCCESS) {
+                if (restore_limit(limit, have_old, old_value)) {
+                    res = admit_res;
+                } else {
+                    LOG_WARN("limit %d stays raised; charging it over quota", (int)limit);
+                    module_adjust_limit_reserve(scope->ctx, scope->ctx_id,
+                                                scope->dev, delta, 1);
+                }
+            }
+        }
+    }
+    module_load_scope_cleanup(scope);
+    allocator_no_cancel_leave();
+    return res;
+}
+
+/* A context limit can hold device memory as soon as it is set: raising
+ * CU_LIMIT_STACK_SIZE backs the new stack for every resident thread. Sample
+ * the change like a module load and charge it to the context; when the charge
+ * does not fit, restore the previous limit and report out of memory. */
+CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
+    LOG_DEBUG("cuCtxSetLimit limit=%d value=%zu", (int)limit, value);
+    if (!limit_reserves_memory(limit)) {
+        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSetLimit, limit, value);
+    }
+    size_t old_value = 0;
+    int have_old;
+    module_load_scope_t scope = {0};
+    CUresult res;
+    pthread_cleanup_push(module_load_scope_cleanup, &scope);
+    begin_module_load(&scope);
+    /* Read the old limit under the lock, so a rollback restores the limit
+     * another thread may have just set instead of an older one. */
+    have_old = CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetLimit) != NULL &&
+               CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit, &old_value, limit) ==
+                   CUDA_SUCCESS;
+    if (scope.ctx != NULL && scope.dev >= 0 &&
+        module_prepare_limit_entry(scope.ctx, scope.ctx_id, scope.dev) != 0) {
+        /* Without an entry a charge would have no owner to refund it. */
+        LOG_WARN("no memory to track limit %d on dev=%d; leaving it unchanged",
+                 (int)limit, scope.dev);
+        res = CUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSetLimit, limit, value);
+        res = finish_limit_change(&scope, limit, have_old, old_value, res);
+    }
+    pthread_cleanup_pop(1);
+    return res;
 }
 
 CUresult cuEventCreate ( CUevent* phEvent, unsigned int  Flags ){

@@ -227,6 +227,23 @@ void module_load_unlock(void);
 CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
                              CUdevice dev, size_t size);
 void module_release_unloaded(CUmodule handle);
+/* Charge (delta > 0) or refund (delta < 0) device memory that a context
+ * limit holds; context teardown refunds what is left. force charges even
+ * over quota, for memory the driver already holds and cannot give back. */
+CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
+                                     CUdevice dev, int64_t delta, int force);
+/* Make sure a context has a limit entry before its limit changes, so its
+ * charge always has an owner; -1 if it cannot be allocated. */
+int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
+/* Refund a context's whole limit charge after a change that could not be
+ * measured: its limits are then uncharged, as without limit accounting. */
+void module_forget_limit_charge(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
+/* Bracket a context teardown, so a limit measurement that overlaps one is
+ * treated as unmeasured instead of counting the freed memory as its own. */
+void module_teardown_begin(void);
+void module_teardown_end(void);
+uint64_t module_teardown_snapshot(void);
+int module_teardown_overlapped(uint64_t snapshot);
 void module_context_destroyed(CUcontext ctx, cuuint64_t id);
 void module_primary_context(CUdevice dev, CUcontext ctx);
 void module_primary_context_released(CUdevice dev, int reset);

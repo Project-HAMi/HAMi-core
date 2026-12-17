@@ -63,6 +63,11 @@ static void leave_ctx_memory_op_cleanup(void *unused) {
     memory_op_leave();
 }
 
+static void end_teardown_cleanup(void *unused) {
+    (void)unused;
+    module_teardown_end();
+}
+
 /* Successful retains minus releases through this hook, per device. */
 static int primary_context_retains[CUDA_DEVICE_MAX_COUNT];
 
@@ -162,6 +167,8 @@ CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
     pthread_cleanup_push(unlock_primary_context, &locks);
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    module_teardown_begin();
+    pthread_cleanup_push(end_teardown_cleanup, NULL);
     graph_primary_context_prepare_release(dev);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuDevicePrimaryCtxRelease_v2,dev);
     driver_admission_release(&lease_fd);
@@ -189,6 +196,7 @@ CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
     return res;
 }
 
@@ -210,6 +218,8 @@ CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
     pthread_cleanup_push(unlock_primary_context, &locks);
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    module_teardown_begin();
+    pthread_cleanup_push(end_teardown_cleanup, NULL);
     graph_primary_context_prepare_release(dev);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuDevicePrimaryCtxReset_v2, dev);
     driver_admission_release(&lease_fd);
@@ -221,6 +231,7 @@ CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
         array_primary_context_released(dev, 1);
         chunk_primary_context_released(dev, 1);
     }
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
@@ -271,6 +282,8 @@ CUresult cuGreenCtxDestroy(CUgreenCtx green) {
     cuuint64_t id = graph_context_id(ctx);
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    module_teardown_begin();
+    pthread_cleanup_push(end_teardown_cleanup, NULL);
     graph_context_prepare_destroy(ctx, id);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGreenCtxDestroy, green);
     if (res == CUDA_SUCCESS && ctx != NULL) {
@@ -278,6 +291,7 @@ CUresult cuGreenCtxDestroy(CUgreenCtx green) {
         module_context_destroyed(ctx, id);
         array_context_destroyed(ctx, id);
     }
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     return res;
 }
@@ -303,6 +317,8 @@ CUresult cuCtxDestroy_v2 ( CUcontext ctx ){
     LOG_DEBUG("into cuCtxDestroy_v2 ctx=%p",ctx);
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    module_teardown_begin();
+    pthread_cleanup_push(end_teardown_cleanup, NULL);
     graph_context_prepare_destroy(ctx, id);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxDestroy_v2, ctx);
     if (res == CUDA_SUCCESS) {
@@ -311,6 +327,7 @@ CUresult cuCtxDestroy_v2 ( CUcontext ctx ){
         array_context_destroyed(ctx, id);
         chunk_context_destroyed(ctx, id);
     }
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     return res;
@@ -380,11 +397,6 @@ CUresult cuCtxSetCurrent ( CUcontext ctx ){
         LOG_ERROR("cuCtxSetCurrent111 failed res=%d ctx=%p",res,ctx);
     }
     return res;
-}
-
-CUresult cuCtxSetLimit ( CUlimit limit, size_t value ){
-    LOG_DEBUG("cuCtxSetLimit");
-    return CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxSetLimit,limit,value);
 }
 
 CUresult cuCtxSetSharedMemConfig ( CUsharedconfig config ){
