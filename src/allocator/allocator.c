@@ -1409,14 +1409,22 @@ static void graph_entry_put(graph_charge_entry *entry) {
         graph_drop_entry(entry);
 }
 
-/** Commit a successful free to the original allocation even if its address has already been reused. */
+/** Release the pinned output and older temporaries that shared its address in the same graph. */
 static void graph_free_end(graph_charge_entry *entry, int released) {
     if (entry == NULL && !released) return;
     graph_lock();
-    if (entry != NULL && released) {
+    if (entry != NULL && released && !entry->capturing) {
         entry->launched = 0;
         entry->freed++;
         graph_entry_update(entry);
+        if (entry->group->temporary[entry->dev] != 0) {
+            for (graph_charge_entry *g = entry->next; g != NULL; g = g->next) {
+                if (g->group != entry->group || g->ptr != entry->ptr || !g->has_free ||
+                    g->resident || g->freed) continue;
+                g->freed++;
+                graph_entry_update(g);
+            }
+        }
         for (graph_exec_state *s = graph_states; s != NULL; s = s->next) {
             for (graph_exec_link *l = s->entries; l != NULL; l = l->next) {
                 if (l->entry == entry) s->launched = 0;

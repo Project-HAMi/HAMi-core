@@ -756,14 +756,79 @@ static void test_output_address_reuse(void) {
     clean();
 }
 
+/** Release older temporaries at the output address and reserve their quota again on replay. */
+static void test_output_reuses_temporary_address(int async, int temporaries) {
+    CUstream stream = (CUstream)10;
+    CUdeviceptr temporary = 256 * MIB;
+    size_t bytes = 256 * MIB / temporaries;
+    for (int reuse = 0; reuse < 2; reuse++) {
+        CUgraph graph;
+        output_free output = {.ptr = reuse ? temporary : 512 * MIB, .async = async};
+        REQUIRE(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
+        for (int i = 0; i < temporaries; i++) {
+            REQUIRE(graph_record(capturing, 0, bytes, temporary, capture_id) == CUDA_SUCCESS);
+            REQUIRE(cuMemFreeAsync(temporary, stream) == CUDA_SUCCESS);
+        }
+        REQUIRE(graph_record(capturing, 0, bytes, output.ptr, capture_id) == CUDA_SUCCESS);
+        REQUIRE(cuStreamEndCapture(stream, &graph) == CUDA_SUCCESS);
+        CUgraphExec exec = instantiate(graph);
+        REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
+        for (int replay = 0; replay < 2; replay++) {
+            REQUIRE(cuGraphLaunch(exec, stream) == CUDA_SUCCESS);
+            REQUIRE(used == 512 * MIB + bytes);
+            REQUIRE(cuStreamSynchronize(stream) == CUDA_SUCCESS);
+            size_t before = used;
+            free_result = CUDA_ERROR_INVALID_VALUE;
+            free_output(&output);
+            REQUIRE(used == before);
+            free_result = CUDA_SUCCESS;
+            free_output(&output);
+            REQUIRE(cuStreamSynchronize(stream) == CUDA_SUCCESS);
+            REQUIRE(cuDeviceGraphMemTrim(0) == CUDA_SUCCESS);
+            REQUIRE(used == (reuse ? 256 : 512) * MIB);
+            CUresult admission = reserve_device_memory(0, 640 * MIB);
+            REQUIRE(admission == (reuse ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY));
+            if (reuse) {
+                REQUIRE(cuGraphLaunch(exec, stream) == CUDA_ERROR_OUT_OF_MEMORY);
+                release_device_memory(0, 640 * MIB);
+            }
+        }
+        REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+        REQUIRE(reserve_device_memory(0, 640 * MIB) == CUDA_SUCCESS);
+        release_device_memory(0, 640 * MIB);
+        clean();
+    }
+}
+
+/** A failed capture query must not retire allocations still being recorded. */
+static void test_failed_capture_free_query(void) {
+    CUstream stream = (CUstream)10;
+    CUdeviceptr ptr = 256 * MIB;
+    CUgraph graph;
+    REQUIRE(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
+    REQUIRE(graph_record(capturing, 0, 256 * MIB, ptr, capture_id) == CUDA_SUCCESS);
+    REQUIRE(cuMemFreeAsync(ptr, stream) == CUDA_SUCCESS);
+    REQUIRE(graph_record(capturing, 0, 256 * MIB, ptr, capture_id) == CUDA_SUCCESS);
+    capture_info_result = CUDA_ERROR_UNKNOWN;
+    REQUIRE(cuMemFreeAsync(ptr, stream) == CUDA_SUCCESS);
+    capture_info_result = CUDA_SUCCESS;
+    REQUIRE(used == 768 * MIB);
+    REQUIRE(cuStreamEndCapture(stream, &graph) == CUDA_SUCCESS);
+    REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
+    clean();
+}
+
 /** Exercise external free ordering through both public free entry points. */
 static void test_output_frees(void) {
     for (int async = 0; async < 2; async++) {
+        test_output_reuses_temporary_address(async, 1);
+        test_output_reuses_temporary_address(async, 2);
         test_output_free_replay(async);
         test_free_after_admission(async, 0);
         test_free_after_admission(async, 1);
     }
     test_output_address_reuse();
+    test_failed_capture_free_query();
 }
 
 /** Perform one stream or context synchronization in a test thread. */
