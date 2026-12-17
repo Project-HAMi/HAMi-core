@@ -463,8 +463,8 @@ hami_vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pInfo,
                       const VkAllocationCallbacks *pAlloc, VkDeviceMemory *pMem) {
     HAMI_TRACE("hami_vkAllocateMemory device=%p size=%" PRIu64,
                (void *)device, (uint64_t)pInfo->allocationSize);
-    hami_device_dispatch_t *d = hami_device_lookup(device);
-    if (!d || !d->AllocateMemory) {
+    hami_device_dispatch_t d;
+    if (hami_device_snapshot(device, &d) != 0 || !d.AllocateMemory) {
         HAMI_TRACE("hami_vkAllocateMemory: device dispatch missing -> VK_ERROR_INITIALIZATION_FAILED");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -499,15 +499,15 @@ hami_vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pInfo,
      * uncharged. Otherwise charge every GPU of the group the allocation
      * occupies; roll all of them back if one does not fit. */
     uint32_t type = pInfo->memoryTypeIndex;
-    int vram = type >= 32 || ((d->vram_type_mask >> type) & 1u);
+    int vram = type >= 32 || ((d.vram_type_mask >> type) & 1u);
     int charge = !shared && vram && kind != ALLOC_IMPORT_OTHER;
-    uint32_t mask = charge ? allocation_mask(d) : 0;
+    uint32_t mask = charge ? allocation_mask(&d) : 0;
     HAMI_TRACE("hami_vkAllocateMemory: memoryTypeIndex=%u vram=%d import=%d shared=%d mask=0x%x",
                type, vram, kind, shared != NULL, mask);
     fresh->size = pInfo->allocationSize;
-    for (uint32_t i = 0; i < d->group_count && i < HAMI_VK_MAX_GROUP; i++) {
+    for (uint32_t i = 0; i < d.group_count && i < HAMI_VK_MAX_GROUP; i++) {
         if (!(mask & (1u << i))) continue;
-        int idx = hami_vk_physdev_index(d->group[i]);
+        int idx = hami_vk_physdev_index(d.group[i]);
         int fail = 0;
         if (idx == HAMI_VK_TRANSIENT) {
             /* An allocation made now would never be charged, even after the
@@ -530,7 +530,7 @@ hami_vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pInfo,
         }
     }
 
-    VkResult r = d->AllocateMemory(device, pInfo, pAlloc, pMem);
+    VkResult r = d.AllocateMemory(device, pInfo, pAlloc, pMem);
     if (r != VK_SUCCESS) {
         release_charges(fresh);
         if (shared) put_payload(shared);
@@ -561,14 +561,16 @@ hami_vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pInfo,
 
 VKAPI_ATTR VkResult VKAPI_CALL
 hami_vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo, int *pFd) {
-    hami_device_dispatch_t *d = hami_device_lookup(device);
-    if (!d || !d->GetMemoryFdKHR) return VK_ERROR_INITIALIZATION_FAILED;
+    hami_device_dispatch_t d;
+    if (hami_device_snapshot(device, &d) != 0 || !d.GetMemoryFdKHR) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     /* Drop the duplicates of exports the application has already closed, so
      * exporting the same memory again and again does not pile them up. */
     hami_budget_op_enter();
     prune_closed_fds();
     hami_budget_op_leave();
-    VkResult r = d->GetMemoryFdKHR(device, pGetFdInfo, pFd);
+    VkResult r = d.GetMemoryFdKHR(device, pGetFdInfo, pFd);
     if (r != VK_SUCCESS || *pFd < 0) return r;
     if (pGetFdInfo->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT &&
         pGetFdInfo->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
@@ -653,8 +655,10 @@ hami_vkFreeMemory(VkDevice device, VkDeviceMemory mem, const VkAllocationCallbac
     }
     pthread_mutex_unlock(&g_mem_lock);
 
-    hami_device_dispatch_t *d = hami_device_lookup(device);
-    if (d && d->FreeMemory) d->FreeMemory(device, mem, pAlloc);
+    hami_device_dispatch_t d;
+    if (hami_device_snapshot(device, &d) == 0 && d.FreeMemory) {
+        d.FreeMemory(device, mem, pAlloc);
+    }
 
     if (victim) {
         put_payload(victim->payload);

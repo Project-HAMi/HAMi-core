@@ -1,8 +1,16 @@
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
+
+#include "vulkan/dispatch.h"
 
 /* Fails the test with a nonzero exit instead of assert(), so the checks
  * stay live when the test is built with NDEBUG. */
@@ -59,6 +67,16 @@ void hami_vk_release_device_memory(VkDevice d) {
 typedef struct { void *loader_table; } fake_handle_t;
 static int table;
 static fake_handle_t inst = {&table};
+static int churn_table;
+static fake_handle_t inst_churn = {&churn_table};
+static int fork_table;
+static fake_handle_t inst_fork = {&fork_table};
+#define DEV_CHURN ((VkDevice)0x4321)
+
+static atomic_int g_churn_stop = 0;
+static atomic_int g_churn_cycles = 0;
+static atomic_int g_fork_stop = 0;
+static atomic_int g_fork_spins = 0;
 
 static int g_create_calls = 0;
 static uint32_t g_seen_count = 0;
@@ -103,6 +121,29 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL next_gipa_no_destroy(VkInstance 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL dummy_gdpa(VkDevice d, const char *name) {
     (void)d;
     (void)name;
+    return NULL;
+}
+
+static void *churn_registry(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_churn_stop)) {
+        hami_instance_register((VkInstance)&inst_churn, next_gipa);
+        hami_device_register(DEV_CHURN, (VkPhysicalDevice)&inst_churn, dummy_gdpa);
+        hami_device_unregister(DEV_CHURN);
+        hami_instance_unregister((VkInstance)&inst_churn);
+        atomic_fetch_add(&g_churn_cycles, 1);
+    }
+    return NULL;
+}
+
+static void *contend_snapshot(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_fork_stop)) {
+        hami_instance_dispatch_t snap;
+        CHECK(hami_instance_snapshot((VkInstance)&inst_fork, &snap) == 0,
+              "background snapshot succeeds");
+        atomic_fetch_add(&g_fork_spins, 1);
+    }
     return NULL;
 }
 
@@ -264,5 +305,72 @@ int main(void) {
     destroy_dev(VK_NULL_HANDLE, NULL);
     CHECK(g_release_dev_calls == release_before, "vkDestroyDevice(VK_NULL_HANDLE) is a no-op");
     printf("ok: Vulkan layer entry points guard NULL pointers and VK_NULL_HANDLE\n");
+
+    /* Snapshot NULL-argument guards. */
+    hami_instance_dispatch_t inst_snap;
+    hami_device_dispatch_t dev_snap;
+    CHECK(hami_instance_snapshot(VK_NULL_HANDLE, &inst_snap) == -1,
+          "hami_instance_snapshot rejects VK_NULL_HANDLE");
+    CHECK(hami_instance_snapshot((VkInstance)&inst, NULL) == -1,
+          "hami_instance_snapshot rejects NULL out");
+    CHECK(hami_instance_snapshot_for((VkPhysicalDevice)&inst, NULL) == -1,
+          "hami_instance_snapshot_for rejects NULL out");
+    CHECK(hami_device_snapshot(VK_NULL_HANDLE, &dev_snap) == -1,
+          "hami_device_snapshot rejects VK_NULL_HANDLE");
+    CHECK(hami_device_snapshot(DEV_CHURN, NULL) == -1,
+          "hami_device_snapshot rejects NULL out");
+
+    /* Concurrent register/unregister churn while proc-addr hooks look up
+     * snapshots must not crash or read freed entries. */
+    pthread_t churn_tid;
+    CHECK(pthread_create(&churn_tid, NULL, churn_registry, NULL) == 0,
+          "start registry churn thread");
+    int probes = 0;
+    while (probes < 5000 || atomic_load(&g_churn_cycles) < 100) {
+        (void)vkGetInstanceProcAddr((VkInstance)&inst_churn, "vkUnknownProc");
+        (void)vkGetDeviceProcAddr(DEV_CHURN, "vkUnknownProc");
+        probes++;
+        if (probes >= 5000) {
+            sched_yield();
+        }
+    }
+    atomic_store(&g_churn_stop, 1);
+    CHECK(pthread_join(churn_tid, NULL) == 0, "join registry churn thread");
+    printf("ok: dispatch snapshots survive concurrent register/unregister churn\n");
+
+    /* fork() while another thread holds/contends on g_lock must not leave
+     * the child deadlocked. */
+    CHECK(hami_instance_register((VkInstance)&inst_fork, next_gipa) != NULL,
+          "register instance for fork test");
+    pthread_t fork_tid;
+    CHECK(pthread_create(&fork_tid, NULL, contend_snapshot, NULL) == 0,
+          "start fork contention thread");
+    while (atomic_load(&g_fork_spins) == 0) {
+        sched_yield();
+    }
+    fflush(stdout);
+    for (int i = 0; i < 5; i++) {
+        pid_t pid = fork();
+        CHECK(pid >= 0, "fork succeeds");
+        if (pid == 0) {
+            hami_instance_dispatch_t child_snap;
+            int ok = hami_instance_snapshot((VkInstance)&inst_fork, &child_snap) == 0 &&
+                     child_snap.next_gipa == next_gipa &&
+                     child_snap.next == NULL;
+            _exit(ok ? 0 : 1);
+        }
+        int status = 0;
+        pid_t waited;
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        CHECK(waited == pid, "waitpid returns child");
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "child acquires dispatch snapshot after fork without deadlock");
+    }
+    atomic_store(&g_fork_stop, 1);
+    CHECK(pthread_join(fork_tid, NULL) == 0, "join fork contention thread");
+    hami_instance_unregister((VkInstance)&inst_fork);
+    printf("ok: dispatch registry stays unlocked and consistent across fork()\n");
     return 0;
 }

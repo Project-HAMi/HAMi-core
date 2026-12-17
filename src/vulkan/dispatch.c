@@ -8,6 +8,31 @@ static hami_instance_dispatch_t *g_inst_head = NULL;
 static hami_device_dispatch_t   *g_dev_head  = NULL;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Lock across fork() so the child never inherits a locked mutex or a
+ * half-updated list. g_lock is a leaf lock (no allocations or callbacks
+ * while held), so acquiring it in prepare cannot invert lock order. */
+static void dispatch_fork_prepare(void) {
+    pthread_mutex_lock(&g_lock);
+}
+
+static void dispatch_fork_parent(void) {
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void dispatch_fork_child(void) {
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void dispatch_register_atfork(void) {
+    pthread_atfork(dispatch_fork_prepare, dispatch_fork_parent, dispatch_fork_child);
+}
+
+static void dispatch_lock(void) {
+    static pthread_once_t atfork_once = PTHREAD_ONCE_INIT;
+    pthread_once(&atfork_once, dispatch_register_atfork);
+    pthread_mutex_lock(&g_lock);
+}
+
 static void *resolve(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, const char *name) {
     if (!gipa) {
         return NULL;  /* unit-test path: caller fills fn pointers manually */
@@ -39,7 +64,7 @@ hami_instance_dispatch_t *hami_instance_register(VkInstance inst, PFN_vkGetInsta
     d->EnumerateDeviceLayerProperties =
         (PFN_vkEnumerateDeviceLayerProperties)resolve(gipa, inst, "vkEnumerateDeviceLayerProperties");
 
-    pthread_mutex_lock(&g_lock);
+    dispatch_lock();
     d->next = g_inst_head;
     g_inst_head = d;
     pthread_mutex_unlock(&g_lock);
@@ -49,8 +74,8 @@ hami_instance_dispatch_t *hami_instance_register(VkInstance inst, PFN_vkGetInsta
 int hami_instance_snapshot_for(VkPhysicalDevice phys, hami_instance_dispatch_t *out) {
     void *key = hami_dispatch_key(phys);
     int found = -1;
-    if (!key) return -1;
-    pthread_mutex_lock(&g_lock);
+    if (!key || !out) return -1;
+    dispatch_lock();
     for (hami_instance_dispatch_t *p = g_inst_head; p; p = p->next) {
         if (p->key == key) {
             *out = *p;
@@ -63,26 +88,35 @@ int hami_instance_snapshot_for(VkPhysicalDevice phys, hami_instance_dispatch_t *
     return found;
 }
 
-hami_instance_dispatch_t *hami_instance_lookup(VkInstance inst) {
-    pthread_mutex_lock(&g_lock);
-    hami_instance_dispatch_t *p = g_inst_head;
-    while (p && p->handle != inst) p = p->next;
+int hami_instance_snapshot(VkInstance inst, hami_instance_dispatch_t *out) {
+    int found = -1;
+    if (!inst || !out) return -1;
+    dispatch_lock();
+    for (hami_instance_dispatch_t *p = g_inst_head; p; p = p->next) {
+        if (p->handle == inst) {
+            *out = *p;
+            out->next = NULL;
+            found = 0;
+            break;
+        }
+    }
     pthread_mutex_unlock(&g_lock);
-    return p;
+    return found;
 }
 
 int hami_instance_unregister(VkInstance inst) {
     int left = 0;
-    pthread_mutex_lock(&g_lock);
+    hami_instance_dispatch_t *victim = NULL;
+    dispatch_lock();
     hami_instance_dispatch_t **pp = &g_inst_head;
     while (*pp && (*pp)->handle != inst) pp = &(*pp)->next;
     if (*pp) {
-        hami_instance_dispatch_t *victim = *pp;
+        victim = *pp;
         *pp = victim->next;
-        free(victim);
     }
     for (hami_instance_dispatch_t *p = g_inst_head; p; p = p->next) left++;
     pthread_mutex_unlock(&g_lock);
+    free(victim);
     return left;
 }
 
@@ -107,29 +141,38 @@ hami_device_dispatch_t *hami_device_register(VkDevice dev, VkPhysicalDevice phys
     d->FreeMemory = (PFN_vkFreeMemory)resolve_dev(gdpa, dev, "vkFreeMemory");
     d->GetMemoryFdKHR = (PFN_vkGetMemoryFdKHR)resolve_dev(gdpa, dev, "vkGetMemoryFdKHR");
 
-    pthread_mutex_lock(&g_lock);
+    dispatch_lock();
     d->next = g_dev_head;
     g_dev_head = d;
     pthread_mutex_unlock(&g_lock);
     return d;
 }
 
-hami_device_dispatch_t *hami_device_lookup(VkDevice dev) {
-    pthread_mutex_lock(&g_lock);
-    hami_device_dispatch_t *p = g_dev_head;
-    while (p && p->handle != dev) p = p->next;
+int hami_device_snapshot(VkDevice dev, hami_device_dispatch_t *out) {
+    int found = -1;
+    if (!dev || !out) return -1;
+    dispatch_lock();
+    for (hami_device_dispatch_t *p = g_dev_head; p; p = p->next) {
+        if (p->handle == dev) {
+            *out = *p;
+            out->next = NULL;
+            found = 0;
+            break;
+        }
+    }
     pthread_mutex_unlock(&g_lock);
-    return p;
+    return found;
 }
 
 void hami_device_unregister(VkDevice dev) {
-    pthread_mutex_lock(&g_lock);
+    hami_device_dispatch_t *victim = NULL;
+    dispatch_lock();
     hami_device_dispatch_t **pp = &g_dev_head;
     while (*pp && (*pp)->handle != dev) pp = &(*pp)->next;
     if (*pp) {
-        hami_device_dispatch_t *victim = *pp;
+        victim = *pp;
         *pp = victim->next;
-        free(victim);
     }
     pthread_mutex_unlock(&g_lock);
+    free(victim);
 }

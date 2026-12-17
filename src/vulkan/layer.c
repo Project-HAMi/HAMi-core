@@ -249,9 +249,9 @@ hami_vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks *pAlloca
     if (instance == VK_NULL_HANDLE) {
         return;
     }
-    hami_instance_dispatch_t *d = hami_instance_lookup(instance);
-    if (d && d->DestroyInstance) {
-        d->DestroyInstance(instance, pAllocator);
+    hami_instance_dispatch_t d;
+    if (hami_instance_snapshot(instance, &d) == 0 && d.DestroyInstance) {
+        d.DestroyInstance(instance, pAllocator);
     }
     if (hami_instance_unregister(instance) == 0) {
         hami_vk_prune_closed_exports();
@@ -351,9 +351,9 @@ hami_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator) {
     if (device == VK_NULL_HANDLE) {
         return;
     }
-    hami_device_dispatch_t *d = hami_device_lookup(device);
-    if (d && d->DestroyDevice) {
-        d->DestroyDevice(device, pAllocator);
+    hami_device_dispatch_t d;
+    if (hami_device_snapshot(device, &d) == 0 && d.DestroyDevice) {
+        d.DestroyDevice(device, pAllocator);
     }
     /* The driver has freed everything the device still held; release the
      * charges of allocations the application did not free itself. */
@@ -512,9 +512,9 @@ hami_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
     HAMI_HOOK(EnumerateDeviceExtensionProperties);
     HAMI_HOOK(EnumerateDeviceLayerProperties);
 
-    hami_instance_dispatch_t *d = hami_instance_lookup(instance);
-    if (d) {
-        return d->next_gipa ? d->next_gipa(instance, pName) : NULL;
+    hami_instance_dispatch_t d;
+    if (hami_instance_snapshot(instance, &d) == 0) {
+        return d.next_gipa ? d.next_gipa(instance, pName) : NULL;
     }
     /* A vkCreateInstance in progress on this thread: route callbacks for
      * the not-yet-registered instance through that call's own next_gipa. */
@@ -552,14 +552,15 @@ hami_vkGetDeviceProcAddr(VkDevice device, const char *pName) {
     HAMI_HOOK(AllocateMemory);
     HAMI_HOOK(FreeMemory);
 
-    hami_device_dispatch_t *d = hami_device_lookup(device);
+    hami_device_dispatch_t d;
+    int found = hami_device_snapshot(device, &d) == 0;
     /* Only when the device enabled VK_KHR_external_memory_fd; otherwise the
      * command must stay unavailable. */
-    if (d && d->GetMemoryFdKHR && strcmp(pName, "vkGetMemoryFdKHR") == 0) {
+    if (found && d.GetMemoryFdKHR && strcmp(pName, "vkGetMemoryFdKHR") == 0) {
         return (PFN_vkVoidFunction)hami_vkGetMemoryFdKHR;
     }
-    if (d) {
-        return d->next_gdpa ? d->next_gdpa(device, pName) : NULL;
+    if (found) {
+        return d.next_gdpa ? d.next_gdpa(device, pName) : NULL;
     }
     PFN_vkGetDeviceProcAddr first_gdpa =
         __atomic_load_n(&g_first_next_gdpa, __ATOMIC_ACQUIRE);
