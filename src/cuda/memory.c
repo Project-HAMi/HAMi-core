@@ -625,7 +625,6 @@ CUresult cuMemFree_v2(CUdeviceptr dptr) {
     module_graph_enter();
     memory_op_enter();
     CUresult res = free_raw(dptr);
-    if (res == CUDA_SUCCESS) graph_ptr_freed(dptr);
     memory_op_leave();
     module_graph_leave();
     LOG_INFO("after free_raw dptr=%p res=%d",(void *)dptr,res);
