@@ -1,6 +1,7 @@
 #include "vulkan/layer.h"
 
 #include <dlfcn.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -95,8 +96,14 @@ static int is_vulkan_1_0(const VkInstanceCreateInfo *ci) {
 }
 
 static int ext_enabled(const VkInstanceCreateInfo *ci, const char *name) {
+    if (!ci->ppEnabledExtensionNames) {
+        return 0;
+    }
     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
-        if (strcmp(ci->ppEnabledExtensionNames[i], name) == 0) return 1;
+        if (ci->ppEnabledExtensionNames[i] &&
+            strcmp(ci->ppEnabledExtensionNames[i], name) == 0) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -141,6 +148,10 @@ hami_vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo,
                       const VkAllocationCallbacks *pAllocator,
                       VkInstance *pInstance) {
     HAMI_TRACE("hami_vkCreateInstance entered");
+    if (!pCreateInfo || !pInstance ||
+        (pCreateInfo->enabledExtensionCount > 0 && !pCreateInfo->ppEnabledExtensionNames)) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     VkLayerInstanceCreateInfo *chain = find_chain_info(pCreateInfo, VK_LAYER_LINK_INFO);
     if (!chain || !chain->u.pLayerInfo) {
         HAMI_TRACE("hami_vkCreateInstance: no VK_LAYER_LINK_INFO chain -> returning VK_ERROR_INITIALIZATION_FAILED");
@@ -148,18 +159,19 @@ hami_vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     }
 
     PFN_vkGetInstanceProcAddr next_gipa = chain->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+    if (!next_gipa) {
+        HAMI_TRACE("hami_vkCreateInstance: null next_gipa -> returning VK_ERROR_INITIALIZATION_FAILED");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     chain->u.pLayerInfo = chain->u.pLayerInfo->pNext;
-
-    /* Cache the next-layer gipa before calling next_create: some drivers
-     * (NVIDIA) trigger our GIPA from within next_create() to look up
-     * vkGetPhysicalDevice* entry points on a fresh, not-yet-registered
-     * instance, and we need to forward those lookups instead of returning
-     * NULL. */
-    set_first_gipa(next_gipa);
 
     PFN_vkCreateInstance next_create =
         (PFN_vkCreateInstance)next_gipa(VK_NULL_HANDLE, "vkCreateInstance");
     HAMI_TRACE("hami_vkCreateInstance: next_create=%p", (void *)next_create);
+    if (!next_create) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
     /* The device mapping (physdev_index.c) reads each GPU's deviceUUID with
      * vkGetPhysicalDeviceProperties2 and VkPhysicalDeviceIDProperties. On a
      * Vulkan 1.0 instance those are valid only with
@@ -181,7 +193,10 @@ hami_vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     const char **exts = NULL;
     if (n_extra > 0) {
         uint32_t n = pCreateInfo->enabledExtensionCount;
-        exts = malloc((n + n_extra) * sizeof(*exts));
+        if (n > UINT32_MAX - n_extra || (size_t)n + n_extra > SIZE_MAX / sizeof(*exts)) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        exts = malloc(((size_t)n + n_extra) * sizeof(*exts));
         if (!exts) {
             /* Without these extensions the heap cannot be clamped to the pod
              * limit, so fail rather than create the instance without them. */
@@ -196,6 +211,12 @@ hami_vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo,
         ci.enabledExtensionCount = n + n_extra;
         ci.ppEnabledExtensionNames = exts;
     }
+    /* Cache the next-layer gipa before calling next_create: some drivers
+     * (NVIDIA) trigger our GIPA from within next_create() to look up
+     * vkGetPhysicalDevice* entry points on a fresh, not-yet-registered
+     * instance, and we need to forward those lookups instead of returning
+     * NULL. */
+    set_first_gipa(next_gipa);
     t_pending_next_gipa = next_gipa;
     VkResult r = next_create(&ci, pAllocator, pInstance);
     t_pending_next_gipa = NULL;
@@ -225,9 +246,16 @@ void hami_vk_prune_closed_exports(void);
 
 static VKAPI_ATTR void VKAPI_CALL
 hami_vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks *pAllocator) {
+    if (instance == VK_NULL_HANDLE) {
+        return;
+    }
     hami_instance_dispatch_t *d = hami_instance_lookup(instance);
-    if (d) d->DestroyInstance(instance, pAllocator);
-    if (hami_instance_unregister(instance) == 0) hami_vk_prune_closed_exports();
+    if (d && d->DestroyInstance) {
+        d->DestroyInstance(instance, pAllocator);
+    }
+    if (hami_instance_unregister(instance) == 0) {
+        hami_vk_prune_closed_exports();
+    }
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -235,15 +263,20 @@ hami_vkCreateDevice(VkPhysicalDevice physicalDevice,
                     const VkDeviceCreateInfo *pCreateInfo,
                     const VkAllocationCallbacks *pAllocator,
                     VkDevice *pDevice) {
+    if (!pCreateInfo || !pDevice) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     VkLayerDeviceCreateInfo *chain = find_dev_chain_info(pCreateInfo, VK_LAYER_LINK_INFO);
-    if (!chain || !chain->u.pLayerInfo) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!chain || !chain->u.pLayerInfo) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     PFN_vkGetInstanceProcAddr next_gipa = chain->u.pLayerInfo->pfnNextGetInstanceProcAddr;
     PFN_vkGetDeviceProcAddr   next_gdpa = chain->u.pLayerInfo->pfnNextGetDeviceProcAddr;
+    if (!next_gipa || !next_gdpa) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     chain->u.pLayerInfo = chain->u.pLayerInfo->pNext;
-
-    set_first_gipa(next_gipa);
-    set_first_gdpa(next_gdpa);
 
     /* Resolve vkCreateDevice through the instance that owns this physical
      * device. VK_NULL_HANDLE works only on the loader terminator; an
@@ -256,6 +289,9 @@ hami_vkCreateDevice(VkPhysicalDevice physicalDevice,
     PFN_vkCreateDevice next_create =
         (PFN_vkCreateDevice)next_gipa(owner.handle, "vkCreateDevice");
     if (!next_create) return VK_ERROR_INITIALIZATION_FAILED;
+
+    set_first_gipa(next_gipa);
+    set_first_gdpa(next_gdpa);
     VkResult r = next_create(physicalDevice, pCreateInfo, pAllocator, pDevice);
     if (r != VK_SUCCESS) return r;
 
@@ -289,6 +325,9 @@ hami_vkCreateDevice(VkPhysicalDevice physicalDevice,
     for (const VkBaseInStructure *s = (const VkBaseInStructure *)pCreateInfo->pNext; s; s = s->pNext) {
         if (s->sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO) continue;
         const VkDeviceGroupDeviceCreateInfo *g = (const VkDeviceGroupDeviceCreateInfo *)s;
+        if (!g->pPhysicalDevices) {
+            break;
+        }
         int names_creator = 0;
         for (uint32_t i = 0; i < g->physicalDeviceCount; i++) {
             if (g->pPhysicalDevices[i] == physicalDevice) names_creator = 1;
@@ -309,8 +348,13 @@ void hami_vk_release_device_memory(VkDevice device);
 
 static VKAPI_ATTR void VKAPI_CALL
 hami_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator) {
+    if (device == VK_NULL_HANDLE) {
+        return;
+    }
     hami_device_dispatch_t *d = hami_device_lookup(device);
-    if (d) d->DestroyDevice(device, pAllocator);
+    if (d && d->DestroyDevice) {
+        d->DestroyDevice(device, pAllocator);
+    }
     /* The driver has freed everything the device still held; release the
      * charges of allocations the application did not free itself. */
     hami_vk_release_device_memory(device);
@@ -441,6 +485,9 @@ hami_vkEnumerateDeviceLayerProperties(VkPhysicalDevice physicalDevice,
 
 PFN_vkVoidFunction VKAPI_CALL
 hami_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
+    if (!pName) {
+        return NULL;
+    }
     HAMI_TRACE("hami_vkGetInstanceProcAddr instance=%p name=%s", (void *)instance, pName);
     HAMI_HOOK(CreateInstance);
     HAMI_HOOK(DestroyInstance);
@@ -466,7 +513,9 @@ hami_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
     HAMI_HOOK(EnumerateDeviceLayerProperties);
 
     hami_instance_dispatch_t *d = hami_instance_lookup(instance);
-    if (d) return d->next_gipa(instance, pName);
+    if (d) {
+        return d->next_gipa ? d->next_gipa(instance, pName) : NULL;
+    }
     /* A vkCreateInstance in progress on this thread: route callbacks for
      * the not-yet-registered instance through that call's own next_gipa. */
     if (t_pending_next_gipa) return t_pending_next_gipa(instance, pName);
@@ -495,6 +544,9 @@ hami_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
 
 PFN_vkVoidFunction VKAPI_CALL
 hami_vkGetDeviceProcAddr(VkDevice device, const char *pName) {
+    if (!pName) {
+        return NULL;
+    }
     HAMI_HOOK(DestroyDevice);
     HAMI_HOOK(GetDeviceProcAddr);
     HAMI_HOOK(AllocateMemory);
@@ -506,7 +558,9 @@ hami_vkGetDeviceProcAddr(VkDevice device, const char *pName) {
     if (d && d->GetMemoryFdKHR && strcmp(pName, "vkGetMemoryFdKHR") == 0) {
         return (PFN_vkVoidFunction)hami_vkGetMemoryFdKHR;
     }
-    if (d) return d->next_gdpa(device, pName);
+    if (d) {
+        return d->next_gdpa ? d->next_gdpa(device, pName) : NULL;
+    }
     PFN_vkGetDeviceProcAddr first_gdpa =
         __atomic_load_n(&g_first_next_gdpa, __ATOMIC_ACQUIRE);
     if (first_gdpa) {
@@ -527,8 +581,9 @@ HAMI_LAYER_EXPORT VkResult VKAPI_CALL
 vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface *pVersionStruct) {
     HAMI_TRACE("vkNegotiateLoaderLayerInterfaceVersion entered (version=%u)",
                pVersionStruct ? pVersionStruct->loaderLayerInterfaceVersion : 0);
-    if (pVersionStruct->sType != LAYER_NEGOTIATE_INTERFACE_STRUCT) {
-        HAMI_TRACE("vkNegotiate: sType mismatch -> VK_ERROR_INITIALIZATION_FAILED");
+    if (!pVersionStruct ||
+        pVersionStruct->sType != LAYER_NEGOTIATE_INTERFACE_STRUCT) {
+        HAMI_TRACE("vkNegotiate: invalid struct -> VK_ERROR_INITIALIZATION_FAILED");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
