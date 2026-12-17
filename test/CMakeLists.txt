@@ -186,7 +186,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/stream.c)
         endif()
     elseif (TEST_TARGET_NAME STREQUAL "test_device_total_mem"
-            OR TEST_TARGET_NAME STREQUAL "test_primary_context_charge")
+            OR TEST_TARGET_NAME STREQUAL "test_primary_context_charge"
+            OR TEST_TARGET_NAME STREQUAL "test_created_context_charge")
         if (TEST_TARGET_NAME STREQUAL "test_device_total_mem")
             set(HOOK_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/device.c)
         else()
@@ -409,6 +410,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_cuda_null_args"
             OR TEST_TARGET_NAME STREQUAL "test_device_total_mem"
             OR TEST_TARGET_NAME STREQUAL "test_primary_context_charge"
+            OR TEST_TARGET_NAME STREQUAL "test_created_context_charge"
             OR TEST_TARGET_NAME STREQUAL "test_graph_capture_lifecycle"
             OR TEST_TARGET_NAME STREQUAL "test_graph_pool_lifetimes"
             OR TEST_TARGET_NAME STREQUAL "test_graph_submission_accounting"
@@ -656,6 +658,7 @@ add_custom_target(python_test ALL
 
 add_test(NAME device_total_mem COMMAND test_device_total_mem)
 add_test(NAME primary_context_charge COMMAND test_primary_context_charge)
+add_test(NAME created_context_charge COMMAND test_created_context_charge)
 add_test(NAME cuda_memory_compat COMMAND test_cuda_memory_compat)
 set_tests_properties(cuda_memory_compat PROPERTIES
     ENVIRONMENT "LIBCUDA_LOG_LEVEL=4"
