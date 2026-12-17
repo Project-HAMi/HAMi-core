@@ -67,4 +67,10 @@ int hami_device_snapshot(VkDevice dev, hami_device_dispatch_t *out);
 hami_device_dispatch_t *hami_device_register(VkDevice dev, VkPhysicalDevice phys, PFN_vkGetDeviceProcAddr gdpa);
 void hami_device_unregister(VkDevice dev);
 
+#ifdef HAMI_VK_DISPATCH_TESTING
+/* Test hooks compiled only into unit tests. */
+void hami_dispatch_test_set_atfork_hook(int (*hook)(void));
+void hami_dispatch_test_set_lock_hold_hook(void (*hook)(void));
+#endif
+
 #endif  // SRC_VULKAN_DISPATCH_H_

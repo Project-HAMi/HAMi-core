@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
@@ -75,8 +76,23 @@ static fake_handle_t inst_fork = {&fork_table};
 
 static atomic_int g_churn_stop = 0;
 static atomic_int g_churn_cycles = 0;
-static atomic_int g_fork_stop = 0;
-static atomic_int g_fork_spins = 0;
+static atomic_int g_lock_held = 0;
+static atomic_int g_lock_released = 0;
+static int g_atfork_fail_calls = 0;
+
+static int fail_atfork_enomem(void) {
+    g_atfork_fail_calls++;
+    return ENOMEM;
+}
+
+static void hold_lock_for_fork(void) {
+    struct timespec ts = {0, 50 * 1000 * 1000};
+    atomic_store(&g_lock_held, 1);
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+        continue;
+    }
+    atomic_store(&g_lock_released, 1);
+}
 
 static int g_create_calls = 0;
 static uint32_t g_seen_count = 0;
@@ -138,12 +154,9 @@ static void *churn_registry(void *arg) {
 
 static void *contend_snapshot(void *arg) {
     (void)arg;
-    while (!atomic_load(&g_fork_stop)) {
-        hami_instance_dispatch_t snap;
-        CHECK(hami_instance_snapshot((VkInstance)&inst_fork, &snap) == 0,
-              "background snapshot succeeds");
-        atomic_fetch_add(&g_fork_spins, 1);
-    }
+    hami_instance_dispatch_t snap;
+    CHECK(hami_instance_snapshot((VkInstance)&inst_fork, &snap) == 0,
+          "background snapshot succeeds");
     return NULL;
 }
 
@@ -180,6 +193,24 @@ static VkResult create(VkInstance *out) {
 }
 
 int main(void) {
+    /* A failed pthread_atfork() must prevent publishing registry entries and
+     * leave initialization retriable once resources recover. */
+    hami_instance_dispatch_t early_snap;
+    hami_device_dispatch_t early_dev_snap;
+    hami_dispatch_test_set_atfork_hook(fail_atfork_enomem);
+    CHECK(hami_instance_register((VkInstance)&inst, next_gipa) == NULL,
+          "hami_instance_register fails when pthread_atfork fails");
+    CHECK(hami_instance_snapshot((VkInstance)&inst, &early_snap) == -1,
+          "failed atfork leaves instance registry empty");
+    CHECK(hami_device_register(DEV_CHURN, (VkPhysicalDevice)&inst, dummy_gdpa) == NULL,
+          "hami_device_register fails when pthread_atfork fails");
+    CHECK(hami_device_snapshot(DEV_CHURN, &early_dev_snap) == -1,
+          "failed atfork leaves device registry empty");
+    CHECK(g_atfork_fail_calls == 2,
+          "each register attempt retried pthread_atfork after failure");
+    hami_dispatch_test_set_atfork_hook(NULL);
+    printf("ok: failed pthread_atfork rejects registration and stays retriable\n");
+
     /* The extension list cannot be allocated: the layer must fail the
      * call and must not create the instance below it without the
      * extension, since the heap could then not be clamped. */
@@ -338,23 +369,31 @@ int main(void) {
     CHECK(pthread_join(churn_tid, NULL) == 0, "join registry churn thread");
     printf("ok: dispatch snapshots survive concurrent register/unregister churn\n");
 
-    /* fork() while another thread holds/contends on g_lock must not leave
-     * the child deadlocked. */
+    /* Deterministically hold g_lock on a worker thread across fork() so the
+     * prepare handler must wait for release and the child never inherits a
+     * locked mutex. Without fork handlers, the child sees g_lock_released==0
+     * and deadlocks in hami_instance_snapshot. */
     CHECK(hami_instance_register((VkInstance)&inst_fork, next_gipa) != NULL,
           "register instance for fork test");
-    pthread_t fork_tid;
-    CHECK(pthread_create(&fork_tid, NULL, contend_snapshot, NULL) == 0,
-          "start fork contention thread");
-    while (atomic_load(&g_fork_spins) == 0) {
-        sched_yield();
-    }
-    fflush(stdout);
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 2; i++) {
+        atomic_store(&g_lock_held, 0);
+        atomic_store(&g_lock_released, 0);
+        hami_dispatch_test_set_lock_hold_hook(hold_lock_for_fork);
+        pthread_t fork_tid;
+        CHECK(pthread_create(&fork_tid, NULL, contend_snapshot, NULL) == 0,
+              "start fork contention thread");
+        while (!atomic_load(&g_lock_held)) {
+            sched_yield();
+        }
+        fflush(stdout);
         pid_t pid = fork();
         CHECK(pid >= 0, "fork succeeds");
         if (pid == 0) {
+            alarm(2);
+            hami_dispatch_test_set_lock_hold_hook(NULL);
             hami_instance_dispatch_t child_snap;
-            int ok = hami_instance_snapshot((VkInstance)&inst_fork, &child_snap) == 0 &&
+            int ok = atomic_load(&g_lock_released) == 1 &&
+                     hami_instance_snapshot((VkInstance)&inst_fork, &child_snap) == 0 &&
                      child_snap.next_gipa == next_gipa &&
                      child_snap.next == NULL;
             _exit(ok ? 0 : 1);
@@ -367,9 +406,9 @@ int main(void) {
         CHECK(waited == pid, "waitpid returns child");
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
               "child acquires dispatch snapshot after fork without deadlock");
+        CHECK(pthread_join(fork_tid, NULL) == 0, "join fork contention thread");
+        hami_dispatch_test_set_lock_hold_hook(NULL);
     }
-    atomic_store(&g_fork_stop, 1);
-    CHECK(pthread_join(fork_tid, NULL) == 0, "join fork contention thread");
     hami_instance_unregister((VkInstance)&inst_fork);
     printf("ok: dispatch registry stays unlocked and consistent across fork()\n");
     return 0;
