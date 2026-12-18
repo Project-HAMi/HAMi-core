@@ -28,7 +28,9 @@ static int g_max_thread_per_sm[CUDA_DEVICE_MAX_COUNT];
 static volatile int64_t g_cur_cuda_cores[CUDA_DEVICE_MAX_COUNT] = {0};
 static volatile int64_t g_total_cuda_cores[CUDA_DEVICE_MAX_COUNT] = {0};
 extern int pidfound;
-int cuda_to_nvml_map_array[CUDA_DEVICE_MAX_COUNT];
+int cuda_to_nvml_map_array[CUDA_DEVICE_MAX_COUNT] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+_Static_assert(CUDA_DEVICE_MAX_COUNT == 16,
+               "cuda_to_nvml_map_array needs to be updated with new values up to the max limit");
 
 /* Cached at init — these values do not change at runtime */
 static int cached_sm_limit[CUDA_DEVICE_MAX_COUNT] = {0};

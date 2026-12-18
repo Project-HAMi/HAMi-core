@@ -23,8 +23,10 @@ static void check(int condition, const char *message) {
     }
 }
 
+static int visible_devices = 1;
+
 static CUresult device_count(int *count) {
-    *count = 1;
+    *count = visible_devices;
     return CUDA_SUCCESS;
 }
 
@@ -39,7 +41,7 @@ int init_device_info(void) { return 0; }
 int set_host_pid(int pid) {
     saved_pid = pid;
     // Production registration calls setspec, which initializes NVML. Keep
-    // that side effect so the cold test exercises its real mapping reset.
+    // that side effect so the cold test starts NVML after the map is built.
     check(nvmlInit() == NVML_SUCCESS, "registration initializes fixture NVML");
     return 0;
 }
@@ -104,6 +106,8 @@ int main(int argc, char **argv) {
     check(setenv("CUDA_VISIBLE_DEVICES", "2", 1) == 0, "set device mapping");
     if (strcmp(argv[1], "warm") == 0) {
         check(nvmlInit() == NVML_SUCCESS, "warm NVML before CUDA initialization");
+        check(cuda_to_nvml_map(0) == 0, "device 0 maps to itself before CUDA starts");
+        check(cuda_to_nvml_map(1) == 1, "device 1 maps to itself before CUDA starts");
     }
     // Match postInit's ordering, using the production parser and map storage.
     map_cuda_visible_devices();
@@ -119,6 +123,16 @@ int main(int argc, char **argv) {
     check(!sizing_locked, "sizing takes no node lock");
     printf("%s NVML: mapping=%u queried=%u context_size=%zu\n",
            argv[1], cuda_to_nvml_map(0), queried_index, context_size);
+
+    visible_devices = 2;
+    check(setenv("CUDA_VISIBLE_DEVICES", "GPU-a,GPU-b", 1) == 0, "select two UUIDs");
+    map_cuda_visible_devices();
+    check(cuda_to_nvml_map(0) == 0, "first UUID keeps the default mapping");
+    check(cuda_to_nvml_map(1) == 1, "second UUID keeps the default mapping");
+    check(setenv("CUDA_VISIBLE_DEVICES", "GPU-a,3", 1) == 0, "mix a UUID and an index");
+    map_cuda_visible_devices();
+    check(cuda_to_nvml_map(0) == 0, "UUID keeps its own slot");
+    check(cuda_to_nvml_map(1) == 3, "index after a UUID stays in the second slot");
     if (failures != 0) return 1;
     puts("host PID broker mapping tests passed");
     return 0;

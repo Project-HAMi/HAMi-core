@@ -130,7 +130,7 @@ HAMI_EXPORT int hami_core_nvml_to_cuda(unsigned int nvml_index) {
      * enumerate GPUs in different orders, and CUDA_VISIBLE_DEVICES may hold
      * UUIDs or end at an invalid entry, so an index map parsed from it can
      * pick the wrong ordinal. This also never reads the shared
-     * cuda_to_nvml_map_array, which nvml_preInit() resets without a lock.
+     * cuda_to_nvml_map_array.
      * A failed driver query returns -2 (not known yet); -1 is returned only
      * for a device confirmed not visible to CUDA. */
     unsigned int nvml_count = 0;
