@@ -150,8 +150,6 @@ nvmlReturn_t set_task_pid_from_broker(void) {
         LOG_WARN("Primary context size unavailable");
         return NVML_SUCCESS;
     }
-    // The first nvmlInit (including setspec in set_host_pid) resets the map.
-    map_cuda_visible_devices();
     pthread_mutex_lock(&lazy_sizing_lock);
     lazy_sizing_hostpid = hostpid;
     pthread_mutex_unlock(&lazy_sizing_lock);
@@ -362,8 +360,13 @@ int parse_cuda_visible_env() {
                     LOG_ERROR("CUDA_VISIBLE_DEVICES exceeds max count");
                     break;
                 }
-                int tmp = (i==0) ? atoi(s) : atoi(s + i +1);
-                cuda_to_nvml_map_array[count] = tmp; 
+                char *entry = (i == 0) ? s : s + i + 1;
+                char *end;
+                int tmp = (int)strtol(entry, &end, 10);
+                // A UUID is not a number: keep the default for this device.
+                if (end != entry) {
+                    cuda_to_nvml_map_array[count] = tmp;
+                }
                 count++;
             }
         } 
