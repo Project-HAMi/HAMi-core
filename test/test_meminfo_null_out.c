@@ -132,6 +132,20 @@ int main(void) {
     /* With a limit below the card, both are clamped to it. */
     check("limited", TEST_LIMIT, TEST_LIMIT, TEST_LIMIT);
 
+    /* Charge the shared counters without allocating on a GPU. */
+    if (add_gpu_device_memory_usage(getpid(), TEST_DEV, TEST_LIMIT, 2) != 0) {
+        fprintf(stderr, "failed to record usage\n");
+        return 1;
+    }
+    check("partly used", 0, DRV_TOTAL - TEST_LIMIT, DRV_TOTAL);
+    check("at limit", TEST_LIMIT, 0, TEST_LIMIT);
+    if (add_gpu_device_memory_usage(getpid(), TEST_DEV, DRV_TOTAL, 2) != 0) {
+        fprintf(stderr, "failed to record excess usage\n");
+        return 1;
+    }
+    check("over physical total", 0, 0, DRV_TOTAL);
+    check("oversized limit", 2 * DRV_TOTAL, 0, DRV_TOTAL);
+
     unlink(cache_path);
     if (failures != 0) {
         fprintf(stderr, "%d meminfo assertion(s) failed\n", failures);
