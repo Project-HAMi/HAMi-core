@@ -39,6 +39,15 @@ extern size_t context_size;
 /* This is the symbol search function */
 fp_dlsym real_dlsym = NULL;
 
+/* Set while HAMi calls a driver's init. On WSL2, libcuda.so.1 and
+ * libnvidia-ml.so.1 are loaders that look up their own entry points with
+ * dlsym during init; handing them HAMi's hooks made init call itself until
+ * the stack overflowed, so they get the real symbols. */
+static __thread int driver_init_depth;
+
+void driver_init_enter(void) { driver_init_depth++; }
+void driver_init_leave(void) { driver_init_depth--; }
+
 static void initialize_dlsym(void) {
     if (real_dlsym == NULL) {
         const char* glibc_versions[] = {
@@ -90,6 +99,9 @@ void* libvgpu_dlsym_dispatch(void* handle, const char* symbol) {
     initialize_dlsym();
     if (real_dlsym == NULL) {
         return NULL;
+    }
+    if (driver_init_depth > 0) {
+        return real_dlsym(handle, symbol);
     }
     if (symbol[0] == 'c' && symbol[1] == 'u') {
         //Compatible with cuda 12.8+ fix
@@ -1180,7 +1192,9 @@ CUresult cuInit(unsigned int Flags){
     }
     CUresult res;
     pthread_cleanup_push(driver_admission_cleanup, &lease_fd);
+    driver_init_enter();
     res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuInit,Flags);
+    driver_init_leave();
     pthread_cleanup_pop(1);
     if (res != CUDA_SUCCESS){
         LOG_ERROR("cuInit failed:%d",res);

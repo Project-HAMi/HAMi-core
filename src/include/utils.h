@@ -32,6 +32,10 @@ typedef int (*hostpid_probe_fn)(void *ctx, hostpid_probe_t *p);
 int find_own_hostpid(hostpid_probe_fn probe, void *ctx, int max_attempts,
                      unsigned int *hostpid, uint64_t *used);
 
+/* Mark a call into a driver's init; dlsym then returns real symbols. */
+void driver_init_enter(void);
+void driver_init_leave(void);
+
 //Nvml part utils
 int need_cuda_virtualize();
 int get_process_gpu_memory(pid_t hostpid, int cudadev, uint64_t *used);

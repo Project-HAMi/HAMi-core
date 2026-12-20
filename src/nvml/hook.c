@@ -6,6 +6,10 @@
 #include "include/utils.h"
 #include "multiprocess/multiprocess_memory_limit.h"
 
+/* libvgpu.c defines these; the fallbacks serve builds without it. */
+__attribute__((weak)) void driver_init_enter(void) {}
+__attribute__((weak)) void driver_init_leave(void) {}
+
 entry_t nvml_library_entry[] = {
     {.name = "nvmlInit"},
     {.name = "nvmlShutdown"},
@@ -450,7 +454,9 @@ nvmlReturn_t nvmlDeviceGetCount_v2 ( unsigned int* deviceCount ) {
 nvmlReturn_t nvmlInitWithFlags( unsigned int  flags ) {
     LOG_DEBUG("nvmlInitWithFlags")
     pthread_once(&init_virtual_map_pre_flag, (void(*) (void))nvml_preInit);
+    driver_init_enter();
     nvmlReturn_t res =  NVML_OVERRIDE_CALL(nvml_library_entry, nvmlInitWithFlags,flags);
+    driver_init_leave();
 
     if (res == NVML_SUCCESS) {
         pthread_once(&init_virtual_map_post_flag,(void (*)(void))nvml_postInit);
@@ -461,7 +467,9 @@ nvmlReturn_t nvmlInitWithFlags( unsigned int  flags ) {
 nvmlReturn_t nvmlInit(void) {
     LOG_DEBUG("nvmlInit")
     pthread_once(&init_virtual_map_pre_flag,(void (*)(void))nvml_preInit);
+    driver_init_enter();
     nvmlReturn_t res = NVML_OVERRIDE_CALL(nvml_library_entry, nvmlInit_v2);
+    driver_init_leave();
 
     if (res == NVML_SUCCESS) {
         pthread_once(&init_virtual_map_post_flag,(void (*)(void))nvml_postInit);
@@ -472,7 +480,9 @@ nvmlReturn_t nvmlInit(void) {
 nvmlReturn_t nvmlInit_v2(void) {
     LOG_DEBUG("nvmlInit_v2");
     pthread_once(&init_virtual_map_pre_flag,(void (*)(void))nvml_preInit);
+    driver_init_enter();
     nvmlReturn_t res = NVML_OVERRIDE_CALL(nvml_library_entry, nvmlInit_v2);
+    driver_init_leave();
 
     if (res == NVML_SUCCESS) {
         pthread_once(&init_virtual_map_post_flag,(void (*)(void))nvml_postInit);
