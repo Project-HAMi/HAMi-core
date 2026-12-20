@@ -1,3 +1,4 @@
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -7,7 +8,23 @@
  */
 int g_log_level = 2;
 
-FILE *fp1 = NULL;
+#ifdef FILEDEBUG
+#ifndef HAMI_LOG_PATH
+#define HAMI_LOG_PATH "/tmp/vgpulog"
+#endif
+
+static FILE *log_file;
+
+static void open_log_file(void) {
+    log_file = fopen(HAMI_LOG_PATH, "a");
+}
+
+FILE *hami_log_stream(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, open_log_file);
+    return log_file != NULL ? log_file : stderr;
+}
+#endif
 
 void log_utils_init(void) {
     const char *env = getenv("LIBCUDA_LOG_LEVEL");

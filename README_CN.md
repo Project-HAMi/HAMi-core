@@ -83,11 +83,11 @@ export CUDA_DEVICE_SM_LIMIT=50
 mkdir /tmp/vgpulock/
 ```
 
-限制值保存在共享缓存文件中。如果修改了 `CUDA_DEVICE_MEMORY_LIMIT` 或 `CUDA_DEVICE_SM_LIMIT`，请在下次运行前删除该文件：
+首个创建共享缓存的进程会写入显存和 SM 限制，后续进程沿用这些值。修改限制后，或从已缓存无效 SM 覆盖值的版本升级时，请重建缓存。例如，若缓存中保存了 `CUDA_DEVICE_SM_LIMIT_0=150%`，即使设置了 `CUDA_DEVICE_SM_LIMIT=50`，GPU 0 仍可能不受限制。
 
-```bash
-rm /tmp/cudevshr.cache
-```
+1. 停止**所有使用该缓存的进程**。若仍有进程映射该文件就将其删除，用量统计可能分散到两个文件中。
+2. 先检查 `/overrideEnv` 中的 `CUDA_DEVICE_MEMORY_SHARED_CACHE`。该文件中的设置优先于进程环境变量。若两处均未设置路径，本地运行通常使用 `/tmp/cudevshr.cache`，Pod 可能使用每个容器单独的 `usage.cache`。仅删除受影响工作负载的缓存。
+3. 使用更新后的库和配置重启工作负载。首个进程会创建新缓存。在上例中，GPU 0 将沿用 50% 的限制。
 
 ## 配置项
 

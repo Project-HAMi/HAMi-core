@@ -501,6 +501,24 @@ set_tests_properties(limit_env_parsing PROPERTIES TIMEOUT 20)
 add_test(NAME override_env
     COMMAND test_override_env)
 set_tests_properties(override_env PROPERTIES TIMEOUT 20)
+
+# Opening a directory for append fails even as root. Invalid overrides must
+# still fall back to the global SM limit in FILEDEBUG builds.
+add_executable(test_override_env_filedebug
+    test_override_env.c
+    ../src/multiprocess/multiprocess_memory_limit.c
+    ../src/log_utils.c)
+target_compile_definitions(test_override_env_filedebug PRIVATE
+    _GNU_SOURCE FILEDEBUG
+    HAMI_LOG_PATH=\"${CMAKE_CURRENT_BINARY_DIR}\"
+    ENV_OVERRIDE_FILE=\"${CMAKE_CURRENT_BINARY_DIR}/override_env_filedebug.test\")
+target_compile_options(test_override_env_filedebug PRIVATE
+    -ffunction-sections -fdata-sections ${TEST_COMPILE_FLAGS})
+target_link_options(test_override_env_filedebug PRIVATE -Wl,--no-export-dynamic,--gc-sections)
+target_link_libraries(test_override_env_filedebug -lpthread)
+add_test(NAME override_env_filedebug COMMAND test_override_env_filedebug)
+set_tests_properties(override_env_filedebug PROPERTIES TIMEOUT 20)
+
 # libnvoptix passes free=NULL and the hook used to dereference it (issue #333).
 add_test(NAME meminfo_null_out
     COMMAND test_meminfo_null_out)
