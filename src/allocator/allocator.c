@@ -66,6 +66,7 @@ int oom_check(const int dev, size_t addon) {
         if (trim_mask != 0) graph_reclaim(trim_mask);
         ret = oom_check_impl(dev, addon, 0);
     }
+    if (ret) count_memory_refusal(dev);
     return ret;
 }
 
@@ -104,6 +105,7 @@ int reserve_device_memory(CUdevice dev, size_t size) {
         if (trim_mask != 0) graph_reclaim(trim_mask);
         ret = reserve_device_memory_impl(dev, size);
     }
+    if (ret != CUDA_SUCCESS) count_memory_refusal(dev);
     return ret;
 }
 
@@ -142,7 +144,9 @@ static void release_typed_memory(CUdevice dev, size_t size, int type) {
 }
 
 CUresult reserve_module_memory(CUdevice dev, size_t size) {
-    return reserve_typed_memory(dev, size, 1);
+    CUresult ret = reserve_typed_memory(dev, size, 1);
+    if (ret != CUDA_SUCCESS) count_memory_refusal(dev);
+    return ret;
 }
 
 void release_module_memory(CUdevice dev, size_t size) {
@@ -1213,6 +1217,7 @@ static int graph_rebalance(int check) {
         if (want > have) {
             if (check) {
                 if (reserve_device_memory_impl(dev, want - have) != 0) {
+                    count_memory_refusal(dev);
                     ret = CUDA_ERROR_OUT_OF_MEMORY;
                     continue;
                 }

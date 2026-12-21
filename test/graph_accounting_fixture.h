@@ -93,6 +93,7 @@ unsigned int cuda_to_nvml_map(unsigned int dev) { return dev; }
 uint64_t get_current_device_memory_limit(const int dev) { REQUIRE(dev == 0); return 1024 * MIB; }
 size_t get_gpu_memory_usage(const int dev) { REQUIRE(dev == 0); return used; }
 int clear_proc_slot_nolock(int force) { (void)force; return 0; }
+void count_memory_refusal(int dev) { (void)dev; }
 int add_gpu_device_memory_usage(int32_t pid, int dev, size_t bytes, int type) {
     (void)pid; (void)type; REQUIRE(dev == 0); used += bytes; return 0;
 }

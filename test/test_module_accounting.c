@@ -11,9 +11,11 @@
  * - Cancelled stream/context sync still completes post-sync bookkeeping
  * - cuCtxSetLimit stack reservations: charge, refund, over-quota rollback
  */
+#include <fcntl.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +27,8 @@
 #include "allocator/allocator.h"
 #include "include/hostpid_broker.h"
 #include "include/libcuda_hook.h"
+#include "include/nvml_prefix.h"
+#include <nvml.h>  // NOLINT(build/include_order)
 #include "include/libvgpu.h"
 #include "include/utils.h"
 #include "multiprocess/multiprocess_memory_limit.h"
@@ -43,6 +47,26 @@ void allocator_init(void);
     } while (0)
 
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
+
+/* The refusal counter looks the GPU up by UUID; fail the lookup so it
+ * uses cuda_to_nvml_map(). */
+CUresult cuDeviceGet(CUdevice *device, int ordinal) {
+    (void)device; (void)ordinal;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+CUresult cuDeviceGetUuid(CUuuid *uuid, CUdevice dev) {
+    (void)uuid; (void)dev;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+nvmlReturn_t nvmlDeviceGetHandleByUUID(const char *uuid, nvmlDevice_t *device) {
+    (void)uuid; (void)device;
+    return NVML_ERROR_NOT_SUPPORTED;
+}
+nvmlReturn_t nvmlDeviceGetIndex(nvmlDevice_t device, unsigned int *index) {
+    (void)device; (void)index;
+    return NVML_ERROR_NOT_SUPPORTED;
+}
+
 
 void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
     (void)stream;
@@ -80,6 +104,22 @@ void driver_admission_cleanup(void *lease_fd) {
 
 unsigned int cuda_to_nvml_map(unsigned int cudadev) {
     return cudadev;
+}
+
+static const char *g_cache_path;
+
+/* Allocations refused by the memory limit on a device, read from the cache. */
+static uint64_t limit_refusals(int dev) {
+    uint64_t value = UINT64_MAX;
+    int fd = open(g_cache_path, O_RDONLY);
+
+    if (fd >= 0) {
+        off_t off = (off_t)(offsetof(shared_region_t, limit_refusals) + dev * sizeof(uint64_t));
+        if (pread(fd, &value, sizeof(value), off) != (ssize_t)sizeof(value))
+            value = UINT64_MAX;
+        close(fd);
+    }
+    return value;
 }
 
 typedef struct {
@@ -1794,8 +1834,10 @@ static int test_ctx_set_limit_charge(void) {
     REQUIRE(current_context_size() == base_ctx + 32 * MIB);
 
     uint64_t nvml_before = fake_nvml_used;
+    uint64_t refusals = limit_refusals(TEST_DEV);
     REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 1024 * 1024) ==
             CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(limit_refusals(TEST_DEV) == refusals + 1);
     REQUIRE(fake_stack_limit == 32 * 1024);
     REQUIRE(fake_nvml_used == nvml_before);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 32 * MIB);
@@ -1857,7 +1899,9 @@ static int test_ctx_set_limit_charge(void) {
     /* Over quota and the old limit cannot be restored: the raise stays, so
      * the call succeeds and the raise is charged over quota. */
     fake_refused_stack_limit = 32 * 1024;
+    refusals = limit_refusals(TEST_DEV);
     REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 1024 * 1024) == CUDA_SUCCESS);
+    REQUIRE(limit_refusals(TEST_DEV) == refusals);
     REQUIRE(fake_stack_limit == 1024 * 1024);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 1072 * MIB);
     fake_refused_stack_limit = 0;
@@ -2364,6 +2408,9 @@ int main(void) {
     snprintf(cache_path, sizeof(cache_path),
              "/tmp/test_module_accounting_%d.cache", (int)getpid());
     setenv("CUDA_DEVICE_MEMORY_SHARED_CACHE", cache_path, 1);
+    g_cache_path = cache_path;
+    /* The refusal checks use the map, which an inherited UUID list disables. */
+    unsetenv("CUDA_VISIBLE_DEVICES");
 
     init_stub_table();
     allocator_init();

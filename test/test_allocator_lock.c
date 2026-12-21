@@ -70,6 +70,10 @@ int clear_proc_slot_nolock(int do_clear) {
     return 0;
 }
 
+void count_memory_refusal(int cudadev) {
+    (void)cudadev;
+}
+
 CUresult cuMemoryAllocate(CUdeviceptr *dptr, size_t bytesize, void *data) {
     (void)bytesize;
     (void)data;

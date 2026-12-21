@@ -47,6 +47,7 @@ unsigned int cuda_to_nvml_map(unsigned int cudadev) { return cudadev; }
 void lock_shrreg(void) {}
 void unlock_shrreg(void) {}
 int clear_proc_slot_nolock(int do_clear) { (void)do_clear; return 0; }
+void count_memory_refusal(int cudadev) { (void)cudadev; }
 CUresult cuMemoryAllocate(CUdeviceptr *dptr, size_t bytesize, void *data) {
     (void)bytesize; (void)data;
     *dptr = 0x1000;

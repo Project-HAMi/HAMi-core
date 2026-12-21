@@ -222,6 +222,9 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
             if (admit_res != CUDA_SUCCESS) {
                 if (restore_limit(limit, have_old, old_value)) {
                     res = admit_res;
+                    /* Counted only here: when the old limit cannot be
+                     * restored, the raise is charged and the call succeeds. */
+                    count_memory_refusal(scope->dev);
                 } else {
                     LOG_WARN("limit %d stays raised; charging it over quota", (int)limit);
                     module_adjust_limit_reserve(scope->ctx, scope->ctx_id,
