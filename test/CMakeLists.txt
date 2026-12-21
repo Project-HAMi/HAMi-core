@@ -353,6 +353,18 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             -ffunction-sections -fdata-sections)
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
             LINK_FLAGS "-Wl,--gc-sections,--wrap=dlopen,--wrap=dlclose")
+    elseif (TEST_TARGET_NAME STREQUAL "test_library_loader_null")
+        add_executable(${TEST_TARGET_NAME}
+            ${TEST_SCRIPT}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/hook.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src/nvml/hook.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
+        target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
+            _GNU_SOURCE)
+        target_compile_options(${TEST_TARGET_NAME} PRIVATE
+            -ffunction-sections -fdata-sections)
+        set_target_properties(${TEST_TARGET_NAME} PROPERTIES
+            LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections,--wrap=dlopen,--wrap=dlclose")
     elseif (TEST_TARGET_NAME STREQUAL "test_rate_limiter_recent_kernel")
         # Includes the watcher source to reach its static limit state and
         # stubs the driver and shared region, so it needs no GPU.
@@ -424,7 +436,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_mapping"
             OR TEST_TARGET_NAME STREQUAL "test_driver_admission_cancel")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -lpthread -ldl)
-    elseif (TEST_TARGET_NAME STREQUAL "test_cuda_version_map")
+    elseif (TEST_TARGET_NAME STREQUAL "test_cuda_version_map"
+            OR TEST_TARGET_NAME STREQUAL "test_library_loader_null")
         target_link_libraries(${TEST_TARGET_NAME} -lpthread -ldl)
     elseif (TEST_TARGET_NAME STREQUAL "bench_cuda_symbol_lookup")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -ldl -lcuda)
@@ -607,6 +620,9 @@ set_tests_properties(utilization_nvml_index PROPERTIES TIMEOUT 10)
 add_test(NAME cuda_version_map
     COMMAND test_cuda_version_map)
 set_tests_properties(cuda_version_map PROPERTIES TIMEOUT 10)
+add_test(NAME library_loader_null
+    COMMAND test_library_loader_null)
+set_tests_properties(library_loader_null PROPERTIES TIMEOUT 10)
 # rate_limiter must publish recent_kernel even with the utilization switch
 # off, or vGPUmonitor can never switch it back on (issue #350).
 add_test(NAME rate_limiter_recent_kernel

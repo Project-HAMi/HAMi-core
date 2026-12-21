@@ -271,14 +271,17 @@ void load_nvml_libraries() {
     char driver_filename[FILENAME_MAX];
 
     if (real_dlsym == NULL) {
-        real_dlsym = dlvsym(RTLD_NEXT,"dlsym","GLIBC_2.2.5");
+        real_dlsym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
         if (real_dlsym == NULL) {
             void *libc_handle = dlopen("libc.so.6", RTLD_LAZY);
             if (libc_handle) {
                 real_dlsym = dlsym(libc_handle, "dlsym");
+                dlclose(libc_handle);
             }
-            if (real_dlsym == NULL)
+            if (real_dlsym == NULL) {
                 LOG_ERROR("real dlsym not found");
+                return;
+            }
         }
     }
     snprintf(driver_filename, FILENAME_MAX - 1, "%s", "libnvidia-ml.so.1");
@@ -286,11 +289,12 @@ void load_nvml_libraries() {
 
     table = dlopen(driver_filename, RTLD_NOW | RTLD_NODELETE);
     if (!table) {
-        LOG_WARN("can't find library %s", driver_filename);  
+        LOG_WARN("can't find library %s", driver_filename);
+        return;
     }
     int i;
     for (i = 0; i < NVML_ENTRY_END; i++) {
-        LOG_DEBUG("loading %s:%d",nvml_library_entry[i].name,i);
+        LOG_DEBUG("loading %s:%d", nvml_library_entry[i].name, i);
         nvml_library_entry[i].fn_ptr = real_dlsym(table, nvml_library_entry[i].name);
         if (!nvml_library_entry[i].fn_ptr) {
             LOG_INFO("can't find function %s in %s", nvml_library_entry[i].name,
