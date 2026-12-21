@@ -140,7 +140,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections,--wrap=hostpid_broker_acquire_driver_admission_trusted")
     elseif (TEST_TARGET_NAME STREQUAL "test_cuda_memory_compat"
             OR TEST_TARGET_NAME STREQUAL "test_cuda_null_args"
-            OR TEST_TARGET_NAME STREQUAL "test_cuda_ptsz_wrappers")
+            OR TEST_TARGET_NAME STREQUAL "test_cuda_ptsz_wrappers"
+            OR TEST_TARGET_NAME STREQUAL "test_mem_create_device")
         add_executable(${TEST_TARGET_NAME}
             ${TEST_SCRIPT}
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/memory.c
@@ -149,7 +150,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             target_sources(${TEST_TARGET_NAME} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/graph.c
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/stream.c)
-        elseif (TEST_TARGET_NAME STREQUAL "test_cuda_memory_compat")
+        elseif (TEST_TARGET_NAME STREQUAL "test_cuda_memory_compat"
+                OR TEST_TARGET_NAME STREQUAL "test_mem_create_device")
             target_sources(${TEST_TARGET_NAME} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/allocator/allocator.c)
         endif()
@@ -407,6 +409,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_rate_limiter_recent_kernel"
             OR TEST_TARGET_NAME STREQUAL "test_cuda_memory_compat"
             OR TEST_TARGET_NAME STREQUAL "test_cuda_null_args"
+            OR TEST_TARGET_NAME STREQUAL "test_mem_create_device"
             OR TEST_TARGET_NAME STREQUAL "test_device_total_mem"
             OR TEST_TARGET_NAME STREQUAL "test_primary_context_charge"
             OR TEST_TARGET_NAME STREQUAL "test_graph_capture_lifecycle"
@@ -713,6 +716,9 @@ set_tests_properties(cuda_ptsz_wrappers PROPERTIES TIMEOUT 10)
 
 add_test(NAME cuda_null_args COMMAND test_cuda_null_args)
 set_tests_properties(cuda_null_args PROPERTIES TIMEOUT 10)
+
+add_test(NAME mem_create_device COMMAND test_mem_create_device)
+set_tests_properties(mem_create_device PROPERTIES TIMEOUT 10)
 
 add_test(NAME module_accounting COMMAND test_module_accounting)
 set_tests_properties(module_accounting PROPERTIES TIMEOUT 10)
