@@ -22,6 +22,8 @@ typedef struct {
     int kernel_used;
     /* The launch context was pushed for the accounting and must be popped. */
     int ctx_pushed;
+    /* An eager library load, placed in every context of the device. */
+    int every_context;
 } module_load_scope_t;
 
 static void module_load_scope_cleanup(void *arg) {
@@ -133,8 +135,11 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
     if (size > 0 && rollback == NULL) {
         module_charge_resident((CUmodule)handle, scope->ctx, scope->ctx_id, scope->dev, size);
     } else if (size > 0) {
-        CUresult admit_res = module_admit_loaded((CUmodule)handle, scope->ctx,
-                                                 scope->ctx_id, scope->dev, size);
+        CUresult admit_res = scope->every_context
+            ? module_admit_library_load((CUmodule)handle, scope->ctx, scope->ctx_id,
+                                        scope->dev, size)
+            : module_admit_loaded((CUmodule)handle, scope->ctx, scope->ctx_id,
+                                  scope->dev, size);
         if (admit_res != CUDA_SUCCESS) {
             CUresult unload_res = rollback(handle);
             if (unload_res != CUDA_SUCCESS) {
@@ -264,9 +269,20 @@ static CUresult unload_library_native(void *handle) {
     return CUDA_OVERRIDE_CALL(cuda_library_entry, cuLibraryUnload, (CUlibrary)handle);
 }
 
+/* With eager loading a library is placed in every context at once; with
+ * lazy loading only in the context where a kernel is first used. */
+static int eager_loading(void) {
+    CUmoduleLoadingMode mode;
+    return CUDA_FIND_ENTRY(cuda_library_entry, cuModuleGetLoadingMode) != NULL &&
+           CUDA_OVERRIDE_CALL(cuda_library_entry, cuModuleGetLoadingMode, &mode) ==
+               CUDA_SUCCESS &&
+           mode == CU_MODULE_EAGER_LOADING;
+}
+
 static CUresult finish_library_load(module_load_scope_t *scope,
                                     CUlibrary *library, CUresult res) {
     void *handle = (res == CUDA_SUCCESS && library != NULL) ? (void *)*library : NULL;
+    scope->every_context = eager_loading();
     CUresult out = finish_code_load(scope, handle, res, unload_library_native);
     if (res == CUDA_SUCCESS && out != CUDA_SUCCESS && library != NULL) {
         *library = NULL;

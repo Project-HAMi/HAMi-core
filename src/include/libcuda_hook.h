@@ -217,6 +217,7 @@ typedef enum {
     CUDA_OVERRIDE_ENUM(cuLibraryGetKernel),
     CUDA_OVERRIDE_ENUM(cuLibraryEnumerateKernels),
     CUDA_OVERRIDE_ENUM(cuKernelGetFunction),
+    CUDA_OVERRIDE_ENUM(cuModuleGetLoadingMode),
     CUDA_OVERRIDE_ENUM(cuLinkAddData_v2),
     CUDA_OVERRIDE_ENUM(cuLinkCreate_v2),
     CUDA_OVERRIDE_ENUM(cuLinkAddFile_v2),

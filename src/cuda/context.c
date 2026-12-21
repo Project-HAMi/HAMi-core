@@ -239,6 +239,9 @@ CUresult cuCtxCreate_v2 ( CUcontext* pctx, unsigned int  flags, CUdevice dev ){
     pthread_mutex_t *legacy = legacy_context_lock();
     LOG_DEBUG("into cuCtxCreate pctx=%p flags=%d dev=%d", pctx, flags, dev);
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v2,pctx,flags,dev);
+    if (res == CUDA_SUCCESS && pctx != NULL) {
+        module_context_created(*pctx, dev);
+    }
     if (legacy != NULL) pthread_mutex_unlock(legacy);
     return res;
 }
@@ -251,6 +254,9 @@ CUresult cuCtxCreate_v3 ( CUcontext* pctx, CUexecAffinityParam* paramsArray, int
     LOG_DEBUG("into cuCtxCreate_v3 pctx=%p paramsArray=%p numParams=%d flags=%d dev=%d",
               pctx, paramsArray, numParams, flags, dev);
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v3,pctx,paramsArray,numParams,flags,dev);
+    if (res == CUDA_SUCCESS && pctx != NULL) {
+        module_context_created(*pctx, dev);
+    }
     if (legacy != NULL) pthread_mutex_unlock(legacy);
     return res;
 }
@@ -289,6 +295,9 @@ CUresult cuCtxCreate_v4(CUcontext* pctx, CUctxCreateParams* ctxCreateParams, uns
     pthread_mutex_t *legacy = legacy_context_lock();
     LOG_DEBUG("into cuCtxCreate_v4 pctx=%p ctxCreateParams=%p flags=%d dev=%d", pctx, ctxCreateParams, flags, dev);
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxCreate_v4, pctx, ctxCreateParams, flags, dev);
+    if (res == CUDA_SUCCESS && pctx != NULL) {
+        module_context_created(*pctx, dev);
+    }
     if (legacy != NULL) pthread_mutex_unlock(legacy);
     return res;
 }
