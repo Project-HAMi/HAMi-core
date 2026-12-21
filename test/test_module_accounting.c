@@ -48,7 +48,7 @@ void rate_limiter(int64_t grids, int64_t blocks) {
     (void)blocks;
 }
 
-static int ensure_hostpid_calls;
+static _Atomic int ensure_hostpid_calls;
 
 void ensure_hostpid(void) {
     ensure_hostpid_calls++;
@@ -633,11 +633,41 @@ static CUresult stub_primary_ctx_reset(CUdevice dev) {
     return CUDA_SUCCESS;
 }
 
+/* A stream created in another context, for launches that must run there. */
+#define OTHER_CTX_STREAM ((CUstream)(uintptr_t)0x6000)
+static CUcontext other_stream_ctx;
+static CUcontext pushed_ctx[8];
+static int pushed_depth;
+
+static CUcontext stream_ctx(CUstream stream) {
+    return stream == OTHER_CTX_STREAM ? other_stream_ctx : current_ctx;
+}
+
 static CUresult stub_stream_get_ctx(CUstream stream, CUcontext *pctx) {
     if (stream == (CUstream)(uintptr_t)0x3) {
         maybe_wait_on_shrreg();
     }
-    *pctx = current_ctx;
+    *pctx = stream_ctx(stream);
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_ctx_push(CUcontext ctx) {
+    if (ctx == NULL || pushed_depth == (int)(sizeof(pushed_ctx) / sizeof(pushed_ctx[0]))) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    pushed_ctx[pushed_depth++] = current_ctx;
+    current_ctx = ctx;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_ctx_pop(CUcontext *pctx) {
+    if (pushed_depth == 0) {
+        return CUDA_ERROR_INVALID_CONTEXT;
+    }
+    if (pctx != NULL) {
+        *pctx = current_ctx;
+    }
+    current_ctx = pushed_ctx[--pushed_depth];
     return CUDA_SUCCESS;
 }
 
@@ -943,7 +973,7 @@ static uintptr_t next_lib_handle = 0x70000;
 static size_t lib_load_size;
 static size_t lib_first_use_size;
 static int lib_unload_calls;
-static int launch_calls;
+static _Atomic int launch_calls;
 static int kernel_get_function_calls;
 static CUresult next_launch_result = CUDA_SUCCESS;
 static int first_use_sleep_us;
@@ -1017,20 +1047,45 @@ static CUresult stub_library_get_kernel(CUkernel *kernel, CUlibrary library, con
     return CUDA_SUCCESS;
 }
 
-/* Lazy loading: the first use of a kernel in the current context places it. */
-static void fake_first_use(uintptr_t kernel) {
-    if (current_ctx == NULL || lib_first_use_size == 0) {
+#if CUDA_VERSION >= 12040
+static CUresult stub_library_enumerate_kernels(CUkernel *kernels, unsigned int n,
+                                               CUlibrary library) {
+    if (fake_library((uintptr_t)library) == NULL || n != 1) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    kernels[0] = KERNEL_OF((uintptr_t)library);
+    return CUDA_SUCCESS;
+}
+#endif
+
+/* The live library kernel behind handle, which may be the kernel itself or
+ * the function cuKernelGetFunction returned for it; 0 for anything else. */
+static uintptr_t fake_live_kernel(uintptr_t handle) {
+    for (size_t i = 0; i < sizeof(fake_libraries) / sizeof(fake_libraries[0]); i++) {
+        uintptr_t kernel = (uintptr_t)KERNEL_OF(fake_libraries[i].handle);
+        if (fake_libraries[i].live &&
+            (handle == kernel || handle == (uintptr_t)FUNCTION_OF(kernel))) {
+            return kernel;
+        }
+    }
+    return 0;
+}
+
+/* Lazy loading: the first use of a kernel in a context places it there. */
+static void fake_first_use(uintptr_t handle, CUcontext ctx) {
+    uintptr_t kernel = fake_live_kernel(handle);
+    if (ctx == NULL || kernel == 0 || lib_first_use_size == 0) {
         return;
     }
     for (size_t i = 0; i < sizeof(fake_kernel_places) / sizeof(fake_kernel_places[0]); i++) {
         if (fake_kernel_places[i].live && fake_kernel_places[i].kernel == kernel &&
-            fake_kernel_places[i].ctx == current_ctx) {
+            fake_kernel_places[i].ctx == ctx) {
             return;
         }
     }
     for (size_t i = 0; i < sizeof(fake_kernel_places) / sizeof(fake_kernel_places[0]); i++) {
         if (!fake_kernel_places[i].live) {
-            fake_kernel_places[i] = (fake_kernel_place_t){kernel, current_ctx, lib_first_use_size, 1};
+            fake_kernel_places[i] = (fake_kernel_place_t){kernel, ctx, lib_first_use_size, 1};
             fake_nvml_used += lib_first_use_size;
             if (first_use_sleep_us > 0) {
                 usleep((useconds_t)first_use_sleep_us);
@@ -1051,7 +1106,7 @@ static void fake_context_gone(CUcontext ctx) {
 
 static CUresult stub_kernel_get_function(CUfunction *func, CUkernel kernel) {
     kernel_get_function_calls++;
-    fake_first_use((uintptr_t)kernel);
+    fake_first_use((uintptr_t)kernel, current_ctx);
     *func = FUNCTION_OF(kernel);
     return CUDA_SUCCESS;
 }
@@ -1061,20 +1116,20 @@ static CUresult stub_launch_kernel(CUfunction f, unsigned int gx, unsigned int g
                                    unsigned int bz, unsigned int shared, CUstream stream,
                                    void **params, void **extra) {
     (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
-    (void)shared; (void)stream; (void)params; (void)extra;
+    (void)shared; (void)params; (void)extra;
     launch_calls++;
     if (next_launch_result != CUDA_SUCCESS) {
         return next_launch_result;
     }
-    fake_first_use((uintptr_t)f);
+    fake_first_use((uintptr_t)f, stream_ctx(stream));
     return CUDA_SUCCESS;
 }
 
 static CUresult stub_launch_kernel_ex(const CUlaunchConfig *config, CUfunction f,
                                       void **params, void **extra) {
-    (void)config; (void)params; (void)extra;
+    (void)params; (void)extra;
     launch_calls++;
-    fake_first_use((uintptr_t)f);
+    fake_first_use((uintptr_t)f, stream_ctx(config->hStream));
     return CUDA_SUCCESS;
 }
 
@@ -1083,9 +1138,9 @@ static CUresult stub_launch_cooperative(CUfunction f, unsigned int gx, unsigned 
                                         unsigned int bz, unsigned int shared, CUstream stream,
                                         void **params) {
     (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
-    (void)shared; (void)stream; (void)params;
+    (void)shared; (void)params;
     launch_calls++;
-    fake_first_use((uintptr_t)f);
+    fake_first_use((uintptr_t)f, stream_ctx(stream));
     return CUDA_SUCCESS;
 }
 #endif
@@ -1128,6 +1183,8 @@ static void init_stub_table(void) {
         (void *)stub_primary_ctx_reset;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuStreamGetCtx)].fn_ptr =
         (void *)stub_stream_get_ctx;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxPushCurrent_v2)].fn_ptr = (void *)stub_ctx_push;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxPopCurrent_v2)].fn_ptr = (void *)stub_ctx_pop;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuStreamSynchronize)].fn_ptr =
         (void *)stub_stream_synchronize;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxSynchronize)].fn_ptr =
@@ -1203,6 +1260,10 @@ static void init_stub_table(void) {
         (void *)stub_launch_kernel_ex;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLaunchCooperativeKernel)].fn_ptr =
         (void *)stub_launch_cooperative;
+#if CUDA_VERSION >= 12040
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLibraryEnumerateKernels)].fn_ptr =
+        (void *)stub_library_enumerate_kernels;
+#endif
 #endif
 }
 
@@ -2003,8 +2064,10 @@ static int test_l5_kernel_get_function(void) {
     REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
     REQUIRE(nvml_sample_calls == samples);
     REQUIRE(library_charge() == 128 * MIB);
+    REQUIRE(fake_nvml_used == 128 * MIB);
     REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    REQUIRE(fake_nvml_used == 0);
     return 0;
 }
 
@@ -2174,6 +2237,71 @@ static int test_l10_eager_then_launch_no_double_charge(void) {
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
     return 0;
 }
+
+/* L12: a CUkernel launched on a stream runs in the stream's context, so its
+ * first use there is charged to that context even when another context, or
+ * none, is current. */
+static int test_l12_launch_uses_stream_context(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    CUcontext ctx_a = (CUcontext)(uintptr_t)0x100;
+    CUcontext ctx_b = (CUcontext)(uintptr_t)0x200;
+    current_ctx = ctx_a;
+    other_stream_ctx = ctx_b;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 64 * MIB;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 64 * MIB);
+
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, OTHER_CTX_STREAM, NULL, NULL) ==
+            CUDA_SUCCESS);
+    REQUIRE(library_charge() == 128 * MIB);
+    REQUIRE(fake_nvml_used == 128 * MIB);
+    REQUIRE(current_ctx == ctx_a && pushed_depth == 0);
+    int samples = nvml_sample_calls;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, OTHER_CTX_STREAM, NULL, NULL) ==
+            CUDA_SUCCESS);
+    REQUIRE(nvml_sample_calls == samples);
+
+    /* With no current context the stream still names one. */
+    REQUIRE(cuCtxDestroy_v2(ctx_b) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 64 * MIB);
+    current_ctx = NULL;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, OTHER_CTX_STREAM, NULL, NULL) ==
+            CUDA_SUCCESS);
+    REQUIRE(library_charge() == 128 * MIB);
+    REQUIRE(current_ctx == NULL && pushed_depth == 0);
+
+    current_ctx = ctx_a;
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    REQUIRE(fake_nvml_used == 0);
+    return 0;
+}
+
+#if CUDA_VERSION >= 12040
+/* L13: kernels found with cuLibraryEnumerateKernels are accounted like those
+ * from cuLibraryGetKernel. */
+static int test_l13_enumerated_kernels(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryEnumerateKernels(&k, 1, lib) == CUDA_SUCCESS);
+    lib_first_use_size = 64 * MIB;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 64 * MIB);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    REQUIRE(fake_nvml_used == 0);
+    return 0;
+}
+#endif
 
 /* L11: a load with no current context (a runtime loading before its context
  * exists) has nothing to sample and charges nothing here.  It must not start
@@ -2542,6 +2670,11 @@ static int run_tests(void) {
                                      "l10_eager_then_launch_no_double_charge");
     extra_fails += run_isolated_case(test_l11_load_without_context,
                                      "l11_load_without_context");
+    extra_fails += run_isolated_case(test_l12_launch_uses_stream_context,
+                                     "l12_launch_uses_stream_context");
+#if CUDA_VERSION >= 12040
+    extra_fails += run_isolated_case(test_l13_enumerated_kernels, "l13_enumerated_kernels");
+#endif
 #endif
     REQUIRE(extra_fails == 0);
 

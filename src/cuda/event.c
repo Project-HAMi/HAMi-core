@@ -20,6 +20,8 @@ typedef struct {
     const void *kernel;
     const void *library;
     int kernel_used;
+    /* The launch context was pushed for the accounting and must be popped. */
+    int ctx_pushed;
 } module_load_scope_t;
 
 static void module_load_scope_cleanup(void *arg) {
@@ -31,6 +33,11 @@ static void module_load_scope_cleanup(void *arg) {
     if (scope->locked) {
         module_load_unlock();
         scope->locked = 0;
+    }
+    if (scope->ctx_pushed) {
+        CUcontext popped;
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxPopCurrent_v2, &popped);
+        scope->ctx_pushed = 0;
     }
 }
 
@@ -65,8 +72,10 @@ static void begin_module_load(module_load_scope_t *scope) {
     static int pre_load_failed[CUDA_DEVICE_MAX_COUNT];
 
     const void *kernel = scope->kernel;
+    int ctx_pushed = scope->ctx_pushed;
     memset(scope, 0, sizeof(*scope));
     scope->kernel = kernel;
+    scope->ctx_pushed = ctx_pushed;
     scope->dev = -1;
     ENSURE_RUNNING();
     module_load_lock();
@@ -335,6 +344,19 @@ CUresult cuLibraryGetKernel(CUkernel *pKernel, CUlibrary library, const char *na
     return res;
 }
 
+#if CUDA_VERSION >= 12040
+CUresult cuLibraryEnumerateKernels(CUkernel *kernels, unsigned int numKernels, CUlibrary lib) {
+    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuLibraryEnumerateKernels,
+                                      kernels, numKernels, lib);
+    if (res == CUDA_SUCCESS && kernels != NULL) {
+        for (unsigned int i = 0; i < numKernels; i++) {
+            module_kernel_register(kernels[i], lib);
+        }
+    }
+    return res;
+}
+#endif
+
 typedef struct {
     CUfunction *pFunc;
     CUkernel kernel;
@@ -347,7 +369,7 @@ static CUresult kernel_get_function_native(void *arg) {
 
 CUresult cuKernelGetFunction(CUfunction *pFunc, CUkernel kernel) {
     kernel_get_function_args_t args = {pFunc, kernel};
-    return module_kernel_first_use(kernel, kernel_get_function_native, &args);
+    return module_kernel_first_use(kernel, NULL, kernel_get_function_native, &args);
 }
 #endif
 
@@ -371,10 +393,24 @@ static kernel_seen_t *kernel_seen_slot(const void *kernel, CUcontext ctx) {
     return &kernel_seen[h % KERNEL_SEEN_SLOTS];
 }
 
-CUresult module_kernel_first_use(const void *kernel, CUresult (*call)(void *), void *arg) {
+/* A CUkernel launched on a stream runs in the stream's context; the NULL and
+ * per-thread default streams use the current context.  If the stream's
+ * context cannot be read, the current one is used as before. */
+static int launch_context(CUstream stream, CUcontext *ctx) {
+    if (stream != NULL && stream != CU_STREAM_LEGACY && stream != CU_STREAM_PER_THREAD &&
+        CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetCtx) != NULL &&
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuStreamGetCtx, stream, ctx) == CUDA_SUCCESS &&
+        *ctx != NULL) {
+        return 1;
+    }
+    return current_context(ctx);
+}
+
+CUresult module_kernel_first_use(const void *kernel, CUstream stream,
+                                 CUresult (*call)(void *), void *arg) {
     CUcontext ctx;
     /* Programs that never use the library API pay one atomic load per launch. */
-    if (!module_kernels_tracked() || !current_context(&ctx)) {
+    if (!module_kernels_tracked() || !launch_context(stream, &ctx)) {
         return call(arg);
     }
     uint64_t gen = module_kernel_generation();
@@ -389,6 +425,17 @@ CUresult module_kernel_first_use(const void *kernel, CUresult (*call)(void *), v
     module_load_scope_t scope = {0};
     CUresult res;
     scope.kernel = kernel;
+    /* Sampling reads the current context's device, so make the launch
+     * context current while this use is accounted. */
+    CUcontext cur;
+    if (!current_context(&cur) || cur != ctx) {
+        if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxPushCurrent_v2) == NULL ||
+            CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxPushCurrent_v2, ctx) != CUDA_SUCCESS) {
+            LOG_WARN("cannot make the launch context current, skipping kernel accounting");
+            return call(arg);
+        }
+        scope.ctx_pushed = 1;
+    }
     pthread_cleanup_push(module_load_scope_cleanup, &scope);
     begin_module_load(&scope);
     /* Another thread may have used it while this one waited for the lock. */

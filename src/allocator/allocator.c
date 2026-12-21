@@ -2551,6 +2551,14 @@ void module_load_unlock(void) {
     pthread_mutex_unlock(&module_load_mutex);
 }
 
+/* Already placed by the driver and cannot be taken back: charge it even past
+ * the limit so that later allocations are refused. */
+static void charge_resident(CUdevice dev, size_t size) {
+    lock_shrreg();
+    add_gpu_device_memory_usage(getpid(), dev, size, 1);
+    unlock_shrreg();
+}
+
 static CUresult module_record(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
                               CUdevice dev, size_t size, int resident) {
     if (handle == NULL || size == 0) {
@@ -2559,16 +2567,19 @@ static CUresult module_record(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
     no_cancel_enter();
     module_alloc_entry_t *entry = malloc(sizeof(*entry));
     if (entry == NULL) {
+        if (resident) {
+            /* Without an entry this charge is never refunded, but leaving
+             * resident memory uncharged would let the process pass its limit. */
+            charge_resident(dev, size);
+            LOG_WARN("cannot track %zu resident bytes on dev=%d, charged without refund",
+                     size, dev);
+        }
         no_cancel_leave();
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     CUresult ret = CUDA_SUCCESS;
     if (resident) {
-        /* Already placed by the driver and cannot be taken back: charge it
-         * even past the limit so that later allocations are refused. */
-        lock_shrreg();
-        add_gpu_device_memory_usage(getpid(), dev, size, 1);
-        unlock_shrreg();
+        charge_resident(dev, size);
     } else {
         ret = reserve_module_memory(dev, size);
     }

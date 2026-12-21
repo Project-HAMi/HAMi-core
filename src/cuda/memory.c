@@ -1049,7 +1049,7 @@ CUresult cuLaunchKernel ( CUfunction f, unsigned int  gridDimX, unsigned int  gr
     }
     launch_kernel_args_t args = {f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
                                  blockDimZ, sharedMemBytes, hStream, kernelParams, extra};
-    return module_kernel_first_use(f, launch_kernel_native, &args);
+    return module_kernel_first_use(f, hStream, launch_kernel_native, &args);
 }
 
 CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **kernelParams, void **extra) {
@@ -1066,7 +1066,7 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **ker
                    (int64_t)config->blockDimX * config->blockDimY * config->blockDimZ);
     }
     launch_kernel_ex_args_t args = {config, f, kernelParams, extra};
-    return module_kernel_first_use(f, launch_kernel_ex_native, &args);
+    return module_kernel_first_use(f, config->hStream, launch_kernel_ex_native, &args);
 }
 
 CUresult cuLaunchCooperativeKernel ( CUfunction f, unsigned int  gridDimX, unsigned int  gridDimY, unsigned int  gridDimZ, unsigned int  blockDimX, unsigned int  blockDimY, unsigned int  blockDimZ, unsigned int  sharedMemBytes, CUstream hStream, void** kernelParams ){
@@ -1078,7 +1078,7 @@ CUresult cuLaunchCooperativeKernel ( CUfunction f, unsigned int  gridDimX, unsig
     }
     launch_kernel_args_t args = {f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
                                  blockDimZ, sharedMemBytes, hStream, kernelParams, NULL};
-    return module_kernel_first_use(f, launch_cooperative_native, &args);
+    return module_kernel_first_use(f, hStream, launch_cooperative_native, &args);
 }
 
 CUresult cuMemoryFree(CUdeviceptr dptr) {

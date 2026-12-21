@@ -334,6 +334,9 @@ static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuLibraryLoadFromFile);
     DLSYM_HOOK_FUNC(cuLibraryUnload);
     DLSYM_HOOK_FUNC(cuLibraryGetKernel);
+#if CUDA_VERSION >= 12040
+    DLSYM_HOOK_FUNC(cuLibraryEnumerateKernels);
+#endif
     DLSYM_HOOK_FUNC(cuKernelGetFunction);
 #endif
     DLSYM_HOOK_FUNC(cuLinkAddData_v2);

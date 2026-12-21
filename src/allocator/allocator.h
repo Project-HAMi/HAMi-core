@@ -239,7 +239,8 @@ void module_kernel_mark_used(const void *kernel, CUcontext ctx);
 void module_library_unloaded(const void *library);
 /* Runs call; if it is the first use of a library kernel in the current
  * context, charges what the driver places for it (src/cuda/event.c). */
-CUresult module_kernel_first_use(const void *kernel, CUresult (*call)(void *), void *arg);
+CUresult module_kernel_first_use(const void *kernel, CUstream stream,
+                                 CUresult (*call)(void *), void *arg);
 void module_context_destroyed(CUcontext ctx, cuuint64_t id);
 void module_primary_context(CUdevice dev, CUcontext ctx);
 void module_primary_context_released(CUdevice dev, int reset);

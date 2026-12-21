@@ -20,8 +20,10 @@
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
 
 /* memory.c routes launches through event.c's first-use accounting (#442). */
-CUresult module_kernel_first_use(const void *kernel, CUresult (*call)(void *), void *arg) {
+CUresult module_kernel_first_use(const void *kernel, CUstream stream,
+                                 CUresult (*call)(void *), void *arg) {
     (void)kernel;
+    (void)stream;
     return call(arg);
 }
 

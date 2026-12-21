@@ -183,6 +183,7 @@ cuda_entry_t cuda_library_entry[] = {
     {.name = "cuLibraryLoadFromFile"},
     {.name = "cuLibraryUnload"},
     {.name = "cuLibraryGetKernel"},
+    {.name = "cuLibraryEnumerateKernels"},
     {.name = "cuKernelGetFunction"},
     {.name = "cuLinkAddData_v2"},
     {.name = "cuLinkCreate_v2"},
