@@ -921,19 +921,11 @@ CUresult cuMemGetInfo_v2(size_t* free, size_t* total) {
         return res;
     }
 
-    if (limit == 0) {
-        out_total = drv_total;
-        out_free = drv_total - usage;
-    } else {
-        // Ensure total memory does not exceed the physical or imposed limit.
-        size_t actual_limit = (limit > drv_total) ? drv_total : limit;
-        size_t clamped = (usage > limit) ? limit : usage;
-        if (usage > limit) {
-            LOG_WARN("CUDA meminfo: usage %lu exceeds limit %lu, clamping", usage, limit);
-        }
-        out_total = actual_limit;
-        out_free = (actual_limit > clamped) ? (actual_limit - clamped) : 0;
+    out_total = (limit == 0 || limit > drv_total) ? drv_total : limit;
+    if (usage > out_total) {
+        LOG_WARN("CUDA meminfo: usage %lu exceeds total %lu, clamping", usage, out_total);
     }
+    out_free = (usage < out_total) ? out_total - usage : 0;
     LOG_INFO("cuMemGetInfo_v2 drv_free=%ld drv_total=%ld free=%ld total=%ld limit=%ld usage=%ld",
         drv_free, drv_total, out_free, out_total, limit, usage);
 
