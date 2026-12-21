@@ -149,6 +149,18 @@ static int no_file(void) {
     return expect(512 * MiB, -1, cache);
 }
 
+/* An invalid per-device percentage must leave the global limit in effect. */
+static int invalid_sm_override(void) {
+    char cache[64];
+
+    fresh_cache(cache, sizeof(cache));
+    unlink(ENV_OVERRIDE_FILE);
+    setenv(MULTIPROCESS_SHARED_REGION_CACHE_ENV, cache, 1);
+    setenv("CUDA_DEVICE_SM_LIMIT", "50", 1);
+    setenv("CUDA_DEVICE_SM_LIMIT_0", "150%", 1);
+    return expect(0, 50, cache);
+}
+
 int main(void) {
     static const struct {
         const char *name;
@@ -158,6 +170,7 @@ int main(void) {
         {"file beats environment", file_beats_env},
         {"bad line in the middle", bad_line},
         {"no file", no_file},
+        {"invalid SM override", invalid_sm_override},
     };
     int failures = 0;
     size_t i;
