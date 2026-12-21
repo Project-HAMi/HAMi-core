@@ -351,8 +351,12 @@ nvmlReturn_t set_task_pid() {
 int parse_cuda_visible_env() {
     char *s = getenv("CUDA_VISIBLE_DEVICES");
     int count = 0;
+    /* Build the map locally and publish it in one pass: this can run while
+     * other threads charge memory through cuda_to_nvml_map(), and writing
+     * identity first would expose it to them. */
+    int map[CUDA_DEVICE_MAX_COUNT];
     for (int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
-        cuda_to_nvml_map_array[i] = i;
+        map[i] = i;
     }
 
     if (need_cuda_virtualize()) {
@@ -363,10 +367,13 @@ int parse_cuda_visible_env() {
                     break;
                 }
                 int tmp = (i==0) ? atoi(s) : atoi(s + i +1);
-                cuda_to_nvml_map_array[count] = tmp; 
+                map[count] = tmp;
                 count++;
             }
         } 
+    }
+    for (int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
+        __atomic_store_n(&cuda_to_nvml_map_array[i], map[i], __ATOMIC_RELAXED);
     }
     for (int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
         LOG_INFO("device %d -> %d",i,cuda_to_nvml_map(i));
@@ -375,8 +382,16 @@ int parse_cuda_visible_env() {
     return count;
 }
 
+/* Set by nvml_preInit when it resets the CUDA->NVML map to identity, cleared
+ * once the map is rebuilt from CUDA_VISIBLE_DEVICES. Process-local: the shared
+ * UUID table cannot tell whether this process's map still needs restoring,
+ * because another process may have filled it, and a failed nvmlInit still
+ * runs preInit, so "preInit ran" is not enough either. */
+int nvml_map_reset_pending = 0;
+
 int map_cuda_visible_devices() {
     parse_cuda_visible_env();
+    __atomic_store_n(&nvml_map_reset_pending, 0, __ATOMIC_RELEASE);
     return 0;
 }
 

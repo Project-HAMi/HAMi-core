@@ -1,0 +1,48 @@
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define NVML_NO_UNVERSIONED_FUNC_DEFS
+#include <nvml.h>
+
+/* Loaded as libnvidia-ml.so.1 by test_nvml_map_restore_retry. The first
+ * nvmlInit_v2 fails, as a driver that is not ready yet would; later calls
+ * succeed. Two GPUs with fixed UUIDs GPU-0000000<i>-0000-0000-0000-000000000000.
+ * NVML_FIXTURE_UUID1_FAILS=<n> makes the first n UUID queries of GPU 1 fail. */
+static int init_calls;
+static int uuid1_calls;
+
+/* Lets the test see whether a lookup tried nvmlInit_v2 again. */
+int nvml_fixture_init_calls(void) {
+    return init_calls;
+}
+
+nvmlReturn_t nvmlInit_v2(void) {
+    return init_calls++ == 0 ? NVML_ERROR_DRIVER_NOT_LOADED : NVML_SUCCESS;
+}
+
+nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count) {
+    *count = 2;
+    return NVML_SUCCESS;
+}
+
+nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int index, nvmlDevice_t *device) {
+    *device = (nvmlDevice_t)(uintptr_t)(index + 1);
+    return NVML_SUCCESS;
+}
+
+nvmlReturn_t nvmlDeviceGetHandleByIndex_v2(unsigned int index, nvmlDevice_t *device) {
+    return nvmlDeviceGetHandleByIndex(index, device);
+}
+
+nvmlReturn_t nvmlDeviceGetUUID(nvmlDevice_t device, char *uuid, unsigned int length) {
+    unsigned int index = (unsigned int)((uintptr_t)device - 1);
+    if (index == 1) {
+        const char *fails = getenv("NVML_FIXTURE_UUID1_FAILS");
+        if (fails != NULL && uuid1_calls++ < atoi(fails)) {
+            return NVML_ERROR_UNKNOWN;
+        }
+    }
+    snprintf(uuid, length, "GPU-0000000%u-0000-0000-0000-000000000000", index);
+    return NVML_SUCCESS;
+}

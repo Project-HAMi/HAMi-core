@@ -12,13 +12,20 @@ set(DLSYM_CALLER_SOURCE
     "${TEST_CPP_SOURCE_DIR}/dlsym_rtld_next_caller.c")
 set(BROKER_NVML_FIXTURE_SOURCE
     "${TEST_CPP_SOURCE_DIR}/broker_nvml_fixture.c")
-list(REMOVE_ITEM TEST_SCRIPTS ${DLSYM_CALLER_SOURCE} ${BROKER_NVML_FIXTURE_SOURCE})
+set(NVML_RETRY_FIXTURE_SOURCE
+    "${TEST_CPP_SOURCE_DIR}/nvml_retry_fixture.c")
+list(REMOVE_ITEM TEST_SCRIPTS ${DLSYM_CALLER_SOURCE} ${BROKER_NVML_FIXTURE_SOURCE}
+    ${NVML_RETRY_FIXTURE_SOURCE})
 add_library(dlsym_rtld_next_caller SHARED ${DLSYM_CALLER_SOURCE})
 target_link_libraries(dlsym_rtld_next_caller -ldl)
 add_library(broker_nvml_fixture SHARED ${BROKER_NVML_FIXTURE_SOURCE})
 set_target_properties(broker_nvml_fixture PROPERTIES
     OUTPUT_NAME "nvidia-ml" SOVERSION 1
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/broker_nvml_fixture")
+add_library(nvml_retry_fixture SHARED ${NVML_RETRY_FIXTURE_SOURCE})
+set_target_properties(nvml_retry_fixture PROPERTIES
+    OUTPUT_NAME "nvidia-ml" SOVERSION 1
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/nvml_retry_fixture")
 foreach(TEST_SCRIPT ${TEST_SCRIPTS}) 
     file(RELATIVE_PATH RELATIVE_TEST_PATH ${TEST_CPP_SOURCE_DIR} ${TEST_SCRIPT})
     # Vulkan layer tests need neither CUDA nor a GPU; they are built below.
@@ -53,7 +60,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_lookup"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_init"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_concurrency"
-            OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_mapping")
+            OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_mapping"
+            OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry")
         # Focused regression tests built against the production sources they
         # exercise; section GC drops unrelated GPU-facing production functions.
         # PID lookup lives in utils.c, init routing in libvgpu.c, and the
@@ -72,6 +80,18 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_utilization_watcher.c
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
             add_dependencies(${TEST_TARGET_NAME} broker_nvml_fixture)
+        elseif (TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry")
+            add_executable(${TEST_TARGET_NAME}
+                ${TEST_SCRIPT}
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_memory_limit.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/utils.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/nvml/hook.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_utilization_watcher.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
+            add_dependencies(${TEST_TARGET_NAME} nvml_retry_fixture)
+            # Re-collect on every lookup so the recover case needs no sleep.
+            target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
+                UUID_RECOLLECT_INTERVAL_MS=0)
         elseif (TEST_TARGET_NAME STREQUAL "test_hostpid_broker_concurrency")
             add_executable(${TEST_TARGET_NAME}
                 ${TEST_SCRIPT}
@@ -104,7 +124,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         elseif (TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
                 OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
                 OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
-                OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds")
+                OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
+                OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry")
             # A file nothing creates, so no override can move the cache path
             # this test inspects.
             target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
@@ -440,6 +461,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_meminfo_null_out"
             OR TEST_TARGET_NAME STREQUAL "test_module_accounting"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_mapping"
+            OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry"
             OR TEST_TARGET_NAME STREQUAL "test_driver_admission_cancel")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -lpthread -ldl)
     elseif (TEST_TARGET_NAME STREQUAL "test_cuda_version_map"
@@ -619,6 +641,17 @@ add_test(NAME hostpid_broker_mapping_warm COMMAND test_hostpid_broker_mapping wa
 set_tests_properties(hostpid_broker_mapping_cold hostpid_broker_mapping_warm
     PROPERTIES TIMEOUT 10
     ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:broker_nvml_fixture>")
+
+# A failed first nvmlInit must not leave the CUDA->NVML map at identity, and a
+# GPU whose UUID query recovers late must still be matched.
+add_test(NAME nvml_map_restore_retry COMMAND test_nvml_map_restore_retry retry)
+add_test(NAME nvml_map_restore_populated
+    COMMAND test_nvml_map_restore_retry populated)
+add_test(NAME nvml_uuid_table_recover COMMAND test_nvml_map_restore_retry recover)
+set_tests_properties(nvml_map_restore_retry nvml_map_restore_populated
+    nvml_uuid_table_recover
+    PROPERTIES TIMEOUT 10
+    ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:nvml_retry_fixture>")
 
 add_test(NAME hostpid_broker
     COMMAND test_hostpid_broker)
