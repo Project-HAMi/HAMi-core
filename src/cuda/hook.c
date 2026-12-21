@@ -333,6 +333,10 @@ void load_cuda_libraries() {
     char tmpfunc[500];
 
     LOG_INFO("Start hijacking");
+    if (real_dlsym == NULL) {
+        LOG_ERROR("real dlsym not found");
+        return;
+    }
 
     table = dlopen(cuda_filename, RTLD_NOW | RTLD_NODELETE);
     if (!table) {
@@ -340,10 +344,11 @@ void load_cuda_libraries() {
     }
 
     for (i = 0; i < CUDA_ENTRY_END; i++) {
-        LOG_DEBUG("LOADING %s %d",cuda_library_entry[i].name,i);
-        cuda_library_entry[i].fn_ptr = real_dlsym(table, cuda_library_entry[i].name);
+        LOG_DEBUG("LOADING %s %d", cuda_library_entry[i].name, i);
+        cuda_library_entry[i].fn_ptr =
+            table != NULL ? real_dlsym(table, cuda_library_entry[i].name) : NULL;
         if (!cuda_library_entry[i].fn_ptr) {
-            cuda_library_entry[i].fn_ptr=real_dlsym(RTLD_NEXT,cuda_library_entry[i].name);
+            cuda_library_entry[i].fn_ptr = real_dlsym(RTLD_NEXT, cuda_library_entry[i].name);
             if (!cuda_library_entry[i].fn_ptr){
                 LOG_INFO("can't find function %s in %s", cuda_library_entry[i].name,cuda_filename);
                 /* Older spellings of these take other arguments; leave the slot empty instead. */
@@ -363,10 +368,12 @@ void load_cuda_libraries() {
         }
     }
     LOG_INFO("loaded_cuda_libraries");
-    if (cuda_library_entry[0].fn_ptr==NULL){
+    if (cuda_library_entry[0].fn_ptr == NULL) {
         LOG_WARN("is NULL");
     }
-    dlclose(table);
+    if (table != NULL) {
+        dlclose(table);
+    }
 }
 
 
