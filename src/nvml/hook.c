@@ -9,6 +9,7 @@
 /* libvgpu.c defines these; the fallbacks serve builds without it. */
 __attribute__((weak)) void driver_init_enter(void) {}
 __attribute__((weak)) void driver_init_leave(void) {}
+__attribute__((weak)) void driver_library_opened(void *handle) { (void)handle; }
 
 entry_t nvml_library_entry[] = {
     {.name = "nvmlInit"},
@@ -292,6 +293,7 @@ void load_nvml_libraries() {
     if (!table) {
         LOG_WARN("can't find library %s", driver_filename);  
     }
+    driver_library_opened(table);
     int i;
     for (i = 0; i < NVML_ENTRY_END; i++) {
         LOG_DEBUG("loading %s:%d",nvml_library_entry[i].name,i);

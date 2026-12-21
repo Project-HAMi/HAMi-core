@@ -637,7 +637,7 @@ if (TARGET vgpu)
     set_tests_properties(wsl_loader_init PROPERTIES
         ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:wsl_loader_fixture>;WSL_FIXTURE_DRIVER=$<TARGET_FILE:wsl_driver_fixture>"
         TIMEOUT 10)
-    add_dependencies(test_wsl_loader_init wsl_loader_fixture wsl_driver_fixture)
+    add_dependencies(test_wsl_loader_init vgpu wsl_loader_fixture wsl_driver_fixture)
     # Needs a GPU: skips (77) when cuInit fails.
     foreach(LAZY_MODE primary v2 v3 v4 green)
         add_test(NAME lazy_hostpid_${LAZY_MODE} COMMAND test_lazy_hostpid ${LAZY_MODE})

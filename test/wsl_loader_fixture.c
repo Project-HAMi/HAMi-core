@@ -10,6 +10,18 @@
 
 static __thread int in_init;
 
+/* What a plugin looking up cuMemGetInfo_v2 through libcuda.so.1 got while
+ * cuInit ran; test_wsl_loader_init checks it is HAMi's hook. */
+static void *plugin_mem_get_info;
+
+void *wsl_fixture_plugin_mem_get_info(void) { return plugin_mem_get_info; }
+
+CUresult cuMemGetInfo_v2(size_t *free_bytes, size_t *total) {
+    *free_bytes = 0;
+    *total = 0;
+    return CUDA_SUCCESS;
+}
+
 CUresult cuInit(unsigned int flags) {
     CUresult (*driver_init)(unsigned int) = NULL;
     const char *path = getenv("WSL_FIXTURE_DRIVER");
@@ -18,6 +30,8 @@ CUresult cuInit(unsigned int flags) {
 
     if (in_init) return CUDA_ERROR_NOT_INITIALIZED;
     in_init = 1;
+    void *self = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+    if (self != NULL) plugin_mem_get_info = dlsym(self, "cuMemGetInfo_v2");
     driver = path != NULL ? dlopen(path, RTLD_NOW | RTLD_LOCAL) : NULL;
     if (driver != NULL)
         driver_init = (CUresult (*)(unsigned int))dlsym(driver, "cuInit");
