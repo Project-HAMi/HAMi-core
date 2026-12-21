@@ -329,6 +329,13 @@ static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuModuleGetGlobal_v2);
     DLSYM_HOOK_FUNC(cuModuleGetTexRef);
     DLSYM_HOOK_FUNC(cuModuleGetSurfRef);
+#if CUDA_VERSION >= 12000
+    DLSYM_HOOK_FUNC(cuLibraryLoadData);
+    DLSYM_HOOK_FUNC(cuLibraryLoadFromFile);
+    DLSYM_HOOK_FUNC(cuLibraryUnload);
+    DLSYM_HOOK_FUNC(cuLibraryGetKernel);
+    DLSYM_HOOK_FUNC(cuKernelGetFunction);
+#endif
     DLSYM_HOOK_FUNC(cuLinkAddData_v2);
     DLSYM_HOOK_FUNC(cuLinkCreate_v2);
     DLSYM_HOOK_FUNC(cuLinkAddFile_v2);

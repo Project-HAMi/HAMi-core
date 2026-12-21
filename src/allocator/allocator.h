@@ -226,7 +226,20 @@ void module_load_lock(void);
 void module_load_unlock(void);
 CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
                              CUdevice dev, size_t size);
+/* Charge memory the driver has already placed, even past the limit. */
+void module_charge_resident(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
+                            CUdevice dev, size_t size);
 void module_release_unloaded(CUmodule handle);
+/* CUlibrary kernels: first use per context is when lazy loading places them. */
+void module_kernel_register(const void *kernel, const void *library);
+int module_kernels_tracked(void);
+uint64_t module_kernel_generation(void);
+int module_kernel_unused(const void *kernel, CUcontext ctx, const void **library);
+void module_kernel_mark_used(const void *kernel, CUcontext ctx);
+void module_library_unloaded(const void *library);
+/* Runs call; if it is the first use of a library kernel in the current
+ * context, charges what the driver places for it (src/cuda/event.c). */
+CUresult module_kernel_first_use(const void *kernel, CUresult (*call)(void *), void *arg);
 void module_context_destroyed(CUcontext ctx, cuuint64_t id);
 void module_primary_context(CUdevice dev, CUcontext ctx);
 void module_primary_context_released(CUdevice dev, int reset);

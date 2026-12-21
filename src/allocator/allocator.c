@@ -2454,6 +2454,54 @@ static pthread_mutex_t module_load_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t module_list_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t module_atfork_once = PTHREAD_ONCE_INIT;
 static module_alloc_entry_t *module_alloc_list;
+
+/* Kernels taken from a CUlibrary (cuLibraryGetKernel), and the contexts each
+ * one has been used in.  With lazy loading the driver places a library's code
+ * and globals in a context on the first use of one of its kernels there, so
+ * that first use is sampled and charged to the library. */
+typedef struct module_kernel_use {
+    CUcontext ctx;
+    struct module_kernel_use *next;
+} module_kernel_use_t;
+
+typedef struct module_kernel_entry {
+    const void *kernel;
+    const void *library;
+    module_kernel_use_t *used;
+    struct module_kernel_entry *next;
+} module_kernel_entry_t;
+
+#define MODULE_KERNEL_BUCKETS 1024
+static module_kernel_entry_t *module_kernels[MODULE_KERNEL_BUCKETS];
+static _Atomic size_t module_kernel_count;
+/* Bumped whenever a kernel use could stop being true or a kernel appears, so
+ * per-thread caches of uses seen (event.c) never answer from stale state. */
+static _Atomic uint64_t module_kernel_gen = 1;
+
+static size_t module_kernel_bucket(const void *kernel) {
+    return ((uintptr_t)kernel >> 4) % MODULE_KERNEL_BUCKETS;
+}
+
+static void free_kernel_entry(module_kernel_entry_t *entry) {
+    while (entry->used != NULL) {
+        module_kernel_use_t *next = entry->used->next;
+        free(entry->used);
+        entry->used = next;
+    }
+    free(entry);
+}
+
+static void clear_module_kernels_locked(void) {
+    for (size_t i = 0; i < MODULE_KERNEL_BUCKETS; i++) {
+        while (module_kernels[i] != NULL) {
+            module_kernel_entry_t *next = module_kernels[i]->next;
+            free_kernel_entry(module_kernels[i]);
+            module_kernels[i] = next;
+        }
+    }
+    atomic_store(&module_kernel_count, 0);
+    atomic_fetch_add(&module_kernel_gen, 1);
+}
 static CUcontext module_primary_ctx[CUDA_DEVICE_MAX_COUNT];
 static cuuint64_t module_primary_ctx_id[CUDA_DEVICE_MAX_COUNT];
 static pid_t module_owner_pid;
@@ -2464,6 +2512,7 @@ static void clear_local_module_entries_locked(void) {
         free(module_alloc_list);
         module_alloc_list = next;
     }
+    clear_module_kernels_locked();
     memset(module_primary_ctx, 0, sizeof(module_primary_ctx));
     memset(module_primary_ctx_id, 0, sizeof(module_primary_ctx_id));
 }
@@ -2502,8 +2551,8 @@ void module_load_unlock(void) {
     pthread_mutex_unlock(&module_load_mutex);
 }
 
-CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
-                             CUdevice dev, size_t size) {
+static CUresult module_record(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
+                              CUdevice dev, size_t size, int resident) {
     if (handle == NULL || size == 0) {
         return CUDA_SUCCESS;
     }
@@ -2513,7 +2562,16 @@ CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
         no_cancel_leave();
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    CUresult ret = reserve_module_memory(dev, size);
+    CUresult ret = CUDA_SUCCESS;
+    if (resident) {
+        /* Already placed by the driver and cannot be taken back: charge it
+         * even past the limit so that later allocations are refused. */
+        lock_shrreg();
+        add_gpu_device_memory_usage(getpid(), dev, size, 1);
+        unlock_shrreg();
+    } else {
+        ret = reserve_module_memory(dev, size);
+    }
     if (ret != CUDA_SUCCESS) {
         free(entry);
         no_cancel_leave();
@@ -2533,30 +2591,172 @@ CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
     return CUDA_SUCCESS;
 }
 
+CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
+                             CUdevice dev, size_t size) {
+    return module_record(handle, ctx, ctx_id, dev, size, 0);
+}
+
+void module_charge_resident(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
+                            CUdevice dev, size_t size) {
+    (void)module_record(handle, ctx, ctx_id, dev, size, 1);
+}
+
+/* Refunds every charge recorded under handle.  A module has one; a library
+ * has one for its load plus one per context it was lazily placed in. */
 void module_release_unloaded(CUmodule handle) {
     if (handle == NULL) {
         return;
     }
-    module_alloc_entry_t *victim = NULL;
+    module_alloc_entry_t *detached = NULL;
     /* An unlinked entry must reach its refund in lock_shrreg. */
     no_cancel_enter();
     lock_module_list();
     module_alloc_entry_t **pp = &module_alloc_list;
     while (*pp != NULL) {
-        if ((*pp)->handle == handle) {
-            victim = *pp;
-            *pp = victim->next;
-            break;
+        module_alloc_entry_t *cur = *pp;
+        if (cur->handle == handle) {
+            *pp = cur->next;
+            cur->next = detached;
+            detached = cur;
+        } else {
+            pp = &cur->next;
         }
-        pp = &(*pp)->next;
     }
     pthread_mutex_unlock(&module_list_mutex);
 
-    if (victim != NULL) {
-        release_module_memory(victim->dev, victim->size);
-        free(victim);
+    while (detached != NULL) {
+        module_alloc_entry_t *next = detached->next;
+        release_module_memory(detached->dev, detached->size);
+        free(detached);
+        detached = next;
     }
     no_cancel_leave();
+}
+
+void module_kernel_register(const void *kernel, const void *library) {
+    if (kernel == NULL || library == NULL) {
+        return;
+    }
+    module_kernel_entry_t *fresh = calloc(1, sizeof(*fresh));
+    lock_module_list();
+    module_kernel_entry_t **head = &module_kernels[module_kernel_bucket(kernel)];
+    module_kernel_entry_t *cur = *head;
+    while (cur != NULL && cur->kernel != kernel) {
+        cur = cur->next;
+    }
+    if (cur != NULL) {
+        cur->library = library;
+    } else if (fresh != NULL) {
+        fresh->kernel = kernel;
+        fresh->library = library;
+        fresh->next = *head;
+        *head = fresh;
+        fresh = NULL;
+        atomic_fetch_add(&module_kernel_count, 1);
+    }
+    atomic_fetch_add(&module_kernel_gen, 1);
+    pthread_mutex_unlock(&module_list_mutex);
+    free(fresh);
+}
+
+int module_kernels_tracked(void) {
+    return atomic_load(&module_kernel_count) != 0;
+}
+
+uint64_t module_kernel_generation(void) {
+    return atomic_load(&module_kernel_gen);
+}
+
+int module_kernel_unused(const void *kernel, CUcontext ctx, const void **library) {
+    if (kernel == NULL || ctx == NULL || atomic_load(&module_kernel_count) == 0) {
+        return 0;
+    }
+    int unused = 0;
+    lock_module_list();
+    module_kernel_entry_t *cur = module_kernels[module_kernel_bucket(kernel)];
+    while (cur != NULL && cur->kernel != kernel) {
+        cur = cur->next;
+    }
+    if (cur != NULL) {
+        module_kernel_use_t *use = cur->used;
+        while (use != NULL && use->ctx != ctx) {
+            use = use->next;
+        }
+        if (use == NULL) {
+            unused = 1;
+            if (library != NULL) {
+                *library = cur->library;
+            }
+        }
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    return unused;
+}
+
+void module_kernel_mark_used(const void *kernel, CUcontext ctx) {
+    if (kernel == NULL || ctx == NULL) {
+        return;
+    }
+    module_kernel_use_t *use = malloc(sizeof(*use));
+    lock_module_list();
+    module_kernel_entry_t *cur = module_kernels[module_kernel_bucket(kernel)];
+    while (cur != NULL && cur->kernel != kernel) {
+        cur = cur->next;
+    }
+    if (cur != NULL && use != NULL) {
+        use->ctx = ctx;
+        use->next = cur->used;
+        cur->used = use;
+        use = NULL;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    free(use);
+}
+
+void module_library_unloaded(const void *library) {
+    if (library == NULL) {
+        return;
+    }
+    lock_module_list();
+    for (size_t i = 0; i < MODULE_KERNEL_BUCKETS; i++) {
+        module_kernel_entry_t **pp = &module_kernels[i];
+        while (*pp != NULL) {
+            module_kernel_entry_t *cur = *pp;
+            if (cur->library == library) {
+                *pp = cur->next;
+                free_kernel_entry(cur);
+                atomic_fetch_sub(&module_kernel_count, 1);
+            } else {
+                pp = &cur->next;
+            }
+        }
+    }
+    atomic_fetch_add(&module_kernel_gen, 1);
+    pthread_mutex_unlock(&module_list_mutex);
+    module_release_unloaded((CUmodule)library);
+}
+
+/* A destroyed context loses everything placed in it, so the next use of a
+ * kernel in a new context at the same address is a first use again. */
+static void forget_kernel_uses_locked(CUcontext ctx) {
+    atomic_fetch_add(&module_kernel_gen, 1);
+    if (atomic_load(&module_kernel_count) == 0) {
+        return;
+    }
+    for (size_t i = 0; i < MODULE_KERNEL_BUCKETS; i++) {
+        for (module_kernel_entry_t *cur = module_kernels[i]; cur != NULL; cur = cur->next) {
+            module_kernel_use_t **pp = &cur->used;
+            while (*pp != NULL) {
+                module_kernel_use_t *use = *pp;
+                if (use->ctx == ctx) {
+                    *pp = use->next;
+                    free(use);
+                } else {
+                    pp = &use->next;
+                }
+            }
+        }
+    }
 }
 
 void module_context_destroyed(CUcontext ctx, cuuint64_t id) {
@@ -2577,6 +2777,7 @@ void module_context_destroyed(CUcontext ctx, cuuint64_t id) {
             pp = &cur->next;
         }
     }
+    forget_kernel_uses_locked(ctx);
     pthread_mutex_unlock(&module_list_mutex);
 
     while (detached != NULL) {

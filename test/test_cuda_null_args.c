@@ -18,6 +18,13 @@
 #include "multiprocess/multiprocess_memory_limit.h"
 
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
+
+/* memory.c routes launches through event.c's first-use accounting (#442). */
+CUresult module_kernel_first_use(const void *kernel, CUresult (*call)(void *), void *arg) {
+    (void)kernel;
+    return call(arg);
+}
+
 int pidfound = 1;
 
 static int failures;
