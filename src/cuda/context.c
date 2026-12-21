@@ -127,6 +127,30 @@ static void retry_pending_refunds_locked(void) {
     }
 }
 
+/* Charge the created contexts recorded while their size was unknown (size
+ * 0), now that context_size is known. Called with created_context_mutex. */
+static void charge_unsized_locked(void) {
+    if (context_size == 0) return;
+    for (created_context_t *entry = created_contexts; entry != NULL; entry = entry->next) {
+        if (entry->size == 0 && change_usage(1, entry->dev, context_size)) {
+            entry->size = context_size;
+        }
+    }
+}
+
+static void charge_unsized_created_contexts(void) {
+    if (context_size == 0) return;
+    pthread_mutex_lock(&created_context_mutex);
+    charge_unsized_locked();
+    pthread_mutex_unlock(&created_context_mutex);
+}
+
+static void free_entry_cleanup(void *arg) {
+    created_context_t **entry = arg;
+    free(*entry);
+    *entry = NULL;
+}
+
 /* Charge a new context. entry is allocated before the context is created,
  * so a live context is never left untracked by a failed allocation; it is
  * consumed here (stored or freed). */
@@ -141,7 +165,19 @@ static void charge_created_context(CUcontext ctx, cuuint64_t id, CUdevice dev,
     if (context_size == 0) size_primary_context_lazily(dev);
     size = context_size;
     if (size == 0) {
-        free(entry);
+        /* The size is not known yet: record the context uncharged, so the
+         * first sizing that succeeds charges it. */
+        pthread_mutex_lock(&created_context_mutex);
+        if (entry != NULL) {
+            entry->ctx = ctx;
+            entry->id = id;
+            entry->dev = dev;
+            entry->size = 0;
+            entry->refs = 1;
+            entry->next = created_contexts;
+            created_contexts = entry;
+        }
+        pthread_mutex_unlock(&created_context_mutex);
         return;
     }
     if (!change_usage(1, dev, size)) {
@@ -152,6 +188,7 @@ static void charge_created_context(CUcontext ctx, cuuint64_t id, CUdevice dev,
     }
     pthread_mutex_lock(&created_context_mutex);
     retry_pending_refunds_locked();
+    charge_unsized_locked();
     if (entry == NULL) {
         /* No record to refund from: the charge stays until exit. */
         LOG_WARN("no memory to track context %p on dev=%d", (void *)ctx, dev);
@@ -180,7 +217,8 @@ static void uncharge_created_context(CUcontext ctx, cuuint64_t id) {
         }
     }
     pthread_mutex_unlock(&created_context_mutex);
-    if (entry == NULL || change_usage(0, entry->dev, entry->size)) {
+    /* A context recorded before its size was known was never charged. */
+    if (entry == NULL || entry->size == 0 || change_usage(0, entry->dev, entry->size)) {
         free(entry);
         return;
     }
@@ -285,6 +323,7 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     }
     if (res == CUDA_SUCCESS && context_size == 0) {
         size_primary_context_lazily(dev);
+        charge_unsized_created_contexts();
     }
     if (ctx_activate[dev] == 0) {
         add_gpu_device_memory_usage(getpid(),dev,context_size,0); 
@@ -398,8 +437,10 @@ CUresult cuCtxCreate_v2 ( CUcontext* pctx, unsigned int  flags, CUdevice dev ){
     created_context_t *entry = malloc(sizeof(*entry));
     /* Without a record its charge could never be refunded. */
     if (entry == NULL) return CUDA_ERROR_OUT_OF_MEMORY;
-    pthread_mutex_t *legacy = legacy_context_lock();
     CUresult res;
+    /* Waiting at the memory-op gate can be cancelled; free the record then. */
+    pthread_cleanup_push(free_entry_cleanup, &entry);
+    pthread_mutex_t *legacy = legacy_context_lock();
     LOG_DEBUG("into cuCtxCreate pctx=%p flags=%d dev=%d", pctx, flags, dev);
     /* Inside the memory-op gate, like a primary retain, so a module load
      * never samples the new context before it is charged. Waiting at the
@@ -417,7 +458,7 @@ CUresult cuCtxCreate_v2 ( CUcontext* pctx, unsigned int  flags, CUdevice dev ){
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
-    free(entry);
+    pthread_cleanup_pop(1);
     return res;
 }
 
@@ -428,8 +469,10 @@ CUresult cuCtxCreate_v3 ( CUcontext* pctx, CUexecAffinityParam* paramsArray, int
     created_context_t *entry = malloc(sizeof(*entry));
     /* Without a record its charge could never be refunded. */
     if (entry == NULL) return CUDA_ERROR_OUT_OF_MEMORY;
-    pthread_mutex_t *legacy = legacy_context_lock();
     CUresult res;
+    /* Waiting at the memory-op gate can be cancelled; free the record then. */
+    pthread_cleanup_push(free_entry_cleanup, &entry);
+    pthread_mutex_t *legacy = legacy_context_lock();
     LOG_DEBUG("into cuCtxCreate_v3 pctx=%p paramsArray=%p numParams=%d flags=%d dev=%d",
               pctx, paramsArray, numParams, flags, dev);
     pthread_cleanup_push(unlock_legacy_context_cleanup, legacy);
@@ -445,7 +488,7 @@ CUresult cuCtxCreate_v3 ( CUcontext* pctx, CUexecAffinityParam* paramsArray, int
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
-    free(entry);
+    pthread_cleanup_pop(1);
     return res;
 }
 
@@ -483,8 +526,10 @@ CUresult cuCtxCreate_v4(CUcontext* pctx, CUctxCreateParams* ctxCreateParams, uns
     created_context_t *entry = malloc(sizeof(*entry));
     /* Without a record its charge could never be refunded. */
     if (entry == NULL) return CUDA_ERROR_OUT_OF_MEMORY;
-    pthread_mutex_t *legacy = legacy_context_lock();
     CUresult res;
+    /* Waiting at the memory-op gate can be cancelled; free the record then. */
+    pthread_cleanup_push(free_entry_cleanup, &entry);
+    pthread_mutex_t *legacy = legacy_context_lock();
     LOG_DEBUG("into cuCtxCreate_v4 pctx=%p ctxCreateParams=%p flags=%d dev=%d", pctx, ctxCreateParams, flags, dev);
     pthread_cleanup_push(unlock_legacy_context_cleanup, legacy);
     memory_op_enter();
@@ -499,7 +544,7 @@ CUresult cuCtxCreate_v4(CUcontext* pctx, CUctxCreateParams* ctxCreateParams, uns
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
-    free(entry);
+    pthread_cleanup_pop(1);
     return res;
 }
 

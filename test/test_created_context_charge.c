@@ -83,7 +83,18 @@ static int outside_gate;
 static int add_misses;
 static int rm_misses;
 
-void memory_op_enter(void) { __atomic_add_fetch(&memory_op_depth, 1, __ATOMIC_SEQ_CST); }
+/* When set, the next wait at the memory-op gate is cancelled, as a
+ * pthread_cancel arriving while the gate waits for a memory sample would. */
+static int cancel_at_gate;
+
+void memory_op_enter(void) {
+    if (cancel_at_gate) {
+        cancel_at_gate = 0;
+        pthread_cancel(pthread_self());
+        pthread_testcancel();
+    }
+    __atomic_add_fetch(&memory_op_depth, 1, __ATOMIC_SEQ_CST);
+}
 void memory_op_leave(void) { __atomic_sub_fetch(&memory_op_depth, 1, __ATOMIC_SEQ_CST); }
 uint64_t graph_sync_begin(void) { return 0; }
 void graph_synchronized(CUcontext ctx, CUstream stream, int whole_context,
@@ -199,6 +210,11 @@ static CUresult driver_get_id(CUcontext ctx, unsigned long long *id) {
 
 static void *detach_thread(void *arg) {
     return (void *)(uintptr_t)cuCtxDetach((CUcontext)arg);
+}
+
+static void *cancelled_create_thread(void *arg) {
+    cancel_at_gate = 1;
+    return (void *)(uintptr_t)cuCtxCreate_v2((CUcontext *)arg, 0, 0);
 }
 
 static void *create_thread(void *arg) {
@@ -340,6 +356,49 @@ int main(void) {
     EXPECT(charged == 8192);
     EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
     EXPECT(charged == 0);
+
+    /* a context created while its size is unknown is charged by the first
+     * sizing that works, and refunded once */
+    context_size = 0;
+    lazy_size = 0;
+    EXPECT(cuCtxCreate_v2(&a, 0, 0) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+    lazy_size = 8192;
+    EXPECT(cuCtxCreate_v2(&b, 0, 0) == CUDA_SUCCESS);
+    EXPECT(charged == 2 * 8192);
+    EXPECT(cuCtxDestroy_v2(a) == CUDA_SUCCESS);
+    EXPECT(charged == 8192);
+    EXPECT(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
+    /* one destroyed before any sizing works was never charged, so its
+     * destroy refunds nothing */
+    context_size = 0;
+    lazy_size = 0;
+    EXPECT(cuCtxCreate_v2(&a, 0, 0) == CUDA_SUCCESS);
+    EXPECT(cuCtxDestroy_v2(a) == CUDA_SUCCESS);
+    lazy_size = 8192;
+    EXPECT(cuCtxCreate_v2(&b, 0, 0) == CUDA_SUCCESS);
+    EXPECT(charged == 8192);
+    EXPECT(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
+    /* a create cancelled at the memory-op gate releases its locks and its
+     * record, and charges nothing */
+    {
+        pthread_t t;
+        void *r;
+        CUcontext unused = NULL;
+        pthread_create(&t, NULL, cancelled_create_thread, &unused);
+        pthread_join(t, &r);
+        EXPECT(r == PTHREAD_CANCELED);
+        EXPECT(memory_op_depth == 0);
+        EXPECT(charged == 0);
+        EXPECT(cuCtxCreate_v2(&d, 0, 0) == CUDA_SUCCESS);
+        EXPECT(charged == 8192);
+        EXPECT(cuCtxDestroy_v2(d) == CUDA_SUCCESS);
+        EXPECT(charged == 0);
+    }
 
     /* The races below need a driver with context IDs, as no legacy lock
      * then serializes these calls. */
