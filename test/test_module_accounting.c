@@ -1556,10 +1556,11 @@ static int test_b5_child_graph_move_gated(void) {
 }
 #endif
 
-static void *mem_host_alloc_worker(void *arg) {
+int check_oom(void);
+
+static void *check_oom_worker(void *arg) {
     (void)arg;
-    void *hp = NULL;
-    (void)cuMemHostAlloc(&hp, 4096, 0);
+    (void)check_oom();
     return NULL;
 }
 
@@ -1601,7 +1602,7 @@ static int test_b6_check_oom_trim_atomic(void) {
     b6_pause_in_trim = 1;
     b6_in_trim = 0;
     pthread_mutex_unlock(&inflight_gate);
-    REQUIRE(pthread_create(&worker, NULL, mem_host_alloc_worker, NULL) == 0);
+    REQUIRE(pthread_create(&worker, NULL, check_oom_worker, NULL) == 0);
     pthread_mutex_lock(&inflight_gate);
     while (!b6_in_trim) {
         pthread_cond_wait(&inflight_cond, &inflight_gate);
