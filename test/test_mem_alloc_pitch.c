@@ -38,6 +38,7 @@ static int g_driver_pitch_calls;
 static int g_driver_free_calls;
 static CUdeviceptr g_last_freed;
 static CUresult g_driver_pitch_result = CUDA_SUCCESS;
+static CUresult g_driver_free_result = CUDA_SUCCESS;
 static size_t g_driver_pitch_out = 512;
 static CUdeviceptr g_next_ptr = 0x2000ULL;
 
@@ -148,7 +149,7 @@ static CUresult stub_cuMemAllocPitch_v2(CUdeviceptr *dptr, size_t *pPitch,
 static CUresult stub_cuMemFree_v2(CUdeviceptr dptr) {
     g_driver_free_calls++;
     g_last_freed = dptr;
-    return CUDA_SUCCESS;
+    return g_driver_free_result;
 }
 
 static void reset_state(void) {
@@ -162,6 +163,7 @@ static void reset_state(void) {
     g_driver_free_calls = 0;
     g_last_freed = 0;
     g_driver_pitch_result = CUDA_SUCCESS;
+    g_driver_free_result = CUDA_SUCCESS;
     g_driver_pitch_out = 512;
 }
 
@@ -335,6 +337,40 @@ static void test_valid_alignment_and_rollbacks(void) {
     check_eq("driver pitch overflow status", res, CUDA_ERROR_OUT_OF_MEMORY);
     check_eq("driver pitch overflow free calls", g_driver_free_calls, 1);
     check_u64("driver pitch overflow usage", g_usage[0], 0);
+
+    /* Rollback free failure must preserve quota charge (alignment delta). */
+    reset_state();
+    g_limit[0] = 256 * KIB;
+    g_driver_pitch_out = 512;
+    g_driver_free_result = CUDA_ERROR_UNKNOWN;
+    res = cuMemAllocPitch_v2(&dptr, &pitch, 100, 1024, 16);
+    check_eq("failed free delta oom status", res, CUDA_ERROR_OUT_OF_MEMORY);
+    check_eq("failed free delta oom free calls", g_driver_free_calls, 1);
+    check_eq("failed free delta oom rm calls", g_rm_calls, 0);
+    check_u64("failed free delta oom keeps charge", g_usage[0], 112 * KIB);
+
+    /* Rollback free failure must preserve quota charge (pitch overflow). */
+    reset_state();
+    g_limit[0] = 1 * MIB;
+    g_driver_pitch_out = SIZE_MAX;
+    g_driver_free_result = CUDA_ERROR_UNKNOWN;
+    res = cuMemAllocPitch_v2(&dptr, &pitch, 64, 2, 16);
+    check_eq("failed free overflow status", res, CUDA_ERROR_OUT_OF_MEMORY);
+    check_eq("failed free overflow free calls", g_driver_free_calls, 1);
+    check_eq("failed free overflow rm calls", g_rm_calls, 0);
+    check_u64("failed free overflow keeps charge", g_usage[0], 128);
+
+    /* Missing cuMemFree_v2 entry during rollback must not crash or refund. */
+    reset_state();
+    g_limit[0] = 256 * KIB;
+    g_driver_pitch_out = 512;
+    cuda_library_entry[OVERRIDE_cuMemFree_v2].fn_ptr = NULL;
+    res = cuMemAllocPitch_v2(&dptr, &pitch, 100, 1024, 16);
+    cuda_library_entry[OVERRIDE_cuMemFree_v2].fn_ptr = stub_cuMemFree_v2;
+    check_eq("missing free entry status", res, CUDA_ERROR_OUT_OF_MEMORY);
+    check_eq("missing free entry free calls", g_driver_free_calls, 0);
+    check_eq("missing free entry rm calls", g_rm_calls, 0);
+    check_u64("missing free entry keeps charge", g_usage[0], 112 * KIB);
 }
 
 int main(void) {

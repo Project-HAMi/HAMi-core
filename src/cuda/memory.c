@@ -568,6 +568,20 @@ CUresult cuMemAllocManaged(CUdeviceptr* dptr, size_t bytesize, unsigned int flag
     return res;
 }
 
+static void rollback_pitch_alloc(CUdevice dev, CUdeviceptr dptr, size_t bytes) {
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree_v2) == NULL) {
+        LOG_WARN("cuMemAllocPitch_v2 rollback: cuMemFree_v2 unavailable, keeping %zu bytes charged", bytes);
+        return;
+    }
+    CUresult free_res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFree_v2, dptr);
+    if (free_res == CUDA_SUCCESS) {
+        release_device_memory(dev, bytes);
+    } else {
+        LOG_WARN("cuMemAllocPitch_v2 rollback: cuMemFree_v2 failed (res=%d), keeping %zu bytes charged",
+                 free_res, bytes);
+    }
+}
+
 CUresult cuMemAllocPitch_v2(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInBytes,
                                       size_t Height, unsigned int ElementSizeBytes) {
     LOG_DEBUG("cuMemAllocPitch_v2 dptr=%p (%ld,%ld)",dptr,WidthInBytes,Height);
@@ -608,16 +622,14 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInByt
     }
     /* Driver pitch may exceed guess_pitch due to alignment; account for real size. */
     if (Height != 0 && *pPitch > SIZE_MAX / Height) {
-        CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFree_v2, *dptr);
-        release_device_memory(dev, bytesize);
+        rollback_pitch_alloc(dev, *dptr, bytesize);
         memory_op_leave();
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     actual = *pPitch * Height;
     if (actual > bytesize) {
         if (reserve_device_memory(dev, actual - bytesize) != 0) {
-            CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFree_v2, *dptr);
-            release_device_memory(dev, bytesize);
+            rollback_pitch_alloc(dev, *dptr, bytesize);
             memory_op_leave();
             return CUDA_ERROR_OUT_OF_MEMORY;
         }
@@ -625,8 +637,7 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInByt
         release_device_memory(dev, bytesize - actual);
     }
     if (add_context_chunk_only(*dptr, actual, dev) != 0) {
-        CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFree_v2, *dptr);
-        release_device_memory(dev, actual);
+        rollback_pitch_alloc(dev, *dptr, actual);
         memory_op_leave();
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
