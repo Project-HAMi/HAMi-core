@@ -135,7 +135,6 @@ void module_forget_limit_charge(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
 void module_teardown_begin(void);
 void module_teardown_end(void);
 uint64_t module_teardown_snapshot(void);
-int module_teardown_overlapped(uint64_t snapshot);
 void module_context_destroyed(CUcontext ctx, cuuint64_t id);
 void module_primary_context(CUdevice dev, CUcontext ctx);
 void module_primary_context_released(CUdevice dev, int reset);

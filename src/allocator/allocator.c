@@ -2686,17 +2686,12 @@ void module_teardown_end(void) {
 }
 
 uint64_t module_teardown_snapshot(void) {
-    /* A teardown already under way counts as overlapping: report a value
-     * module_teardown_overlapped never matches. */
+    /* A teardown under way reads as 0, which never equals a reading taken
+     * with none under way, so it counts as overlapping. */
     if (__atomic_load_n(&ctx_teardown_active, __ATOMIC_SEQ_CST) > 0) {
         return 0;
     }
     return __atomic_load_n(&ctx_teardown_gen, __ATOMIC_SEQ_CST) | UINT64_C(1) << 63;
-}
-
-int module_teardown_overlapped(uint64_t snapshot) {
-    return __atomic_load_n(&ctx_teardown_active, __ATOMIC_SEQ_CST) > 0 ||
-           (__atomic_load_n(&ctx_teardown_gen, __ATOMIC_SEQ_CST) | UINT64_C(1) << 63) != snapshot;
 }
 
 void module_release_unloaded(CUmodule handle) {

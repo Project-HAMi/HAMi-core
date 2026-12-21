@@ -1,5 +1,6 @@
 #include <pthread.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "allocator/allocator.h"
 #include "include/libcuda_hook.h"
@@ -40,7 +41,12 @@ static void leave_memory_sampling_cleanup(void *unused) {
     memory_sampling_leave();
 }
 
-static int sample_unaccounted_self_bytes(CUdevice dev, int64_t *out) {
+/* Samples memory the process holds but HAMi-core has not charged. With
+ * teardown_gen it also reads the teardown generation, inside the sampling
+ * window: a context teardown runs as a memory op, so none is half done there
+ * and two equal readings mean no teardown ran between the samples. */
+static int sample_unaccounted_self_bytes(CUdevice dev, int64_t *out,
+                                         uint64_t *teardown_gen) {
     int32_t hostpid = 0;
     uint64_t tracked = 0;
     uint64_t nvml_used = 0;
@@ -50,21 +56,38 @@ static int sample_unaccounted_self_bytes(CUdevice dev, int64_t *out) {
     if (get_self_device_memory_snapshot(dev, &hostpid, &tracked) == 0 &&
         get_process_gpu_memory(hostpid, dev, &nvml_used) == 0) {
         *out = (int64_t)nvml_used - (int64_t)tracked;
+        if (teardown_gen != NULL) {
+            *teardown_gen = module_teardown_snapshot();
+        }
         ret = 0;
     }
     pthread_cleanup_pop(1);
     return ret;
 }
 
-static void begin_module_load(module_load_scope_t *scope) {
+/* A limit change retries a failed sample, so one dropped reading does not
+ * leave the change unmeasured. */
+#define LIMIT_SAMPLE_ATTEMPTS 3
+
+static int sample_with_retry(CUdevice dev, int attempts, int64_t *out,
+                             uint64_t *teardown_gen) {
+    for (int i = 0; i < attempts; i++) {
+        if (i > 0) {
+            usleep(1000);
+        }
+        if (sample_unaccounted_self_bytes(dev, out, teardown_gen) == 0) {
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void begin_module_load(module_load_scope_t *scope, int attempts) {
     /* module_load_lock protects the warning state across all cuModuleLoad* calls. */
     static int pre_load_failed[CUDA_DEVICE_MAX_COUNT];
 
     memset(scope, 0, sizeof(*scope));
     scope->dev = -1;
-    /* Taken before the baseline sample, so a context teardown that overlaps
-     * either sample is seen. */
-    scope->teardown_snapshot = module_teardown_snapshot();
     ENSURE_RUNNING();
     module_load_lock();
     scope->locked = 1;
@@ -76,7 +99,8 @@ static void begin_module_load(module_load_scope_t *scope) {
         scope->ctx != NULL &&
         CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetDevice, &scope->dev) == CUDA_SUCCESS) {
         scope->ctx_id = graph_context_id(scope->ctx);
-        scope->sampled = sample_unaccounted_self_bytes(scope->dev, &scope->before) == 0;
+        scope->sampled = sample_with_retry(scope->dev, attempts, &scope->before,
+                                           &scope->teardown_snapshot) == 0;
         int valid_dev = scope->dev >= 0 && scope->dev < CUDA_DEVICE_MAX_COUNT;
         if (!scope->sampled && (!valid_dev || !pre_load_failed[scope->dev])) {
             LOG_WARN("failed to sample pre-load GPU memory on dev=%d, skipping module accounting", scope->dev);
@@ -98,7 +122,7 @@ static CUresult finish_module_load(module_load_scope_t *scope,
     allocator_no_cancel_enter();
     int64_t after = 0;
     size_t size = 0;
-    if (sample_unaccounted_self_bytes(scope->dev, &after) == 0) {
+    if (sample_unaccounted_self_bytes(scope->dev, &after, NULL) == 0) {
         if (after > scope->before) {
             size = (size_t)(after - scope->before);
         }
@@ -160,11 +184,12 @@ static int limit_reserves_memory(CUlimit limit) {
     }
 }
 
-/* A change that cannot be measured, or whose samples a context teardown may
- * have changed, stays as the driver made it and leaves the context's limits
- * uncharged, as without limit accounting. Accounting fails the call only when a
- * measured raise does not fit the quota and the old limit can be put back;
- * if it cannot, the raise stays and is charged even over quota. */
+/* A change that cannot be measured after retries, or whose samples a context
+ * teardown may have changed, stays as the driver made it and leaves the
+ * context's limits uncharged, as without limit accounting. Accounting fails
+ * the call only when a measured raise does not fit the quota and the old limit
+ * can be put back; if it cannot, the raise stays and is charged even over
+ * quota. */
 static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
                                     int have_old, size_t old_value, CUresult res) {
     if (res != CUDA_SUCCESS) {
@@ -173,9 +198,11 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
     }
     allocator_no_cancel_enter();
     int64_t after = 0;
+    uint64_t teardown_after = 0;
     int measured = scope->sampled &&
-                   sample_unaccounted_self_bytes(scope->dev, &after) == 0 &&
-                   !module_teardown_overlapped(scope->teardown_snapshot);
+                   sample_with_retry(scope->dev, LIMIT_SAMPLE_ATTEMPTS, &after,
+                                     &teardown_after) == 0 &&
+                   teardown_after == scope->teardown_snapshot;
     if (scope->graph_quiesced) {
         module_graph_quiesce_leave();
         scope->graph_quiesced = 0;
@@ -221,7 +248,7 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
     module_load_scope_t scope = {0};
     CUresult res;
     pthread_cleanup_push(module_load_scope_cleanup, &scope);
-    begin_module_load(&scope);
+    begin_module_load(&scope, LIMIT_SAMPLE_ATTEMPTS);
     /* Read the old limit under the lock, so a rollback restores the limit
      * another thread may have just set instead of an older one. */
     have_old = CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetLimit) != NULL &&
@@ -256,7 +283,7 @@ CUresult cuModuleLoad(CUmodule *module, const char *fname) {
     module_load_scope_t scope = {0};
     CUresult res;
     pthread_cleanup_push(module_load_scope_cleanup, &scope);
-    begin_module_load(&scope);
+    begin_module_load(&scope, 1);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuModuleLoad, module, fname);
     res = finish_module_load(&scope, module, res);
     pthread_cleanup_pop(1);
@@ -268,7 +295,7 @@ CUresult cuModuleLoadData(CUmodule *module, const void *image) {
     module_load_scope_t scope = {0};
     CUresult res;
     pthread_cleanup_push(module_load_scope_cleanup, &scope);
-    begin_module_load(&scope);
+    begin_module_load(&scope, 1);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuModuleLoadData, module, image);
     res = finish_module_load(&scope, module, res);
     pthread_cleanup_pop(1);
@@ -281,7 +308,7 @@ CUresult cuModuleLoadDataEx(CUmodule *module, const void *image, unsigned int nu
     module_load_scope_t scope = {0};
     CUresult res;
     pthread_cleanup_push(module_load_scope_cleanup, &scope);
-    begin_module_load(&scope);
+    begin_module_load(&scope, 1);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuModuleLoadDataEx, module, image,
                              numOptions, options, optionValues);
     res = finish_module_load(&scope, module, res);
@@ -294,7 +321,7 @@ CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin) {
     module_load_scope_t scope = {0};
     CUresult res;
     pthread_cleanup_push(module_load_scope_cleanup, &scope);
-    begin_module_load(&scope);
+    begin_module_load(&scope, 1);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuModuleLoadFatBinary, module, fatCubin);
     res = finish_module_load(&scope, module, res);
     pthread_cleanup_pop(1);

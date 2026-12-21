@@ -63,9 +63,9 @@ static void leave_ctx_memory_op_cleanup(void *unused) {
     memory_op_leave();
 }
 
-static void end_teardown_cleanup(void *unused) {
-    (void)unused;
-    module_teardown_end();
+/* arg is NULL, or points to a flag that says whether the teardown began. */
+static void end_teardown_cleanup(void *arg) {
+    if (arg == NULL || *(int *)arg) module_teardown_end();
 }
 
 /* Successful retains minus releases through this hook, per device. */
@@ -167,8 +167,14 @@ CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
     pthread_cleanup_push(unlock_primary_context, &locks);
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
-    module_teardown_begin();
-    pthread_cleanup_push(end_teardown_cleanup, NULL);
+    // Retains and releases through this hook change the count under the
+    // device lock, so a count above one here means another reference stays
+    // and the driver frees nothing. Only a release that may free the context
+    // is marked as a teardown, which makes limit changes that overlap it go
+    // unmeasured.
+    int tearing_down = primary_context_release_is_final(dev);
+    if (tearing_down) module_teardown_begin();
+    pthread_cleanup_push(end_teardown_cleanup, &tearing_down);
     graph_primary_context_prepare_release(dev);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuDevicePrimaryCtxRelease_v2,dev);
     driver_admission_release(&lease_fd);

@@ -368,7 +368,16 @@ int get_process_gpu_memory(pid_t hostpid, int cudadev, uint64_t *used) {
     return 0;
 }
 
+/* Run an empty context teardown after the lock is taken and before the
+ * baseline sample, as one that finished while this call waited for it. */
+static int fake_teardown_before_baseline;
+
 static CUresult stub_ctx_get_current(CUcontext *pctx) {
+    if (fake_teardown_before_baseline) {
+        fake_teardown_before_baseline = 0;
+        module_teardown_begin();
+        module_teardown_end();
+    }
     *pctx = current_ctx;
     return CUDA_SUCCESS;
 }
@@ -966,6 +975,10 @@ static size_t fake_refused_stack_limit;
  * none), as if cuCtxDestroy ran on another thread between the samples. */
 static size_t fake_teardown_frees;
 
+/* Release one primary context reference between the samples, as another
+ * thread dropping one of two references would. */
+static int fake_release_primary_during_set;
+
 static CUresult stub_ctx_set_limit(CUlimit limit, size_t value) {
     if (current_ctx == NULL) {
         return CUDA_ERROR_INVALID_CONTEXT;
@@ -974,6 +987,12 @@ static CUresult stub_ctx_set_limit(CUlimit limit, size_t value) {
         module_teardown_begin();
         fake_nvml_used -= fake_teardown_frees;
         module_teardown_end();
+    }
+    if (fake_release_primary_during_set) {
+        fake_release_primary_during_set = 0;
+        if (cuDevicePrimaryCtxRelease_v2(TEST_DEV) != CUDA_SUCCESS) {
+            return CUDA_ERROR_UNKNOWN;
+        }
     }
     if (limit == CU_LIMIT_PERSISTING_L2_CACHE_SIZE) {
         return CUDA_ERROR_UNSUPPORTED_LIMIT;
@@ -1785,14 +1804,17 @@ static int test_ctx_set_limit_charge(void) {
     REQUIRE(nvml_samples_at_get_limit == 1);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 48 * MIB);
 
-    /* No baseline: the raise is applied as without HAMi-core and the
-     * context's limits are left uncharged, instead of failing the call. */
+    /* No baseline even after retries: the raise is applied as without
+     * HAMi-core and the context's limits are left uncharged, instead of
+     * failing the call. */
     nvml_samples = 0;
     nvml_fail_sample = 1;
+    nvml_fail_count = 100;
     REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 64 * 1024) == CUDA_SUCCESS);
     REQUIRE(fake_stack_limit == 64 * 1024);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
     REQUIRE(current_context_size() == base_ctx);
+    nvml_fail_count = 0;
     nvml_fail_sample = 0;
 
     /* The next measured change charges only its own growth. */
@@ -1800,13 +1822,15 @@ static int test_ctx_set_limit_charge(void) {
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 16 * MIB);
     REQUIRE(current_context_size() == base_ctx + 16 * MIB);
 
-    /* No sample after a lower limit: it applies and the charge is dropped,
-     * so the lower limit is never over-counted. */
+    /* No sample after a lower limit, even after retries: it applies and the
+     * charge is dropped, so the lower limit is never over-counted. */
     nvml_samples = 0;
     nvml_fail_sample = 2;
+    nvml_fail_count = 100;
     REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 16 * 1024) == CUDA_SUCCESS);
     REQUIRE(fake_stack_limit == 16 * 1024);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    nvml_fail_count = 0;
     nvml_fail_sample = 0;
 
     /* A raise after that is charged from the limit the driver now has. */
@@ -1894,6 +1918,94 @@ static int test_ctx_set_limit_teardown_overlap(void) {
     REQUIRE(cuCtxDestroy_v2(ctx) == CUDA_SUCCESS);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
     REQUIRE(oom_check(TEST_DEV, 1) == 0);
+    return 0;
+}
+
+/* One failed sample is retried, so a single dropped reading neither drops
+ * the context's charge nor leaves a change uncharged. The quota is 512 MiB. */
+static int test_ctx_set_limit_sample_retry(void) {
+    CUcontext ctx = (CUcontext)(uintptr_t)0x350;
+    current_ctx = ctx;
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 16 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 16 * MIB);
+
+    /* 16 -> 4 with the sample after the change dropped once. */
+    nvml_samples = 0;
+    nvml_fail_sample = 2;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 4 * 1024) == CUDA_SUCCESS);
+    nvml_fail_sample = 0;
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 4 * MIB);
+
+    /* 4 -> 16 is charged in full. */
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 16 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 16 * MIB);
+
+    /* The same limit again with the baseline dropped once keeps the charge. */
+    nvml_samples = 0;
+    nvml_fail_sample = 1;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 16 * 1024) == CUDA_SUCCESS);
+    nvml_fail_sample = 0;
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 16 * MIB);
+
+    /* A raise with the baseline dropped once is charged. */
+    nvml_samples = 0;
+    nvml_fail_sample = 1;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 32 * 1024) == CUDA_SUCCESS);
+    nvml_fail_sample = 0;
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 32 * MIB);
+
+    REQUIRE(cuCtxDestroy_v2(ctx) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    REQUIRE(oom_check(TEST_DEV, 1) == 0);
+    return 0;
+}
+
+/* Releasing one of two primary context references frees nothing, so a limit
+ * change that overlaps it is still measured and keeps its charge. */
+static int test_ctx_set_limit_nonfinal_release(void) {
+    CUcontext retained = NULL;
+    REQUIRE(primary_refcount == 0);
+    uint64_t before_retain = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuDevicePrimaryCtxRetain(&retained, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(cuDevicePrimaryCtxRetain(&retained, TEST_DEV) == CUDA_SUCCESS);
+    current_ctx = retained;
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 16 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 16 * MIB);
+
+    fake_release_primary_during_set = 1;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 24 * 1024) == CUDA_SUCCESS);
+    REQUIRE(fake_release_primary_during_set == 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 24 * MIB);
+
+    /* The same call with no change keeps the charge too. */
+    REQUIRE(cuDevicePrimaryCtxRetain(&retained, TEST_DEV) == CUDA_SUCCESS);
+    fake_release_primary_during_set = 1;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 24 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 24 * MIB);
+
+    fake_nvml_used -= 24 * MIB;
+    REQUIRE(cuDevicePrimaryCtxRelease_v2(TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(primary_refcount == 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_retain);
+    return 0;
+}
+
+/* A teardown that finished while the call waited for the lock is before the
+ * baseline, so it does not make the change unmeasured. */
+static int test_ctx_set_limit_teardown_before_baseline(void) {
+    CUcontext ctx = (CUcontext)(uintptr_t)0x360;
+    current_ctx = ctx;
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 16 * 1024) == CUDA_SUCCESS);
+    fake_teardown_before_baseline = 1;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 32 * 1024) == CUDA_SUCCESS);
+    REQUIRE(fake_teardown_before_baseline == 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 32 * MIB);
+    REQUIRE(cuCtxDestroy_v2(ctx) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
     return 0;
 }
 
@@ -2230,6 +2342,12 @@ static int run_tests(void) {
                                      "ctx_set_limit_teardown_overlap");
     extra_fails += run_isolated_case(test_limit_charge_needs_entry,
                                      "limit_charge_needs_entry");
+    extra_fails += run_isolated_case(test_ctx_set_limit_sample_retry,
+                                     "ctx_set_limit_sample_retry");
+    extra_fails += run_isolated_case(test_ctx_set_limit_nonfinal_release,
+                                     "ctx_set_limit_nonfinal_release");
+    extra_fails += run_isolated_case(test_ctx_set_limit_teardown_before_baseline,
+                                     "ctx_set_limit_teardown_before_baseline");
     REQUIRE(extra_fails == 0);
 
     return 0;
