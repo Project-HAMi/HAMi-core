@@ -365,7 +365,20 @@ CUresult cuLibraryEnumerateKernels(CUkernel *kernels, unsigned int numKernels, C
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuLibraryEnumerateKernels,
                                       kernels, numKernels, lib);
     if (res == CUDA_SUCCESS && kernels != NULL) {
-        for (unsigned int i = 0; i < numKernels; i++) {
+        /* The driver fills only as many entries as the library has kernels
+         * and leaves the rest of the buffer as it was, where another
+         * library's kernels may still be. If the count is unknown, none is
+         * registered rather than one under the wrong library. */
+        unsigned int count = 0;
+        if (CUDA_FIND_ENTRY(cuda_library_entry, cuLibraryGetKernelCount) == NULL ||
+            CUDA_OVERRIDE_CALL(cuda_library_entry, cuLibraryGetKernelCount,
+                               &count, lib) != CUDA_SUCCESS) {
+            count = 0;
+        }
+        if (count > numKernels) {
+            count = numKernels;
+        }
+        for (unsigned int i = 0; i < count; i++) {
             module_kernel_register(kernels[i], lib);
         }
     }

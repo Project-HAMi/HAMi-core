@@ -1106,12 +1106,22 @@ static CUresult stub_library_get_kernel(CUkernel *kernel, CUlibrary library, con
 }
 
 #if CUDA_VERSION >= 12040
+/* A fake library has one kernel. Like the driver, enumeration fills only
+ * that entry and leaves the rest of a larger buffer as it was. */
 static CUresult stub_library_enumerate_kernels(CUkernel *kernels, unsigned int n,
                                                CUlibrary library) {
-    if (fake_library((uintptr_t)library) == NULL || n != 1) {
+    if (fake_library((uintptr_t)library) == NULL || n == 0) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     kernels[0] = KERNEL_OF((uintptr_t)library);
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_library_get_kernel_count(unsigned int *count, CUlibrary library) {
+    if (fake_library((uintptr_t)library) == NULL) {
+        return CUDA_ERROR_INVALID_HANDLE;
+    }
+    *count = 1;
     return CUDA_SUCCESS;
 }
 #endif
@@ -1325,6 +1335,8 @@ static void init_stub_table(void) {
 #if CUDA_VERSION >= 12040
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLibraryEnumerateKernels)].fn_ptr =
         (void *)stub_library_enumerate_kernels;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLibraryGetKernelCount)].fn_ptr =
+        (void *)stub_library_get_kernel_count;
 #endif
 #endif
 }
@@ -2361,6 +2373,26 @@ static int test_l13_enumerated_kernels(void) {
     REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
     REQUIRE(fake_nvml_used == 0);
+
+    /* A buffer larger than B's kernel count still holds A's kernel after B
+     * is enumerated into it. That entry stays A's, so the memory its first
+     * use places is refunded when A is unloaded. */
+    CUlibrary a = NULL, b = NULL;
+    CUkernel buf[2] = {NULL, NULL};
+    REQUIRE(cuLibraryLoadData(&a, "a", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryLoadData(&b, "b", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryEnumerateKernels(&buf[1], 1, a) == CUDA_SUCCESS);
+    CUkernel saved = buf[1];
+    REQUIRE(cuLibraryEnumerateKernels(buf, 2, b) == CUDA_SUCCESS);
+    REQUIRE(buf[1] == saved);
+    REQUIRE(cuLaunchKernel((CUfunction)saved, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) ==
+            CUDA_SUCCESS);
+    REQUIRE(library_charge() == 64 * MIB);
+    REQUIRE(cuLibraryUnload(a) == CUDA_SUCCESS);
+    REQUIRE(fake_nvml_used == 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    REQUIRE(cuLibraryUnload(b) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
     return 0;
 }
 #endif
