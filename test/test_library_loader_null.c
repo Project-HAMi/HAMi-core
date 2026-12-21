@@ -31,6 +31,7 @@ static int g_dlsym_handle_calls = 0;
 static int g_fake_cuda_sym = 0;
 static int g_fake_nvml_sym = 0;
 static int g_fake_lib_handle = 0;
+static int g_fake_uuid_sym = 0;
 
 void *__wrap_dlopen(const char *filename, int flags) {
     (void)filename;
@@ -66,6 +67,11 @@ static void *stub_dlsym(void *handle, const char *symbol) {
     }
     if (strcmp(symbol, "nvmlInit") == 0) {
         return &g_fake_nvml_sym;
+    }
+    /* A pre-11.4 driver: only the unversioned spelling, and only in the
+     * dlopen'ed handle (RTLD_NEXT cannot see it). */
+    if (strcmp(symbol, "cuDeviceGetUuid") == 0) {
+        return &g_fake_uuid_sym;
     }
     return NULL;
 }
@@ -130,6 +136,13 @@ int main(void) {
           "cuda loader closes valid dlopen handle");
     check(cuda_library_entry[OVERRIDE_cuInit].fn_ptr == &g_fake_cuda_sym,
           "cuda loader resolves cuInit from valid handle");
+
+    /* 3b. An entry missing from the driver falls back to its older spelling
+     * in the dlopen'ed handle, not only through RTLD_NEXT. libvgpu.so does
+     * not link libcuda, so RTLD_NEXT misses a driver the application opened
+     * with RTLD_LOCAL. */
+    check(cuda_library_entry[OVERRIDE_cuDeviceGetUuid_v2].fn_ptr == &g_fake_uuid_sym,
+          "cuda loader resolves cuDeviceGetUuid_v2 to the older spelling in the handle");
 
     /* 4. load_nvml_libraries() with dlopen() == NULL must not call
      * real_dlsym(NULL, ...) or dlclose(NULL). */
