@@ -2331,8 +2331,8 @@ static CUresult allocate_captured(CUdeviceptr *address, size_t size, CUdevice de
     return res;
 }
 
-/** Resolve the device whose current pool cuMemAllocAsync will use. */
-static CUresult async_stream_device(CUstream stream, CUdevice *dev) {
+/** Default streams use the current context. An explicit stream has its own owner. */
+CUresult resolve_stream_device(CUstream stream, CUdevice *dev) {
     if (stream == NULL || stream == CU_STREAM_LEGACY || stream == CU_STREAM_PER_THREAD)
         return cuCtxGetDevice(dev);
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetDevice) != NULL)
@@ -2367,7 +2367,7 @@ static CUresult async_stream_device(CUstream stream, CUdevice *dev) {
 int add_chunk_async(CUdeviceptr *address, size_t size, CUstream hStream) {
     size_t addr = 0;
     CUdevice dev;
-    CUresult res = async_stream_device(hStream, &dev);
+    CUresult res = resolve_stream_device(hStream, &dev);
     if (res != CUDA_SUCCESS) return res;
     int capturing;
     res = allocate_captured(address, size, dev, NULL, hStream, 0, &capturing);

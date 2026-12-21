@@ -299,6 +299,7 @@ typedef struct vmm_map_entry vmm_map_entry;
 int vmm_map_begin(CUmemGenericAllocationHandle handle, vmm_map_entry **out);
 void vmm_map_end(vmm_map_entry *m, CUdeviceptr ptr, int mapped);
 void vmm_unmapped(CUdeviceptr ptr, size_t size);
+CUresult resolve_stream_device(CUstream stream, CUdevice *dev);
 int allocate_async_raw(CUdeviceptr *dptr, size_t size, CUstream hStream);
 int allocate_from_pool_async_raw(CUdeviceptr *dptr, size_t size, CUmemoryPool pool, CUstream hStream);
 int free_raw_async(CUdeviceptr dptr, CUstream hStream);

@@ -72,7 +72,8 @@ static int limited_launches;
 void pre_launch_kernel(void) {}
 int is_gpu_core_limit_enabled(void) { return 0; }
 int wait_status_self(int status) { (void)status; return 1; }
-void rate_limiter(int64_t grids, int64_t blocks) {
+void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
+    (void)stream;
     limited_threads += grids * blocks;
     limited_launches++;
 }
