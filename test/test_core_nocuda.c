@@ -2,7 +2,8 @@
  * Copyright 2026 Project-HAMi Authors.
  *
  * HAMi-core without libcuda.so.1 (graphics-only container): every CUDA
- * entry stays NULL, so the exported API must not call the driver.
+ * entry stays NULL, so the exported API reports no CUDA device and never
+ * calls the driver.
  */
 #include <dlfcn.h>
 #include <stdint.h>
@@ -82,9 +83,9 @@ nvmlReturn_t nvmlDeviceGetUUID(nvmlDevice_t device, char *uuid, unsigned int len
 int main(void) {
     setenv("LIBCUDA_LOG_LEVEL", "0", 0);
     log_utils_init();
-    check(hami_core_init() == -1, "init is pending without the driver");
-    check(hami_core_init() == -1, "a later init is still pending");
-    check(hami_core_nvml_to_cuda(0) == -2, "the CUDA ordinal is not known yet");
+    check(hami_core_init() == -2, "no CUDA device without the driver");
+    check(hami_core_init() == -2, "a later init gives the same answer");
+    check(hami_core_nvml_to_cuda(0) == -1, "no NVML device maps to a CUDA ordinal");
     if (failures != 0) {
         fprintf(stderr, "%d assertion(s) failed\n", failures);
         return 1;

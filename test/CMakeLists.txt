@@ -710,8 +710,8 @@ set_tests_properties(nvml_map_restore_retry nvml_map_restore_populated
     PROPERTIES TIMEOUT 10
     ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:nvml_retry_fixture>")
 
-# Without libcuda.so.1 (a graphics-only container) HAMi-core stays pending
-# and never calls the CUDA driver.
+# Without libcuda.so.1 (a graphics-only container) HAMi-core reports no CUDA
+# device and never calls the CUDA driver.
 add_test(NAME core_nocuda COMMAND test_core_nocuda)
 set_tests_properties(core_nocuda PROPERTIES TIMEOUT 10)
 
