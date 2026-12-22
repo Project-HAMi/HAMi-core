@@ -232,6 +232,14 @@ size_t get_limit_from_env(const char* env_name) {
     return value;
 }
 
+/* Process-local lock for the UUID slots: held only while a slot is copied
+ * in init_device_info() and while slots are read for a lookup, never across
+ * an NVML call. g_uuid_table_lock cannot serve here, because
+ * ensure_device_uuid_table() holds it across nvmlInit_v2(), whose postInit
+ * runs init_device_info(). Writers in other processes sharing the region are
+ * not covered. Re-initialized in a fork child. */
+static pthread_mutex_t g_uuid_slot_lock = PTHREAD_MUTEX_INITIALIZER;
+
 int init_device_info() {
     unsigned int i,nvmlDevicesCount;
     CHECK_NVML_API(nvmlDeviceGetCount_v2(&nvmlDevicesCount));
@@ -259,7 +267,9 @@ int init_device_info() {
          * permission, which would shift every later GPU into the wrong slot. */
         if (nvmlDeviceGetHandleByIndex_v2(i, &dev) == NVML_SUCCESS &&
             nvmlDeviceGetUUID(dev, uuid_buf, sizeof(uuid_buf)) == NVML_SUCCESS) {
+            pthread_mutex_lock(&g_uuid_slot_lock);
             memcpy(region_info.shared_region->uuids[i], uuid_buf, sizeof(uuid_buf));
+            pthread_mutex_unlock(&g_uuid_slot_lock);
         }
     }
     /* Publish the full device count. A slot never filled because its GPU
@@ -340,12 +350,41 @@ static int uuid_table_complete(void) {
     unsigned int n = (unsigned int)region_info.shared_region->device_num;
     if (n == 0) return 0;
     if (n > CUDA_DEVICE_MAX_COUNT) n = CUDA_DEVICE_MAX_COUNT;
+    int complete = 1;
+    pthread_mutex_lock(&g_uuid_slot_lock);
     for (unsigned int i = 0; i < n; i++) {
         uint8_t bin[16];
-        if (parse_device_uuid_str(region_info.shared_region->uuids[i], bin) != 0)
-            return 0;
+        if (parse_device_uuid_str(region_info.shared_region->uuids[i], bin) != 0) {
+            complete = 0;
+            break;
+        }
     }
-    return 1;
+    pthread_mutex_unlock(&g_uuid_slot_lock);
+    return complete;
+}
+
+/* Index of the first slot holding raw_uuid, or -1. Sets *incomplete when a
+ * slot is empty or does not parse. Reads under g_uuid_slot_lock. */
+static int scan_uuid_slots(const uint8_t raw_uuid[16], unsigned int n,
+                           int *incomplete) {
+    int result = -1;
+    *incomplete = 0;
+    pthread_mutex_lock(&g_uuid_slot_lock);
+    for (unsigned int i = 0; i < n; i++) {
+        uint8_t bin[16];
+        if (parse_device_uuid_str(region_info.shared_region->uuids[i], bin) != 0) {
+            /* An empty or unparseable entry means a GPU's query failed,
+             * leaving the table partial. */
+            *incomplete = 1;
+            continue;
+        }
+        if (memcmp(bin, raw_uuid, 16) == 0) {
+            result = (int)i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_uuid_slot_lock);
+    return result;
 }
 
 /* Re-collects the table when a GPU's query left a slot empty, at most once per
@@ -422,36 +461,17 @@ int nvml_index_for_device_uuid(const uint8_t raw_uuid[16]) {
     } else {
         if (n > CUDA_DEVICE_MAX_COUNT) n = CUDA_DEVICE_MAX_COUNT;
         int incomplete = 0;
-        for (unsigned int i = 0; i < n; i++) {
-            uint8_t bin[16];
-            if (parse_device_uuid_str(region_info.shared_region->uuids[i], bin) != 0) {
-                /* An empty or unparseable entry means a GPU's query failed,
-                 * leaving the table partial. Reporting a clean miss here would
-                 * let the Vulkan layer cache this UUID as untracked and skip
-                 * its limit, so report "not ready" instead. */
-                incomplete = 1;
-                continue;
-            }
-            if (memcmp(bin, raw_uuid, 16) == 0) {
-                result = (int)i;
-                break;
-            }
-        }
+        result = scan_uuid_slots(raw_uuid, n, &incomplete);
         if (result < 0 && incomplete) {
-            /* The UUID may belong to the GPU whose slot is empty. Re-collect
-             * (rate-limited) and look once more; a miss stays "not ready" so
-             * the Vulkan layer never caches that GPU as untracked. */
+            /* The UUID may belong to the GPU whose slot is empty. Reporting a
+             * clean miss would let the Vulkan layer cache it as untracked and
+             * skip its limit, so re-collect (rate-limited), look once more,
+             * and report "not ready" if it still misses. */
             result = -2;
             if (g_local_nvml_ok) {
                 recollect_if_incomplete_locked();
-                for (unsigned int i = 0; i < n; i++) {
-                    uint8_t bin[16];
-                    if (parse_device_uuid_str(region_info.shared_region->uuids[i], bin) == 0 &&
-                        memcmp(bin, raw_uuid, 16) == 0) {
-                        result = (int)i;
-                        break;
-                    }
-                }
+                int found = scan_uuid_slots(raw_uuid, n, &incomplete);
+                if (found >= 0) result = found;
             }
         }
     }
@@ -1562,6 +1582,7 @@ void child_reinit_flag() {
      * not exist in it; re-initialize rather than unlock (it is not the owner).
      * NVML must be re-initialized per process, so clear the readiness flag. */
     pthread_mutex_init(&g_uuid_table_lock, NULL);
+    pthread_mutex_init(&g_uuid_slot_lock, NULL);
     atomic_store_explicit(&g_nvml_ready, 0, memory_order_relaxed);
     g_last_collect_ms = 0;
     g_last_init_ms = 0;
