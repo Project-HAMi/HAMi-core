@@ -528,18 +528,13 @@ CUresult cuMemAlloc_v2(CUdeviceptr* dptr, size_t bytesize) {
     return CUDA_SUCCESS;
 }
 
+/* Pinned host memory (cuMemAllocHost, cuMemHostAlloc, cuMemHostRegister)
+ * lives in host RAM and is not charged to the device memory limit, so these
+ * calls are not refused when the device is over it. */
 CUresult cuMemAllocHost_v2(void** hptr, size_t bytesize) {
     LOG_DEBUG("cuMemAllocHost_v2 hptr=%p bytesize=%ld",hptr,bytesize);
     ENSURE_RUNNING();
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemAllocHost_v2, hptr, bytesize);
-    if (res != CUDA_SUCCESS) {
-        return res;
-    }
-    if (check_oom()) {
-        CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemFreeHost, *hptr);
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    }
-    return res;
+    return CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemAllocHost_v2, hptr, bytesize);
 }
 
 CUresult cuMemAllocManaged(CUdeviceptr* dptr, size_t bytesize, unsigned int flags) {
@@ -669,16 +664,7 @@ CUresult cuMemFreeHost(void* hptr) {
 CUresult cuMemHostAlloc(void** hptr, size_t bytesize, unsigned int flags) {
     LOG_DEBUG("cuMemHostAlloc hptr=%p bytesize=%lu",hptr,bytesize);
     ENSURE_RUNNING();
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemHostAlloc, hptr, bytesize, flags);
-    if (res != CUDA_SUCCESS) {
-        return res;
-    }
-    if (check_oom()) {
-        CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemFreeHost, *hptr);
-        *hptr = NULL;
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    }
-    return res;
+    return CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemHostAlloc, hptr, bytesize, flags);
 }
 
 
@@ -688,13 +674,6 @@ CUresult cuMemHostRegister_v2(void* hptr, size_t bytesize, unsigned int flags) {
     ENSURE_RUNNING();
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemHostRegister_v2, hptr, bytesize, flags);
     LOG_DEBUG("cuMemHostRegister_v2 returned :%d(%p:%ld)",res,hptr,bytesize);
-    if (res != CUDA_SUCCESS) {
-        return res;
-    }
-    if (check_oom()) {
-        CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemHostUnregister, hptr);
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    }
     return res;
 }
 
