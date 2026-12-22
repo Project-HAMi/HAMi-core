@@ -249,6 +249,7 @@ int init_device_info() {
         nvmlDevicesCount = CUDA_DEVICE_MAX_COUNT;
     }
     nvmlDevice_t dev;
+    int filled[CUDA_DEVICE_MAX_COUNT] = {0};
     for(i=0;i<nvmlDevicesCount;i++){
         /* Query into a local buffer and copy only on success. On a per-GPU
          * failure, leave the slot as it is and keep going instead of aborting
@@ -270,8 +271,29 @@ int init_device_info() {
             pthread_mutex_lock(&g_uuid_slot_lock);
             memcpy(region_info.shared_region->uuids[i], uuid_buf, sizeof(uuid_buf));
             pthread_mutex_unlock(&g_uuid_slot_lock);
+            filled[i] = 1;
         }
     }
+    /* A slot this pass could not query keeps what it held, but not when that
+     * is the UUID another slot now holds: an older build filled the table
+     * with the legacy lookup, which skips a device without permission, so its
+     * slot for that device can hold the next GPU's UUID. A lookup returns the
+     * first match, and that stale slot would win. */
+    pthread_mutex_lock(&g_uuid_slot_lock);
+    for (i = 0; i < nvmlDevicesCount; i++) {
+        if (filled[i]) continue;
+        for (unsigned int j = 0; j < nvmlDevicesCount; j++) {
+            if (filled[j] &&
+                strncmp(region_info.shared_region->uuids[i],
+                        region_info.shared_region->uuids[j],
+                        NVML_DEVICE_UUID_V2_BUFFER_SIZE) == 0) {
+                memset(region_info.shared_region->uuids[i], 0,
+                       NVML_DEVICE_UUID_V2_BUFFER_SIZE);
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_uuid_slot_lock);
     /* Publish the full device count. A slot never filled because its GPU
      * failed is reported as "not ready" (transient) by the UUID lookup. */
     region_info.shared_region->device_num = nvmlDevicesCount;

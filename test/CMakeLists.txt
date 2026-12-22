@@ -668,9 +668,11 @@ add_test(NAME nvml_uuid_table_count_fails
     COMMAND test_nvml_map_restore_retry count_fails)
 add_test(NAME nvml_map_no_identity_window
     COMMAND test_nvml_map_restore_retry no_identity_window)
+add_test(NAME nvml_uuid_table_legacy_slots
+    COMMAND test_nvml_map_restore_retry legacy_slots)
 set_tests_properties(nvml_map_restore_retry nvml_map_restore_populated
     nvml_uuid_table_recover nvml_uuid_table_gpu0_fails nvml_uuid_table_count_fails
-    nvml_map_no_identity_window
+    nvml_map_no_identity_window nvml_uuid_table_legacy_slots
     PROPERTIES TIMEOUT 10
     ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:nvml_retry_fixture>")
 
