@@ -9,6 +9,7 @@
 #include "include/log_utils.h"
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
+#include "include/real_dlsym.h"
 #include "include/utils.h"
 #include "include/nvml_override.h"
 #include "include/hostpid_broker.h"
@@ -75,38 +76,9 @@ static int driver_loader_lookup(void *handle) {
 
 static void initialize_dlsym(void) {
     if (real_dlsym == NULL) {
-        const char* glibc_versions[] = {
-                "GLIBC_2.2.5",  // for amd64
-                "GLIBC_2.17",   // for arm64
-                "GLIBC_2.3",
-                "GLIBC_2.4",
-                "GLIBC_2.10",
-                "GLIBC_2.18",
-                "GLIBC_2.22",
-                NULL
-        };
-        for (int i = 0; glibc_versions[i] != NULL; i++) {
-            real_dlsym = dlvsym(RTLD_NEXT, "dlsym", glibc_versions[i]);
-            if (real_dlsym != NULL) {
-                LOG_DEBUG("found dlsym with version: %s", glibc_versions[i]);
-                break;
-            }
-        }
-        if (real_dlsym == NULL) {
+        real_dlsym = hami_find_real_dlsym();
+        if (real_dlsym == NULL)
             LOG_ERROR("real dlsym not found");
-            void *libc_handle = dlopen("libc.so.6", RTLD_LAZY);
-            if (libc_handle) {
-                for (int i = 0; glibc_versions[i] != NULL; i++) {
-                    real_dlsym = dlvsym(libc_handle, "dlsym",
-                                        glibc_versions[i]);
-                    if (real_dlsym != NULL) {
-                        break;
-                    }
-                }
-            }
-            if (real_dlsym == NULL)
-                LOG_ERROR("real dlsym not found after trying libc.so.6");
-        }
     }
 }
 
@@ -1030,18 +1002,7 @@ void* __dlsym_hook_section_nvml(void* handle, const char* symbol) {
 void preInit(){
     log_utils_init();
     LOG_MSG("Initializing.....");
-    if (real_dlsym == NULL) {
-        real_dlsym = dlvsym(RTLD_NEXT,"dlsym","GLIBC_2.2.5");
-        if (real_dlsym == NULL) {
-            LOG_ERROR("real dlsym not found");
-            void *libc_handle = dlopen("libc.so.6", RTLD_LAZY);
-            if (libc_handle) {
-                real_dlsym = dlsym(libc_handle, "dlsym");
-            } else {
-                LOG_ERROR("real dlsym not found");
-            }
-        }
-    }
+    initialize_dlsym();
     load_cuda_libraries();
     ENSURE_INITIALIZED();
     pthread_atfork(hostpid_broker_admission_fork_prepare,

@@ -157,6 +157,16 @@ int main(void) {
     check(nvml_library_entry[0].fn_ptr == &g_fake_nvml_sym,
           "nvml loader resolves nvmlInit from valid handle");
 
+    /* 6. load_nvml_libraries() with NULL real_dlsym must find the real dlsym
+     * by itself. dlopen() fails here, so only the versioned RTLD_NEXT lookup
+     * can find it; on arm64 that is dlsym@GLIBC_2.17. */
+    reset_state();
+    real_dlsym = NULL;
+    g_fake_dlopen_result = NULL;
+    load_nvml_libraries();
+    check(real_dlsym != NULL,
+          "nvml loader finds the real dlsym when real_dlsym is NULL");
+
     if (g_failures != 0) {
         fprintf(stderr, "%d library loader assertion(s) failed\n", g_failures);
         return 1;

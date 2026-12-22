@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include <dlfcn.h>
 #include "include/libnvml_hook.h"
+#include "include/real_dlsym.h"
 #include "include/nvml-subset.h"
 #include "include/utils.h"
 #include "multiprocess/multiprocess_memory_limit.h"
@@ -276,17 +277,10 @@ void load_nvml_libraries() {
     char driver_filename[FILENAME_MAX];
 
     if (real_dlsym == NULL) {
-        real_dlsym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+        real_dlsym = hami_find_real_dlsym();
         if (real_dlsym == NULL) {
-            void *libc_handle = dlopen("libc.so.6", RTLD_LAZY);
-            if (libc_handle) {
-                real_dlsym = dlsym(libc_handle, "dlsym");
-                dlclose(libc_handle);
-            }
-            if (real_dlsym == NULL) {
-                LOG_ERROR("real dlsym not found");
-                return;
-            }
+            LOG_ERROR("real dlsym not found");
+            return;
         }
     }
     snprintf(driver_filename, FILENAME_MAX - 1, "%s", "libnvidia-ml.so.1");
