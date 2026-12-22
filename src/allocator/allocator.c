@@ -2461,6 +2461,10 @@ static module_alloc_entry_t *module_alloc_list;
  * that first use is sampled and charged to the library. */
 typedef struct module_kernel_use {
     CUcontext ctx;
+    /* The use ran but its post-launch sample failed: before is the baseline
+     * taken ahead of it, so the next sample can still charge the placement. */
+    int pending;
+    int64_t before;
     struct module_kernel_use *next;
 } module_kernel_use_t;
 
@@ -2516,6 +2520,16 @@ typedef struct module_ctx {
 } module_ctx_t;
 static module_ctx_t *module_created_ctxs;
 
+/* Eager libraries still loaded, with the part one context holds on dev.  The
+ * driver places them in every context created later as well. */
+typedef struct module_eager_lib {
+    CUmodule handle;
+    CUdevice dev;
+    size_t part;
+    struct module_eager_lib *next;
+} module_eager_lib_t;
+static module_eager_lib_t *module_eager_libs;
+
 static void clear_local_module_entries_locked(void) {
     while (module_alloc_list != NULL) {
         module_alloc_entry_t *next = module_alloc_list->next;
@@ -2527,6 +2541,11 @@ static void clear_local_module_entries_locked(void) {
         module_ctx_t *next = module_created_ctxs->next;
         free(module_created_ctxs);
         module_created_ctxs = next;
+    }
+    while (module_eager_libs != NULL) {
+        module_eager_lib_t *next = module_eager_libs->next;
+        free(module_eager_libs);
+        module_eager_libs = next;
     }
     memset(module_primary_ctx, 0, sizeof(module_primary_ctx));
     memset(module_primary_ctx_id, 0, sizeof(module_primary_ctx_id));
@@ -2574,21 +2593,30 @@ static void charge_resident(CUdevice dev, size_t size) {
     unlock_shrreg();
 }
 
+void *module_record_reserve(void) {
+    return malloc(sizeof(module_alloc_entry_t));
+}
+
+void module_record_discard(void *record) {
+    free(record);
+}
+
+/* entry, if not NULL, was reserved before the driver placed anything and is
+ * consumed here. */
 static CUresult module_record(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
-                              CUdevice dev, size_t size, int resident) {
+                              CUdevice dev, size_t size, int resident,
+                              module_alloc_entry_t *entry) {
     if (handle == NULL || size == 0) {
+        free(entry);
         return CUDA_SUCCESS;
     }
     no_cancel_enter();
-    module_alloc_entry_t *entry = malloc(sizeof(*entry));
     if (entry == NULL) {
-        if (resident) {
-            /* Without an entry this charge is never refunded, but leaving
-             * resident memory uncharged would let the process pass its limit. */
-            charge_resident(dev, size);
-            LOG_WARN("cannot track %zu resident bytes on dev=%d, charged without refund",
-                     size, dev);
-        }
+        entry = malloc(sizeof(*entry));
+    }
+    if (entry == NULL) {
+        /* Resident callers reserve their entry before the native call, so
+         * only an admission can get here; it is refused and rolled back. */
         no_cancel_leave();
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
@@ -2619,20 +2647,26 @@ static CUresult module_record(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
 
 CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
                              CUdevice dev, size_t size) {
-    return module_record(handle, ctx, ctx_id, dev, size, 0);
+    return module_record(handle, ctx, ctx_id, dev, size, 0, NULL);
 }
 
 void module_charge_resident(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
-                            CUdevice dev, size_t size) {
-    (void)module_record(handle, ctx, ctx_id, dev, size, 1);
+                            CUdevice dev, size_t size, void *record) {
+    if (record == NULL && handle != NULL && size != 0) {
+        LOG_WARN("no reserved record for %zu resident bytes on dev=%d, not charged",
+                 size, dev);
+        return;
+    }
+    (void)module_record(handle, ctx, ctx_id, dev, size, 1, record);
 }
 
 /* The driver places an eager library load in every live context of the
  * device, and the sample sees their sum.  Each context is charged an equal
  * part, since each holds the same code and globals, so destroying one gives
  * back only its part and unloading the library gives back all of them.  The
- * context the load ran in takes the remainder, and the part of any context
- * whose entry cannot be allocated. */
+ * context the load ran in takes the remainder.  If any part cannot be
+ * recorded the load is refused, so it is rolled back rather than refunded
+ * to the wrong context later. */
 #define MODULE_SPLIT_MAX 64
 CUresult module_admit_library_load(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
                                    CUdevice dev, size_t size) {
@@ -2654,7 +2688,10 @@ CUresult module_admit_library_load(CUmodule handle, CUcontext ctx, cuuint64_t ct
         return ret;
     }
     module_alloc_entry_t *own = malloc(sizeof(*own));
-    if (own == NULL) {
+    module_eager_lib_t *eager = malloc(sizeof(*eager));
+    if (own == NULL || eager == NULL) {
+        free(own);
+        free(eager);
         release_module_memory(dev, size);
         no_cancel_leave();
         return CUDA_ERROR_OUT_OF_MEMORY;
@@ -2687,11 +2724,26 @@ CUresult module_admit_library_load(CUmodule handle, CUcontext ctx, cuuint64_t ct
         n++;
     }
     size_t part = size / (n + 1);
-    for (size_t i = 0; i < n && part > 0; i++) {
-        module_alloc_entry_t *entry = malloc(sizeof(*entry));
-        if (entry == NULL) {
-            continue;
+    size_t want = part > 0 ? n : 0;
+    module_alloc_entry_t *parts[MODULE_SPLIT_MAX];
+    size_t made = 0;
+    while (made < want && (parts[made] = malloc(sizeof(*parts[made]))) != NULL) {
+        made++;
+    }
+    if (made < want) {
+        pthread_mutex_unlock(&module_list_mutex);
+        for (size_t i = 0; i < made; i++) {
+            free(parts[i]);
         }
+        free(own);
+        free(eager);
+        release_module_memory(dev, size);
+        no_cancel_leave();
+        LOG_WARN("cannot record the per-context parts of a library load on dev=%d", dev);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    for (size_t i = 0; i < made; i++) {
+        module_alloc_entry_t *entry = parts[i];
         entry->handle = handle;
         entry->ctx = others[i];
         entry->ctx_id = other_ids[i];
@@ -2703,9 +2755,125 @@ CUresult module_admit_library_load(CUmodule handle, CUcontext ctx, cuuint64_t ct
     }
     own->next = module_alloc_list;
     module_alloc_list = own;
+    eager->handle = handle;
+    eager->dev = dev;
+    eager->part = size / (n + 1);
+    eager->next = module_eager_libs;
+    module_eager_libs = eager;
     pthread_mutex_unlock(&module_list_mutex);
     no_cancel_leave();
     return CUDA_SUCCESS;
+}
+
+/* One live context per device other than skip, for an eager load to sample
+ * every device it is placed on. */
+size_t module_live_contexts(CUdevice skip, module_live_ctx_t *out, size_t max) {
+    size_t n = 0;
+    module_live_ctx_t primaries[CUDA_DEVICE_MAX_COUNT];
+    size_t np = 0;
+    lock_module_list();
+    for (module_ctx_t *c = module_created_ctxs; c != NULL; c = c->next) {
+        int seen = c->dev == skip;
+        for (size_t i = 0; i < n && !seen; i++) {
+            seen = out[i].dev == c->dev;
+        }
+        if (!seen && n < max) {
+            out[n++] = (module_live_ctx_t){c->dev, c->ctx, c->id};
+        }
+    }
+    for (CUdevice d = 0; d < CUDA_DEVICE_MAX_COUNT; d++) {
+        if (module_primary_ctx[d] != NULL && d != skip) {
+            primaries[np++] = (module_live_ctx_t){d, module_primary_ctx[d],
+                                                  module_primary_ctx_id[d]};
+        }
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    for (size_t p = 0; p < np && n < max; p++) {
+        int seen = 0;
+        for (size_t i = 0; i < n && !seen; i++) {
+            seen = out[i].dev == primaries[p].dev;
+        }
+        unsigned int flags = 0;
+        int active = 0;
+        if (!seen && CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxGetState) != NULL &&
+            CUDA_OVERRIDE_CALL(cuda_library_entry, cuDevicePrimaryCtxGetState,
+                               primaries[p].dev, &flags, &active) == CUDA_SUCCESS && active) {
+            out[n++] = primaries[p];
+        }
+    }
+    return n;
+}
+
+/* Records for the eager libraries a new context on dev will receive, taken
+ * before it is created so its charge can always be refunded.  Returns 0 if
+ * they cannot be allocated. */
+int module_context_reserve(CUdevice dev, void **records) {
+    *records = NULL;
+    size_t count = 0;
+    lock_module_list();
+    for (module_eager_lib_t *e = module_eager_libs; e != NULL; e = e->next) {
+        count += e->dev == dev && e->part > 0;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    module_alloc_entry_t *list = NULL;
+    for (size_t i = 0; i < count; i++) {
+        module_alloc_entry_t *entry = malloc(sizeof(*entry));
+        if (entry == NULL) {
+            module_context_unreserve(list);
+            return 0;
+        }
+        entry->next = list;
+        list = entry;
+    }
+    *records = list;
+    return 1;
+}
+
+void module_context_unreserve(void *records) {
+    module_alloc_entry_t *list = records;
+    while (list != NULL) {
+        module_alloc_entry_t *next = list->next;
+        free(list);
+        list = next;
+    }
+}
+
+/* A context created on dev receives every eager library already loaded
+ * there.  The memory is in place, so each library's part is charged even
+ * past the limit, under the new context so its teardown refunds it.  Uses
+ * and frees records from module_context_reserve. */
+void module_context_placed(CUcontext ctx, cuuint64_t id, CUdevice dev, void *records) {
+    module_alloc_entry_t *spare = records;
+    if (ctx == NULL) {
+        module_context_unreserve(spare);
+        return;
+    }
+    no_cancel_enter();
+    lock_module_list();
+    for (module_eager_lib_t *e = module_eager_libs; e != NULL; e = e->next) {
+        if (e->dev != dev || e->part == 0) {
+            continue;
+        }
+        module_alloc_entry_t *entry = spare;
+        if (entry != NULL) {
+            spare = entry->next;
+        } else if ((entry = malloc(sizeof(*entry))) == NULL) {
+            /* Only a library loaded after the reservation can get here. */
+            LOG_WARN("cannot record a library placed in a new context on dev=%d", dev);
+            continue;
+        }
+        charge_resident(dev, e->part);
+        entry->handle = e->handle;
+        entry->ctx = ctx;
+        entry->ctx_id = id;
+        entry->dev = dev;
+        entry->size = e->part;
+        entry->next = module_alloc_list;
+        module_alloc_list = entry;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    no_cancel_leave();
+    module_context_unreserve(spare);
 }
 
 /* Refunds every charge recorded under handle.  A module has one; a library
@@ -2719,6 +2887,15 @@ void module_release_unloaded(CUmodule handle) {
     /* An unlinked entry must reach its refund in lock_shrreg. */
     no_cancel_enter();
     lock_module_list();
+    for (module_eager_lib_t **ep = &module_eager_libs; *ep != NULL;) {
+        module_eager_lib_t *e = *ep;
+        if (e->handle == handle) {
+            *ep = e->next;
+            free(e);
+        } else {
+            ep = &e->next;
+        }
+    }
     module_alloc_entry_t **pp = &module_alloc_list;
     while (*pp != NULL) {
         module_alloc_entry_t *cur = *pp;
@@ -2753,7 +2930,10 @@ void module_kernel_register(const void *kernel, const void *library) {
         cur = cur->next;
     }
     if (cur != NULL) {
-        cur->library = library;
+        if (cur->library != library) {
+            cur->library = library;
+            atomic_fetch_add(&module_kernel_gen, 1);
+        }
     } else if (fresh != NULL) {
         fresh->kernel = kernel;
         fresh->library = library;
@@ -2761,8 +2941,8 @@ void module_kernel_register(const void *kernel, const void *library) {
         *head = fresh;
         fresh = NULL;
         atomic_fetch_add(&module_kernel_count, 1);
+        atomic_fetch_add(&module_kernel_gen, 1);
     }
-    atomic_fetch_add(&module_kernel_gen, 1);
     pthread_mutex_unlock(&module_list_mutex);
     free(fresh);
 }
@@ -2775,7 +2955,10 @@ uint64_t module_kernel_generation(void) {
     return atomic_load(&module_kernel_gen);
 }
 
-int module_kernel_unused(const void *kernel, CUcontext ctx, const void **library) {
+/* Returns 0 if kernel was used in ctx, 1 if not, or 2 if its use is still
+ * waiting for a sample, with the baseline taken before it in *before. */
+int module_kernel_unused(const void *kernel, CUcontext ctx, const void **library,
+                         int64_t *before) {
     if (kernel == NULL || ctx == NULL || atomic_load(&module_kernel_count) == 0) {
         return 0;
     }
@@ -2790,8 +2973,11 @@ int module_kernel_unused(const void *kernel, CUcontext ctx, const void **library
         while (use != NULL && use->ctx != ctx) {
             use = use->next;
         }
-        if (use == NULL) {
-            unused = 1;
+        if (use == NULL || use->pending) {
+            unused = use == NULL ? 1 : 2;
+            if (use != NULL && before != NULL) {
+                *before = use->before;
+            }
             if (library != NULL) {
                 *library = cur->library;
             }
@@ -2801,7 +2987,7 @@ int module_kernel_unused(const void *kernel, CUcontext ctx, const void **library
     return unused;
 }
 
-void module_kernel_mark_used(const void *kernel, CUcontext ctx) {
+static void mark_kernel_use(const void *kernel, CUcontext ctx, int pending, int64_t before) {
     if (kernel == NULL || ctx == NULL) {
         return;
     }
@@ -2811,14 +2997,33 @@ void module_kernel_mark_used(const void *kernel, CUcontext ctx) {
     while (cur != NULL && cur->kernel != kernel) {
         cur = cur->next;
     }
-    if (cur != NULL && use != NULL) {
-        use->ctx = ctx;
-        use->next = cur->used;
-        cur->used = use;
-        use = NULL;
+    if (cur != NULL) {
+        module_kernel_use_t *old = cur->used;
+        while (old != NULL && old->ctx != ctx) {
+            old = old->next;
+        }
+        if (old != NULL) {
+            old->pending = pending;
+            old->before = before;
+        } else if (use != NULL) {
+            use->ctx = ctx;
+            use->pending = pending;
+            use->before = before;
+            use->next = cur->used;
+            cur->used = use;
+            use = NULL;
+        }
     }
     pthread_mutex_unlock(&module_list_mutex);
     free(use);
+}
+
+void module_kernel_mark_used(const void *kernel, CUcontext ctx) {
+    mark_kernel_use(kernel, ctx, 0, 0);
+}
+
+void module_kernel_mark_pending(const void *kernel, CUcontext ctx, int64_t before) {
+    mark_kernel_use(kernel, ctx, 1, before);
 }
 
 void module_library_unloaded(const void *library) {

@@ -75,6 +75,9 @@ typedef struct created_context {
     int dev;
     size_t size;
     int refs;  /* the driver's usage count: 1 from cuCtxCreate, +1 per cuCtxAttach */
+    /* Records for the eager libraries the new context receives, reserved
+     * before it is created (module_context_reserve). */
+    void *module_records;
     struct created_context *next;
 } created_context_t;
 
@@ -145,8 +148,15 @@ static void charge_unsized_created_contexts(void) {
     pthread_mutex_unlock(&created_context_mutex);
 }
 
+static void module_context_unreserve_cleanup(void *arg) {
+    void **records = arg;
+    module_context_unreserve(*records);
+    *records = NULL;
+}
+
 static void free_entry_cleanup(void *arg) {
     created_context_t **entry = arg;
+    if (*entry != NULL) module_context_unreserve((*entry)->module_records);
     free(*entry);
     *entry = NULL;
 }
@@ -310,12 +320,25 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     pthread_mutex_t *sizing = first_context_sizing_lock();
     pthread_cleanup_push(unlock_legacy_context_cleanup, sizing);
     LOG_INFO("dev=%d context_size=%ld", dev, context_size);
+    /* A retain that creates the primary context also places every eager
+     * library already loaded on dev in it. */
+    int creates = !primary_context_active(dev);
+    void *module_records = NULL;
+    pthread_cleanup_push(module_context_unreserve_cleanup, &module_records);
     //for Initialization only
-    res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuDevicePrimaryCtxRetain,pctx,dev);
+    if (creates && !module_context_reserve(dev, &module_records)) {
+        res = CUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuDevicePrimaryCtxRetain,pctx,dev);
+    }
     driver_admission_release(&lease_fd);
     if (res == CUDA_SUCCESS) {
         graph_primary_context(dev, *pctx);
         module_primary_context(dev, *pctx);
+        if (creates) {
+            module_context_placed(*pctx, graph_context_id(*pctx), dev, module_records);
+            module_records = NULL;
+        }
         array_primary_context(dev, *pctx);
         chunk_primary_context(dev, *pctx);
         if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT)
@@ -331,6 +354,7 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     if (context_size>0) {
         ctx_activate[dev] = 1;
     }
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
@@ -465,6 +489,7 @@ CUresult cuCtxCreate_v2 ( CUcontext* pctx, unsigned int  flags, CUdevice dev ){
     created_context_t *entry = malloc(sizeof(*entry));
     /* Without a record its charge could never be refunded. */
     if (entry == NULL) return CUDA_ERROR_OUT_OF_MEMORY;
+    entry->module_records = NULL;
     CUresult res;
     /* Waiting at the memory-op gate can be cancelled; free the record then. */
     pthread_cleanup_push(free_entry_cleanup, &entry);
@@ -478,9 +503,16 @@ CUresult cuCtxCreate_v2 ( CUcontext* pctx, unsigned int  flags, CUdevice dev ){
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
     pthread_mutex_t *sizing = first_context_sizing_lock();
     pthread_cleanup_push(unlock_legacy_context_cleanup, sizing);
-    res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v2,pctx,flags,dev);
+    /* The new context receives every eager library already loaded on dev. */
+    if (!module_context_reserve(dev, &entry->module_records)) {
+        res = CUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v2,pctx,flags,dev);
+    }
     if (res == CUDA_SUCCESS) {
         module_context_created(*pctx, dev);
+        module_context_placed(*pctx, graph_context_id(*pctx), dev, entry->module_records);
+        entry->module_records = NULL;
         charge_created_context(*pctx, graph_context_id(*pctx), dev, entry);
         entry = NULL;
     }
@@ -498,6 +530,7 @@ CUresult cuCtxCreate_v3 ( CUcontext* pctx, CUexecAffinityParam* paramsArray, int
     created_context_t *entry = malloc(sizeof(*entry));
     /* Without a record its charge could never be refunded. */
     if (entry == NULL) return CUDA_ERROR_OUT_OF_MEMORY;
+    entry->module_records = NULL;
     CUresult res;
     /* Waiting at the memory-op gate can be cancelled; free the record then. */
     pthread_cleanup_push(free_entry_cleanup, &entry);
@@ -509,9 +542,16 @@ CUresult cuCtxCreate_v3 ( CUcontext* pctx, CUexecAffinityParam* paramsArray, int
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
     pthread_mutex_t *sizing = first_context_sizing_lock();
     pthread_cleanup_push(unlock_legacy_context_cleanup, sizing);
-    res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v3,pctx,paramsArray,numParams,flags,dev);
+    /* The new context receives every eager library already loaded on dev. */
+    if (!module_context_reserve(dev, &entry->module_records)) {
+        res = CUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v3,pctx,paramsArray,numParams,flags,dev);
+    }
     if (res == CUDA_SUCCESS) {
         module_context_created(*pctx, dev);
+        module_context_placed(*pctx, graph_context_id(*pctx), dev, entry->module_records);
+        entry->module_records = NULL;
         charge_created_context(*pctx, graph_context_id(*pctx), dev, entry);
         entry = NULL;
     }
@@ -556,6 +596,7 @@ CUresult cuCtxCreate_v4(CUcontext* pctx, CUctxCreateParams* ctxCreateParams, uns
     created_context_t *entry = malloc(sizeof(*entry));
     /* Without a record its charge could never be refunded. */
     if (entry == NULL) return CUDA_ERROR_OUT_OF_MEMORY;
+    entry->module_records = NULL;
     CUresult res;
     /* Waiting at the memory-op gate can be cancelled; free the record then. */
     pthread_cleanup_push(free_entry_cleanup, &entry);
@@ -566,9 +607,16 @@ CUresult cuCtxCreate_v4(CUcontext* pctx, CUctxCreateParams* ctxCreateParams, uns
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
     pthread_mutex_t *sizing = first_context_sizing_lock();
     pthread_cleanup_push(unlock_legacy_context_cleanup, sizing);
-    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxCreate_v4, pctx, ctxCreateParams, flags, dev);
+    /* The new context receives every eager library already loaded on dev. */
+    if (!module_context_reserve(dev, &entry->module_records)) {
+        res = CUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxCreate_v4, pctx, ctxCreateParams, flags, dev);
+    }
     if (res == CUDA_SUCCESS) {
         module_context_created(*pctx, dev);
+        module_context_placed(*pctx, graph_context_id(*pctx), dev, entry->module_records);
+        entry->module_records = NULL;
         charge_created_context(*pctx, graph_context_id(*pctx), dev, entry);
         entry = NULL;
     }

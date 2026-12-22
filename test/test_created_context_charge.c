@@ -70,6 +70,16 @@ void module_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx;
 void module_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)reset; }
 void module_context_destroyed(CUcontext ctx, cuuint64_t id) { (void)ctx; (void)id; }
 void module_context_created(CUcontext ctx, CUdevice dev) { (void)ctx; (void)dev; }
+/* Eager library placement in new contexts is the allocator's (not linked). */
+int module_context_reserve(CUdevice dev, void **records) {
+    (void)dev;
+    *records = NULL;
+    return 1;
+}
+void module_context_unreserve(void *records) { (void)records; }
+void module_context_placed(CUcontext ctx, cuuint64_t id, CUdevice dev, void *records) {
+    (void)ctx; (void)id; (void)dev; (void)records;
+}
 void array_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; }
 void array_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)reset; }
 void array_context_destroyed(CUcontext ctx, cuuint64_t id) { (void)ctx; (void)id; }

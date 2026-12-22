@@ -22,8 +22,9 @@ typedef struct {
     int kernel_used;
     /* The launch context was pushed for the accounting and must be popped. */
     int ctx_pushed;
-    /* An eager library load, placed in every context of the device. */
-    int every_context;
+    /* Reserved before a first use, so its resident charge always has a
+     * record to be refunded from. */
+    void *record;
 } module_load_scope_t;
 
 static void module_load_scope_cleanup(void *arg) {
@@ -41,6 +42,8 @@ static void module_load_scope_cleanup(void *arg) {
         CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxPopCurrent_v2, &popped);
         scope->ctx_pushed = 0;
     }
+    module_record_discard(scope->record);
+    scope->record = NULL;
 }
 
 static void unlock_module_load_cleanup(void *unused) {
@@ -75,9 +78,11 @@ static void begin_module_load(module_load_scope_t *scope) {
 
     const void *kernel = scope->kernel;
     int ctx_pushed = scope->ctx_pushed;
+    void *record = scope->record;
     memset(scope, 0, sizeof(*scope));
     scope->kernel = kernel;
     scope->ctx_pushed = ctx_pushed;
+    scope->record = record;
     scope->dev = -1;
     ENSURE_RUNNING();
     module_load_lock();
@@ -89,12 +94,21 @@ static void begin_module_load(module_load_scope_t *scope) {
         CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetCurrent, &scope->ctx) == CUDA_SUCCESS &&
         scope->ctx != NULL &&
         CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetDevice, &scope->dev) == CUDA_SUCCESS) {
-        if (scope->kernel != NULL &&
-            !module_kernel_unused(scope->kernel, scope->ctx, &scope->library)) {
+        int64_t pending_before = 0;
+        int state = scope->kernel == NULL ? 1 :
+            module_kernel_unused(scope->kernel, scope->ctx, &scope->library, &pending_before);
+        if (state == 0) {
             scope->kernel_used = 1;
             return;
         }
         scope->ctx_id = graph_context_id(scope->ctx);
+        if (state == 2) {
+            /* An earlier use placed the code but its sample after failed.
+             * Its baseline predates the placement, so measure from there. */
+            scope->before = pending_before;
+            scope->sampled = 1;
+            return;
+        }
         scope->sampled = sample_unaccounted_self_bytes(scope->dev, &scope->before) == 0;
         int valid_dev = scope->dev >= 0 && scope->dev < CUDA_DEVICE_MAX_COUNT;
         if (!scope->sampled && (!valid_dev || !pre_load_failed[scope->dev])) {
@@ -113,6 +127,12 @@ static void begin_module_load(module_load_scope_t *scope) {
 static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUresult res,
                                  CUresult (*rollback)(void *)) {
     if (res != CUDA_SUCCESS || handle == NULL || !scope->sampled) {
+        if (res == CUDA_SUCCESS && scope->kernel != NULL && scope->ctx != NULL) {
+            /* No baseline was taken before this use, and any later one
+             * already includes what it placed, so retrying would cost a
+             * sample per launch and still measure nothing. */
+            module_kernel_mark_used(scope->kernel, scope->ctx);
+        }
         module_load_scope_cleanup(scope);
         return res;
     }
@@ -121,25 +141,34 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
     allocator_no_cancel_enter();
     int64_t after = 0;
     size_t size = 0;
-    if (sample_unaccounted_self_bytes(scope->dev, &after) == 0) {
+    int measured = sample_unaccounted_self_bytes(scope->dev, &after) == 0;
+    if (measured) {
         if (after > scope->before) {
             size = (size_t)(after - scope->before);
         }
     } else {
         LOG_WARN("failed to sample post-load GPU memory on dev=%d", scope->dev);
     }
+    if (scope->kernel != NULL) {
+        /* Marked under the load lock, so no other thread samples it too. A
+         * use whose sample failed keeps its baseline for the next launch. */
+        if (measured) {
+            module_kernel_mark_used(scope->kernel, scope->ctx);
+        } else {
+            module_kernel_mark_pending(scope->kernel, scope->ctx, scope->before);
+        }
+    }
     if (scope->graph_quiesced) {
         module_graph_quiesce_leave();
         scope->graph_quiesced = 0;
     }
     if (size > 0 && rollback == NULL) {
-        module_charge_resident((CUmodule)handle, scope->ctx, scope->ctx_id, scope->dev, size);
+        module_charge_resident((CUmodule)handle, scope->ctx, scope->ctx_id, scope->dev, size,
+                               scope->record);
+        scope->record = NULL;
     } else if (size > 0) {
-        CUresult admit_res = scope->every_context
-            ? module_admit_library_load((CUmodule)handle, scope->ctx, scope->ctx_id,
-                                        scope->dev, size)
-            : module_admit_loaded((CUmodule)handle, scope->ctx, scope->ctx_id,
-                                  scope->dev, size);
+        CUresult admit_res = module_admit_loaded((CUmodule)handle, scope->ctx, scope->ctx_id,
+                                                 scope->dev, size);
         if (admit_res != CUDA_SUCCESS) {
             CUresult unload_res = rollback(handle);
             if (unload_res != CUDA_SUCCESS) {
@@ -244,11 +273,20 @@ CUresult cuModuleUnload(CUmodule hmod) {
     pthread_cleanup_push(unlock_module_load_cleanup, NULL);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuModuleUnload, hmod);
     if (res == CUDA_SUCCESS && hmod != NULL) {
-        module_release_unloaded(hmod);
+        /* Also forgets the global lookups tracked under hmod. */
+        module_library_unloaded(hmod);
     }
     pthread_cleanup_pop(1);
     return res;
 }
+
+/* Arguments of a global lookup, cuLibraryGetGlobal or cuModuleGetGlobal_v2. */
+typedef struct {
+    CUdeviceptr *dptr;
+    size_t *bytes;
+    void *handle;
+    const char *name;
+} get_global_args_t;
 
 static int current_context(CUcontext *ctx) {
     *ctx = NULL;
@@ -279,15 +317,146 @@ static int eager_loading(void) {
            mode == CU_MODULE_EAGER_LOADING;
 }
 
-static CUresult finish_library_load(module_load_scope_t *scope,
-                                    CUlibrary *library, CUresult res) {
+/* An eager load is placed in every live context on every device, so each
+ * device with one is sampled and charged; the charge on a device is split
+ * among its contexts by module_admit_library_load. */
+typedef struct {
+    module_load_scope_t lock;  /* only its lock and quiesce state are used */
+    module_live_ctx_t ctx[CUDA_DEVICE_MAX_COUNT];
+    int64_t before[CUDA_DEVICE_MAX_COUNT];
+    int sampled[CUDA_DEVICE_MAX_COUNT];
+    size_t n;
+} eager_load_t;
+
+static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
+    allocator_no_cancel_enter();
+    size_t size[CUDA_DEVICE_MAX_COUNT] = {0};
+    for (size_t i = 0; i < e->n; i++) {
+        int64_t after = 0;
+        if (!e->sampled[i]) {
+            continue;
+        }
+        if (sample_unaccounted_self_bytes(e->ctx[i].dev, &after) != 0) {
+            LOG_WARN("failed to sample post-load GPU memory on dev=%d", e->ctx[i].dev);
+        } else if (after > e->before[i]) {
+            size[i] = (size_t)(after - e->before[i]);
+        }
+    }
+    if (e->lock.graph_quiesced) {
+        module_graph_quiesce_leave();
+        e->lock.graph_quiesced = 0;
+    }
+    CUresult res = CUDA_SUCCESS;
+    for (size_t i = 0; i < e->n && res == CUDA_SUCCESS; i++) {
+        if (size[i] > 0) {
+            res = module_admit_library_load((CUmodule)lib, e->ctx[i].ctx, e->ctx[i].id,
+                                            e->ctx[i].dev, size[i]);
+        }
+    }
+    if (res != CUDA_SUCCESS) {
+        /* Gives back what other devices were already charged. */
+        module_release_unloaded((CUmodule)lib);
+        CUresult unload_res = unload_library_native(lib);
+        if (unload_res != CUDA_SUCCESS) {
+            LOG_WARN("failed to roll back rejected library load: %d", unload_res);
+        }
+    }
+    module_load_scope_cleanup(&e->lock);
+    allocator_no_cancel_leave();
+    return res;
+}
+
+static CUresult load_library_eager(CUlibrary *library, CUresult (*call)(void *), void *arg,
+                                   CUcontext cur) {
+    eager_load_t e;
+    CUresult res;
+    memset(&e, 0, sizeof(e));
+    CUdevice cur_dev = -1;
+    if (cur != NULL && CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetDevice) != NULL &&
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetDevice, &cur_dev) == CUDA_SUCCESS) {
+        e.ctx[0] = (module_live_ctx_t){cur_dev, cur, graph_context_id(cur)};
+        e.n = 1;
+    }
+    e.n += module_live_contexts(cur_dev, e.ctx + e.n, CUDA_DEVICE_MAX_COUNT - e.n);
+    if (e.n == 0) {
+        /* No context yet. A runtime loads its library before it creates its
+         * context, which places the library and is charged as context
+         * memory; starting HAMi here would size the context without it. */
+        return call(arg);
+    }
+    ENSURE_RUNNING();
+    pthread_cleanup_push(module_load_scope_cleanup, &e.lock);
+    module_load_lock();
+    e.lock.locked = 1;
+    module_graph_quiesce_enter();
+    e.lock.graph_quiesced = 1;
+    for (size_t i = 0; i < e.n; i++) {
+        e.sampled[i] = sample_unaccounted_self_bytes(e.ctx[i].dev, &e.before[i]) == 0;
+        if (!e.sampled[i]) {
+            LOG_WARN("failed to sample pre-load GPU memory on dev=%d, skipping its library accounting",
+                     e.ctx[i].dev);
+        }
+    }
+    res = call(arg);
+    if (res == CUDA_SUCCESS && library != NULL && *library != NULL) {
+        res = finish_eager_load(&e, *library);
+        if (res != CUDA_SUCCESS) {
+            *library = NULL;
+        }
+    }
+    pthread_cleanup_pop(1);
+    return res;
+}
+
+static CUresult load_library(CUlibrary *library, CUresult (*call)(void *), void *arg) {
+    CUcontext ctx;
+    int has_ctx = current_context(&ctx);
+    if (eager_loading()) {
+        return load_library_eager(library, call, arg, has_ctx ? ctx : NULL);
+    }
+    if (!has_ctx) {
+        /* A lazy load places nothing until a kernel is first used. */
+        return call(arg);
+    }
+    module_load_scope_t scope = {0};
+    CUresult res;
+    pthread_cleanup_push(module_load_scope_cleanup, &scope);
+    begin_module_load(&scope);
+    res = call(arg);
     void *handle = (res == CUDA_SUCCESS && library != NULL) ? (void *)*library : NULL;
-    scope->every_context = eager_loading();
-    CUresult out = finish_code_load(scope, handle, res, unload_library_native);
+    CUresult out = finish_code_load(&scope, handle, res, unload_library_native);
     if (res == CUDA_SUCCESS && out != CUDA_SUCCESS && library != NULL) {
         *library = NULL;
     }
-    return out;
+    res = out;
+    pthread_cleanup_pop(1);
+    return res;
+}
+
+typedef struct {
+    CUlibrary *library;
+    const void *code;
+    const char *fileName;
+    CUjit_option *jitOptions;
+    void **jitOptionsValues;
+    unsigned int numJitOptions;
+    CUlibraryOption *libraryOptions;
+    void **libraryOptionValues;
+    unsigned int numLibraryOptions;
+} library_load_args_t;
+
+static CUresult library_load_data_native(void *arg) {
+    library_load_args_t *a = (library_load_args_t *)arg;
+    return CUDA_OVERRIDE_CALL(cuda_library_entry, cuLibraryLoadData, a->library, a->code,
+                              a->jitOptions, a->jitOptionsValues, a->numJitOptions,
+                              a->libraryOptions, a->libraryOptionValues, a->numLibraryOptions);
+}
+
+static CUresult library_load_file_native(void *arg) {
+    library_load_args_t *a = (library_load_args_t *)arg;
+    return CUDA_OVERRIDE_CALL(cuda_library_entry, cuLibraryLoadFromFile, a->library, a->fileName,
+                              a->jitOptions, a->jitOptionsValues, a->numJitOptions,
+                              a->libraryOptions, a->libraryOptionValues, a->numLibraryOptions);
 }
 
 CUresult cuLibraryLoadData(CUlibrary *library, const void *code, CUjit_option *jitOptions,
@@ -295,25 +464,10 @@ CUresult cuLibraryLoadData(CUlibrary *library, const void *code, CUjit_option *j
                            CUlibraryOption *libraryOptions, void **libraryOptionValues,
                            unsigned int numLibraryOptions) {
     LOG_DEBUG("cuLibraryLoadData library=%p", library);
-    CUcontext ctx;
-    if (!current_context(&ctx)) {
-        /* Nothing to sample. A runtime loads its library before it creates
-         * its context, which places the library and is charged as context
-         * memory; starting HAMi here would size the context without it. */
-        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuLibraryLoadData, library, code,
-                                  jitOptions, jitOptionsValues, numJitOptions,
-                                  libraryOptions, libraryOptionValues, numLibraryOptions);
-    }
-    module_load_scope_t scope = {0};
-    CUresult res;
-    pthread_cleanup_push(module_load_scope_cleanup, &scope);
-    begin_module_load(&scope);
-    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuLibraryLoadData, library, code,
-                             jitOptions, jitOptionsValues, numJitOptions,
-                             libraryOptions, libraryOptionValues, numLibraryOptions);
-    res = finish_library_load(&scope, library, res);
-    pthread_cleanup_pop(1);
-    return res;
+    library_load_args_t args = {library, code, NULL, jitOptions, jitOptionsValues,
+                                numJitOptions, libraryOptions, libraryOptionValues,
+                                numLibraryOptions};
+    return load_library(library, library_load_data_native, &args);
 }
 
 CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *fileName, CUjit_option *jitOptions,
@@ -321,22 +475,10 @@ CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *fileName, CUjit_o
                                CUlibraryOption *libraryOptions, void **libraryOptionValues,
                                unsigned int numLibraryOptions) {
     LOG_DEBUG("cuLibraryLoadFromFile fileName=%s", fileName != NULL ? fileName : "(null)");
-    CUcontext ctx;
-    if (!current_context(&ctx)) {
-        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuLibraryLoadFromFile, library, fileName,
-                                  jitOptions, jitOptionsValues, numJitOptions,
-                                  libraryOptions, libraryOptionValues, numLibraryOptions);
-    }
-    module_load_scope_t scope = {0};
-    CUresult res;
-    pthread_cleanup_push(module_load_scope_cleanup, &scope);
-    begin_module_load(&scope);
-    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuLibraryLoadFromFile, library, fileName,
-                             jitOptions, jitOptionsValues, numJitOptions,
-                             libraryOptions, libraryOptionValues, numLibraryOptions);
-    res = finish_library_load(&scope, library, res);
-    pthread_cleanup_pop(1);
-    return res;
+    library_load_args_t args = {library, NULL, fileName, jitOptions, jitOptionsValues,
+                                numJitOptions, libraryOptions, libraryOptionValues,
+                                numLibraryOptions};
+    return load_library(library, library_load_file_native, &args);
 }
 
 CUresult cuLibraryUnload(CUlibrary library) {
@@ -400,6 +542,26 @@ CUresult cuKernelGetFunction(CUfunction *pFunc, CUkernel kernel) {
     kernel_get_function_args_t args = {pFunc, kernel};
     return module_kernel_first_use(kernel, NULL, kernel_get_function_native, &args);
 }
+
+static CUresult library_get_global_native(void *arg) {
+    get_global_args_t *a = (get_global_args_t *)arg;
+    return CUDA_OVERRIDE_CALL(cuda_library_entry, cuLibraryGetGlobal, a->dptr, a->bytes,
+                              (CUlibrary)a->handle, a->name);
+}
+
+/* With lazy loading a library's globals are placed in the current context
+ * by the first lookup of one, which may come before any kernel launch.  The
+ * library is tracked as its own "kernel", so that first lookup per context
+ * is sampled and charged to it like a first launch. */
+CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUlibrary library,
+                            const char *name) {
+    get_global_args_t args = {dptr, bytes, (void *)library, name};
+    if (library == NULL) {
+        return library_get_global_native(&args);
+    }
+    module_kernel_register(library, library);
+    return module_kernel_first_use(library, NULL, library_get_global_native, &args);
+}
 #endif
 
 /* Runs call, which may be the first use of a library kernel in the current
@@ -447,13 +609,19 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
     if (seen->kernel == kernel && seen->ctx == ctx && seen->gen == gen) {
         return call(arg);
     }
-    if (!module_kernel_unused(kernel, ctx, NULL)) {
+    if (!module_kernel_unused(kernel, ctx, NULL, NULL)) {
         *seen = (kernel_seen_t){kernel, ctx, gen};
         return call(arg);
     }
     module_load_scope_t scope = {0};
     CUresult res;
     scope.kernel = kernel;
+    /* Reserved before the driver places anything, so the charge for what it
+     * places can always be refunded. */
+    scope.record = module_record_reserve();
+    if (scope.record == NULL) {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     /* Sampling reads the current context's device, so make the launch
      * context current while this use is accounted. */
     CUcontext cur;
@@ -461,6 +629,7 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
         if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxPushCurrent_v2) == NULL ||
             CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxPushCurrent_v2, ctx) != CUDA_SUCCESS) {
             LOG_WARN("cannot make the launch context current, skipping kernel accounting");
+            module_record_discard(scope.record);
             return call(arg);
         }
         scope.ctx_pushed = 1;
@@ -473,18 +642,26 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
         res = call(arg);
     } else {
         res = call(arg);
-        if (res == CUDA_SUCCESS) {
-            module_kernel_mark_used(kernel, scope.ctx);
-        }
         res = finish_code_load(&scope, (void *)scope.library, res, NULL);
     }
     pthread_cleanup_pop(1);
     return res;
 }
 
+static CUresult module_get_global_native(void *arg) {
+    get_global_args_t *a = (get_global_args_t *)arg;
+    return CUDA_OVERRIDE_CALL(cuda_library_entry, cuModuleGetGlobal_v2, a->dptr, a->bytes,
+                              (CUmodule)a->handle, a->name);
+}
+
+/* Same as cuLibraryGetGlobal, for a module's globals. */
 CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod, const char *name) {
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuModuleGetGlobal_v2,dptr,bytes,hmod,name);
-    return res;
+    get_global_args_t args = {dptr, bytes, (void *)hmod, name};
+    if (hmod == NULL) {
+        return module_get_global_native(&args);
+    }
+    module_kernel_register(hmod, hmod);
+    return module_kernel_first_use(hmod, NULL, module_get_global_native, &args);
 }
 
 CUresult cuModuleGetTexRef(CUtexref *pTexRef, CUmodule hmod, const char *name) {
