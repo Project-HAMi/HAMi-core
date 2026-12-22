@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <signal.h>
+#include <pthread.h>
 
 #include <assert.h>
 #include <cuda.h>
@@ -23,6 +24,11 @@
 #include "include/process_utils.h"
 #include "include/memory_limit.h"
 #include "multiprocess/multiprocess_memory_limit.h"
+
+/* Declared (K&R) in include/libvgpu.h; re-parses CUDA_VISIBLE_DEVICES into the
+ * CUDA->NVML map. Declared locally to avoid pulling the full libvgpu header. */
+int map_cuda_visible_devices();
+extern int nvml_map_reset_pending;   /* src/utils.c */
 
 
 #ifndef SEM_WAIT_TIME
@@ -226,6 +232,35 @@ size_t get_limit_from_env(const char* env_name) {
     return value;
 }
 
+/* Process-local lock for the UUID slots: held only while a slot is copied
+ * in init_device_info() and while slots are read for a lookup, never across
+ * an NVML call. g_uuid_table_lock cannot serve here, because
+ * ensure_device_uuid_table() holds it across nvmlInit_v2(), whose postInit
+ * runs init_device_info(). Writers in other processes sharing the region are
+ * not covered. Re-initialized in a fork child. */
+static pthread_mutex_t g_uuid_slot_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Slots this process has filled from its own NVML query, under
+ * g_uuid_slot_lock. Once this process's NVML is up, a lookup trusts only
+ * these: a slot it could not query may still hold what an older build wrote
+ * with the legacy lookup, which can be another GPU's UUID. Kept across fork:
+ * the child sees the same devices at the same indexes. */
+static int g_slot_verified[CUDA_DEVICE_MAX_COUNT];
+/* The UUID this process stored in each verified slot. A slot stays verified
+ * only while the shared bytes still equal it: a process of an older build
+ * sharing the cache can rewrite a slot with another GPU's UUID. */
+static char g_slot_verified_uuid[CUDA_DEVICE_MAX_COUNT][NVML_DEVICE_UUID_V2_BUFFER_SIZE];
+
+/* Caller holds g_uuid_slot_lock. */
+static int slot_verified_locked(unsigned int i) {
+    return g_slot_verified[i] &&
+           memcmp(region_info.shared_region->uuids[i], g_slot_verified_uuid[i],
+                  NVML_DEVICE_UUID_V2_BUFFER_SIZE) == 0;
+}
+/* Set once this process's own count query has published device_num. Until
+ * then, with this process's NVML up, the count may be a stale one from a
+ * cache written on another node. Kept across fork, like the slots. */
+static int g_count_verified;
+
 int init_device_info() {
     unsigned int i,nvmlDevicesCount;
     CHECK_NVML_API(nvmlDeviceGetCount_v2(&nvmlDevicesCount));
@@ -234,16 +269,290 @@ int init_device_info() {
                  nvmlDevicesCount, CUDA_DEVICE_MAX_COUNT);
         nvmlDevicesCount = CUDA_DEVICE_MAX_COUNT;
     }
-    region_info.shared_region->device_num=nvmlDevicesCount;
     nvmlDevice_t dev;
+    int filled[CUDA_DEVICE_MAX_COUNT] = {0};
     for(i=0;i<nvmlDevicesCount;i++){
-        CHECK_NVML_API(nvmlDeviceGetHandleByIndex(i, &dev));
-        CHECK_NVML_API(nvmlDeviceGetUUID(dev,region_info.shared_region->uuids[i],NVML_DEVICE_UUID_V2_BUFFER_SIZE));
+        /* Query into a local buffer and copy only on success. On a per-GPU
+         * failure, leave the slot as it is and keep going instead of aborting
+         * the whole table: a slot an earlier collection filled (possibly by
+         * another process sharing the region) keeps its valid UUID, so a
+         * process that already published readiness does not lose the match,
+         * and a driver's partial output never reaches the table. A slot that
+         * was never filled stays empty, which nvml_index_for_device_uuid
+         * reports as "not ready" (transient), so the failing GPU is never
+         * cached as untracked while healthy GPUs stay matchable. */
+        /* Zeroed: NVML writes only the terminated string, and the whole
+         * buffer is copied into the shared cache. */
+        char uuid_buf[NVML_DEVICE_UUID_V2_BUFFER_SIZE] = {0};
+        /* The v2 lookup: its index space matches nvmlDeviceGetCount_v2 and
+         * hami_core_nvml_to_cuda. The legacy v1 lookup skips devices without
+         * permission, which would shift every later GPU into the wrong slot. */
+        if (nvmlDeviceGetHandleByIndex_v2(i, &dev) == NVML_SUCCESS &&
+            nvmlDeviceGetUUID(dev, uuid_buf, sizeof(uuid_buf)) == NVML_SUCCESS) {
+            pthread_mutex_lock(&g_uuid_slot_lock);
+            memcpy(region_info.shared_region->uuids[i], uuid_buf, sizeof(uuid_buf));
+            g_slot_verified[i] = 1;
+            memcpy(g_slot_verified_uuid[i], uuid_buf, sizeof(uuid_buf));
+            pthread_mutex_unlock(&g_uuid_slot_lock);
+            filled[i] = 1;
+        }
     }
+    /* A slot this pass could not query keeps what it held, but not when that
+     * is the UUID another slot now holds: an older build filled the table
+     * with the legacy lookup, which skips a device without permission, so its
+     * slot for that device can hold the next GPU's UUID. A lookup returns the
+     * first match, and that stale slot would win. */
+    pthread_mutex_lock(&g_uuid_slot_lock);
+    for (i = 0; i < nvmlDevicesCount; i++) {
+        if (filled[i]) continue;
+        for (unsigned int j = 0; j < nvmlDevicesCount; j++) {
+            if (filled[j] &&
+                strncmp(region_info.shared_region->uuids[i],
+                        region_info.shared_region->uuids[j],
+                        NVML_DEVICE_UUID_V2_BUFFER_SIZE) == 0) {
+                memset(region_info.shared_region->uuids[i], 0,
+                       NVML_DEVICE_UUID_V2_BUFFER_SIZE);
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_uuid_slot_lock);
+    /* Publish the full device count. A slot never filled because its GPU
+     * failed is reported as "not ready" (transient) by the UUID lookup. */
+    region_info.shared_region->device_num = nvmlDevicesCount;
+    __atomic_store_n(&g_count_verified, 1, __ATOMIC_RELEASE);
     LOG_INFO("put_device_info finished %d",nvmlDevicesCount);
     return 0;
 }
 
+
+/* Parses an NVML UUID string ("GPU-xxxx-..." or bare hex) into 16 bytes. */
+static int parse_device_uuid_str(const char *s, uint8_t out[16]) {
+    if (strncmp(s, "GPU-", 4) == 0) s += 4;
+    for (int i = 0; i < 16; i++) {
+        while (*s == '-') s++;
+        if (!s[0] || !s[1]) return -1;
+        unsigned int v;
+        if (sscanf(s, "%2x", &v) != 1) return -1;
+        out[i] = (uint8_t)v;
+        s += 2;
+    }
+    return 0;
+}
+
+/* Fills the per-process device UUID table on demand.
+ *
+ * The readiness gate is process-local (g_nvml_ready), not the shared device_num:
+ * another process may have filled the table (device_num != 0) while this process
+ * has never initialized its own NVML. Gating on the shared count would skip this
+ * process's nvmlInit_v2(), and a later nvmlDeviceGetCount_v2() here would fail
+ * with NVML_ERROR_FUNCTION_NOT_FOUND, stranding every lookup at "not ready".
+ *
+ * g_nvml_ready is set only after NVML is up, the map is restored, and the table
+ * is non-empty, so a failed init leaves it 0 and a later call retries (no
+ * once-guard, which would record completion after a failure). nvmlInit_v2 is
+ * not called again once it has succeeded. init_device_info() is called
+ * directly, not through the hook's nvml_postInit once-guard, so a table the
+ * hook left empty or partial is recollected.
+ *
+ * nvml_preInit resets the CUDA->NVML map to identity; map_cuda_visible_devices()
+ * restores the reordered CUDA_VISIBLE_DEVICES map, but only when this process's
+ * own nvmlInit_v2() fired preInit (the was_empty case) -- otherwise the map is
+ * already correct and must not be flipped. Concurrent lookups block on the mutex
+ * until g_nvml_ready is set, after the restore, so none reads the identity map.
+ * NVML must be loadable here, which holds because the callers run hami_core_init()
+ * (cuInit, which loads the NVML override) first. */
+static pthread_mutex_t g_uuid_table_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Process-local, reset in a fork child (child_reinit_flag). NVML state does not
+ * survive fork and is not shared through the region, so the readiness gate must
+ * be per-process: the shared device_num may already be non-zero (another process
+ * filled the table) while this process has never initialized its own NVML. */
+static atomic_int g_nvml_ready = 0;
+/* Minimum time between two nvmlInit_v2 attempts while NVML is not up, and
+ * between two re-collections while a slot is still empty. A GPU whose query
+ * recovers is picked up by a later lookup; the interval keeps a GPU that fails
+ * for good from forcing an NVML scan on every lookup. Tests build with 0.
+ * Reset in a fork child. */
+#ifndef UUID_RECOLLECT_INTERVAL_MS
+#define UUID_RECOLLECT_INTERVAL_MS 1000
+#endif
+static uint64_t g_last_collect_ms = 0;   /* 0: no attempt yet */
+static uint64_t g_last_init_ms = 0;      /* last nvmlInit_v2 attempt, 0: none */
+/* Set once nvmlInit_v2 has succeeded in this process. A table another process
+ * filled can match while this process's NVML is still down, but the caller then
+ * needs process-local NVML queries (hami_core_nvml_to_cuda), so readiness also
+ * waits for this. Reset in a fork child. */
+static int g_local_nvml_ok = 0;
+
+static uint64_t uuid_table_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+/* True when the table is published and every slot in it parses -- no GPU left
+ * an empty slot behind -- and, once this process's NVML is up, every slot has
+ * been verified by this process. Caller holds g_uuid_table_lock. */
+/* True once the device count can be used: always when this process's NVML is
+ * down and it cannot check, otherwise after its own count query. Caller holds
+ * g_uuid_table_lock. */
+static int uuid_count_usable(void) {
+    return !g_local_nvml_ok || __atomic_load_n(&g_count_verified, __ATOMIC_ACQUIRE);
+}
+
+static int uuid_table_complete(void) {
+    unsigned int n = (unsigned int)region_info.shared_region->device_num;
+    if (n == 0 || !uuid_count_usable()) return 0;
+    if (n > CUDA_DEVICE_MAX_COUNT) n = CUDA_DEVICE_MAX_COUNT;
+    int complete = 1;
+    pthread_mutex_lock(&g_uuid_slot_lock);
+    for (unsigned int i = 0; i < n; i++) {
+        uint8_t bin[16];
+        if (parse_device_uuid_str(region_info.shared_region->uuids[i], bin) != 0 ||
+            (g_local_nvml_ok && !slot_verified_locked(i))) {
+            complete = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_uuid_slot_lock);
+    return complete;
+}
+
+/* Index of the first slot holding raw_uuid, or -1. Sets *incomplete when a
+ * slot is empty or does not parse, or, once this process's NVML is up, when
+ * this process has not verified it: such a slot may hold another GPU's UUID
+ * (a legacy table) or a GPU that was replaced, so it neither matches nor
+ * rules a match out. Reads under g_uuid_slot_lock. Caller holds
+ * g_uuid_table_lock. */
+static int scan_uuid_slots(const uint8_t raw_uuid[16], unsigned int n,
+                           int *incomplete) {
+    int result = -1;
+    *incomplete = 0;
+    pthread_mutex_lock(&g_uuid_slot_lock);
+    for (unsigned int i = 0; i < n; i++) {
+        uint8_t bin[16];
+        if (parse_device_uuid_str(region_info.shared_region->uuids[i], bin) != 0 ||
+            (g_local_nvml_ok && !slot_verified_locked(i))) {
+            /* An empty or unparseable entry means a GPU's query failed,
+             * leaving the table partial; an unverified one is treated the
+             * same until this process's query fills it. */
+            *incomplete = 1;
+            continue;
+        }
+        if (memcmp(bin, raw_uuid, 16) == 0) {
+            result = (int)i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_uuid_slot_lock);
+    return result;
+}
+
+/* Re-collects the table when a GPU's query left a slot empty, at most once per
+ * UUID_RECOLLECT_INTERVAL_MS, so a GPU that recovers is picked up later while
+ * one that fails for good does not force an NVML scan on every lookup. Only
+ * init_device_info() runs here, never nvmlInit_v2. Caller holds
+ * g_uuid_table_lock and has seen g_local_nvml_ok set. */
+static void recollect_if_incomplete_locked(void) {
+    if (uuid_table_complete()) return;
+    uint64_t now = uuid_table_now_ms();
+    if (g_last_collect_ms != 0 &&
+        now - g_last_collect_ms < UUID_RECOLLECT_INTERVAL_MS) return;
+    g_last_collect_ms = now ? now : 1;
+    init_device_info();
+}
+
+static void ensure_device_uuid_table(void) {
+    ensure_initialized();
+    if (region_info.shared_region == NULL) return;
+    if (atomic_load_explicit(&g_nvml_ready, memory_order_acquire)) return;
+    pthread_mutex_lock(&g_uuid_table_lock);
+    if (!atomic_load_explicit(&g_nvml_ready, memory_order_relaxed)) {
+        /* nvmlInit_v2 runs only until it first succeeds in this process; a
+         * GPU whose query fails later is handled by re-collecting the table,
+         * not by initializing NVML again. Retries of a failed init are spaced
+         * by the same interval. */
+        uint64_t now = uuid_table_now_ms();
+        if (!g_local_nvml_ok &&
+            (g_last_init_ms == 0 ||
+             now - g_last_init_ms >= UUID_RECOLLECT_INTERVAL_MS)) {
+            g_last_init_ms = now ? now : 1;
+            if (nvmlInit_v2() == NVML_SUCCESS) g_local_nvml_ok = 1;
+        }
+        /* nvml_preInit (fired by the first nvmlInit in this process,
+         * whether or not that call succeeds) resets the CUDA->NVML map to
+         * identity and marks it for restore when CUDA has not built it yet.
+         * Rebuild it right away, also when the init just failed: the map comes from CUDA_VISIBLE_DEVICES,
+         * not NVML, and a table filled by another process can still match
+         * before NVML is up here. When no reset is pending, leave the map
+         * alone so threads reading it never see it flip. */
+        if (__atomic_load_n(&nvml_map_reset_pending, __ATOMIC_ACQUIRE))
+            map_cuda_visible_devices();
+        if (g_local_nvml_ok) recollect_if_incomplete_locked();
+        /* Ready once this process's NVML is up and the table lists the
+         * devices. A slot a failed GPU left empty does not hold readiness
+         * back: the other GPUs match, and a lookup that misses while the
+         * table is incomplete re-collects it and reports "not ready".
+         * Concurrent lookups block on the mutex until here, so none sees the
+         * identity map. */
+        if (g_local_nvml_ok && region_info.shared_region->device_num != 0)
+            atomic_store_explicit(&g_nvml_ready, 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_uuid_table_lock);
+}
+
+int shared_region_device_count(void) {
+    if (region_info.shared_region == NULL) return -2;
+    ensure_device_uuid_table();
+    pthread_mutex_lock(&g_uuid_table_lock);
+    /* A count this process has not confirmed may come from a cache written
+     * on another node; report "not ready" rather than let the caller act on
+     * it (the Vulkan layer's single-GPU fallback, for one). */
+    if (!uuid_count_usable()) recollect_if_incomplete_locked();
+    int count = (int)region_info.shared_region->device_num;
+    /* Without local NVML the count cannot be checked at all, so it is never
+     * final; NVML init is retried on a later call. */
+    if (count == 0 || !g_local_nvml_ok || !uuid_count_usable())
+        count = -2;  /* unknown / not ready */
+    pthread_mutex_unlock(&g_uuid_table_lock);
+    return count;
+}
+
+int nvml_index_for_device_uuid(const uint8_t raw_uuid[16]) {
+    if (region_info.shared_region == NULL) return -2;
+    ensure_device_uuid_table();
+    /* Read under the same mutex ensure_device_uuid_table() holds while it
+     * re-collects, so a retry in another thread of this process never writes
+     * a slot while it is being read here. */
+    pthread_mutex_lock(&g_uuid_table_lock);
+    int result = -1;
+    if (!uuid_count_usable()) recollect_if_incomplete_locked();
+    unsigned int n = (unsigned int)region_info.shared_region->device_num;
+    if (n == 0 || !uuid_count_usable()) {
+        result = -2;
+    } else {
+        if (n > CUDA_DEVICE_MAX_COUNT) n = CUDA_DEVICE_MAX_COUNT;
+        int incomplete = 0;
+        result = scan_uuid_slots(raw_uuid, n, &incomplete);
+        /* A match from a table this process could not check yet is still
+         * used, but a miss is final only once local NVML is up: an
+         * unverified table may hold a replaced GPU's UUID. */
+        if (result < 0 && (incomplete || !g_local_nvml_ok)) {
+            /* The UUID may belong to the GPU whose slot is empty. Reporting a
+             * clean miss would let the Vulkan layer cache it as untracked and
+             * skip its limit, so re-collect (rate-limited), look once more,
+             * and report "not ready" if it still misses. */
+            result = -2;
+            if (g_local_nvml_ok) {
+                recollect_if_incomplete_locked();
+                int found = scan_uuid_slots(raw_uuid, n, &incomplete);
+                if (found >= 0) result = found;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_uuid_table_lock);
+    return result;
+}
 
 int load_env_from_file(char *filename) {
     FILE *f=fopen(filename,"r");
@@ -1344,6 +1653,15 @@ void child_reinit_flag() {
     region_info.pid = getpid();
     postinit_lock_held = 0;
     atomic_flag_clear_explicit(&postinit_local_lock, memory_order_release);
+    /* The child may have inherited g_uuid_table_lock held by a thread that does
+     * not exist in it; re-initialize rather than unlock (it is not the owner).
+     * NVML must be re-initialized per process, so clear the readiness flag. */
+    pthread_mutex_init(&g_uuid_table_lock, NULL);
+    pthread_mutex_init(&g_uuid_slot_lock, NULL);
+    atomic_store_explicit(&g_nvml_ready, 0, memory_order_relaxed);
+    g_last_collect_ms = 0;
+    g_last_init_ms = 0;
+    g_local_nvml_ok = 0;
 }
 
 int set_env_utilization_switch() {

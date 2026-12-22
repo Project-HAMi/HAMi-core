@@ -9,6 +9,7 @@
 #include "include/log_utils.h"
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
+#include "include/real_dlsym.h"
 #include "include/utils.h"
 #include "include/nvml_override.h"
 #include "include/hostpid_broker.h"
@@ -39,40 +40,45 @@ extern size_t context_size;
 /* This is the symbol search function */
 fp_dlsym real_dlsym = NULL;
 
+/* Set while HAMi calls a driver's init. On WSL2, libcuda.so.1 and
+ * libnvidia-ml.so.1 are loaders: during init they open the real driver and
+ * look its entry points up with dlsym on that handle. Handing them HAMi's
+ * hooks made init call itself until the stack overflowed, so lookups through
+ * another library's handle get the real symbols then. A lookup through
+ * RTLD_DEFAULT or the hooked library's own handle, such as a plugin caching a
+ * function while init runs, still gets the hook, or it would bypass the
+ * limit for good. */
+static __thread int driver_init_depth;
+static void *hooked_driver_handles[2];
+
+void driver_init_enter(void) { driver_init_depth++; }
+void driver_init_leave(void) { driver_init_depth--; }
+
+void driver_library_opened(void *handle) {
+    if (handle == NULL) return;
+    for (size_t i = 0; i < sizeof(hooked_driver_handles) / sizeof(hooked_driver_handles[0]); i++) {
+        void *expected = NULL;
+        if (__atomic_load_n(&hooked_driver_handles[i], __ATOMIC_ACQUIRE) == handle ||
+            __atomic_compare_exchange_n(&hooked_driver_handles[i], &expected, handle, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return;
+    }
+}
+
+/* A lookup a driver's loader makes in the library it opened during init. */
+static int driver_loader_lookup(void *handle) {
+    if (driver_init_depth == 0 || handle == RTLD_DEFAULT || handle == RTLD_NEXT) return 0;
+    for (size_t i = 0; i < sizeof(hooked_driver_handles) / sizeof(hooked_driver_handles[0]); i++) {
+        if (__atomic_load_n(&hooked_driver_handles[i], __ATOMIC_ACQUIRE) == handle) return 0;
+    }
+    return 1;
+}
+
 static void initialize_dlsym(void) {
     if (real_dlsym == NULL) {
-        const char* glibc_versions[] = {
-                "GLIBC_2.2.5",  // for amd64
-                "GLIBC_2.17",   // for arm64
-                "GLIBC_2.3",
-                "GLIBC_2.4",
-                "GLIBC_2.10",
-                "GLIBC_2.18",
-                "GLIBC_2.22",
-                NULL
-        };
-        for (int i = 0; glibc_versions[i] != NULL; i++) {
-            real_dlsym = dlvsym(RTLD_NEXT, "dlsym", glibc_versions[i]);
-            if (real_dlsym != NULL) {
-                LOG_DEBUG("found dlsym with version: %s", glibc_versions[i]);
-                break;
-            }
-        }
-        if (real_dlsym == NULL) {
+        real_dlsym = hami_find_real_dlsym();
+        if (real_dlsym == NULL)
             LOG_ERROR("real dlsym not found");
-            void *libc_handle = dlopen("libc.so.6", RTLD_LAZY);
-            if (libc_handle) {
-                for (int i = 0; glibc_versions[i] != NULL; i++) {
-                    real_dlsym = dlvsym(libc_handle, "dlsym",
-                                        glibc_versions[i]);
-                    if (real_dlsym != NULL) {
-                        break;
-                    }
-                }
-            }
-            if (real_dlsym == NULL)
-                LOG_ERROR("real dlsym not found after trying libc.so.6");
-        }
     }
 }
 
@@ -90,6 +96,9 @@ void* libvgpu_dlsym_dispatch(void* handle, const char* symbol) {
     initialize_dlsym();
     if (real_dlsym == NULL) {
         return NULL;
+    }
+    if (driver_loader_lookup(handle)) {
+        return real_dlsym(handle, symbol);
     }
     if (symbol[0] == 'c' && symbol[1] == 'u') {
         //Compatible with cuda 12.8+ fix
@@ -196,6 +205,8 @@ static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuDeviceSetMemPool);
     DLSYM_HOOK_FUNC(cuFlushGPUDirectRDMAWrites);
     DLSYM_HOOK_FUNC(cuCtxDestroy_v2);
+    DLSYM_HOOK_FUNC(cuCtxAttach);
+    DLSYM_HOOK_FUNC(cuCtxDetach);
     DLSYM_HOOK_FUNC(cuCtxGetApiVersion);
     DLSYM_HOOK_FUNC(cuCtxGetCacheConfig);
     DLSYM_HOOK_FUNC(cuCtxGetCurrent);
@@ -991,18 +1002,7 @@ void* __dlsym_hook_section_nvml(void* handle, const char* symbol) {
 void preInit(){
     log_utils_init();
     LOG_MSG("Initializing.....");
-    if (real_dlsym == NULL) {
-        real_dlsym = dlvsym(RTLD_NEXT,"dlsym","GLIBC_2.2.5");
-        if (real_dlsym == NULL) {
-            LOG_ERROR("real dlsym not found");
-            void *libc_handle = dlopen("libc.so.6", RTLD_LAZY);
-            if (libc_handle) {
-                real_dlsym = dlsym(libc_handle, "dlsym");
-            } else {
-                LOG_ERROR("real dlsym not found");
-            }
-        }
-    }
+    initialize_dlsym();
     load_cuda_libraries();
     ENSURE_INITIALIZED();
     pthread_atfork(hostpid_broker_admission_fork_prepare,
@@ -1185,7 +1185,9 @@ CUresult cuInit(unsigned int Flags){
     }
     CUresult res;
     pthread_cleanup_push(driver_admission_cleanup, &lease_fd);
+    driver_init_enter();
     res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuInit,Flags);
+    driver_init_leave();
     pthread_cleanup_pop(1);
     if (res != CUDA_SUCCESS){
         LOG_ERROR("cuInit failed:%d",res);

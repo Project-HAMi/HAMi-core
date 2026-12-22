@@ -49,7 +49,8 @@ void pre_launch_kernel(void) {
     g_pre_launch_calls++;
 }
 
-void rate_limiter(int64_t grids, int64_t blocks) {
+void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
+    (void)stream;
     g_rate_limiter_calls++;
     g_last_grid = grids;
     g_last_block = blocks;

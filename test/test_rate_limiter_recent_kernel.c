@@ -11,9 +11,13 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "include/libcuda_hook.h"
 #include "multiprocess/multiprocess_utilization_watcher.c"  // NOLINT(build/include)
 
+cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
 static _Atomic int fake_recent_kernel;
+static CUdevice current_device;
+static CUresult device_result;
 
 int get_recent_kernel(void) { return fake_recent_kernel; }
 
@@ -28,7 +32,13 @@ int cas_recent_kernel(int expected, int desired) {
 }
 
 CUresult cuCtxGetDevice(CUdevice *device) {
-    *device = 0;
+    if (device_result == CUDA_SUCCESS) *device = current_device;
+    return device_result;
+}
+
+static CUresult stream_device(CUstream stream, CUdevice *device) {
+    if (stream != (CUstream)3) return CUDA_ERROR_INVALID_HANDLE;
+    *device = 1;
     return CUDA_SUCCESS;
 }
 
@@ -69,11 +79,49 @@ static void run(int sm_limit, int util_switch, int recent) {
     cached_util_switch = util_switch;
     fake_recent_kernel = recent;
     g_cur_cuda_cores[0] = 1000;
-    rate_limiter(10, 1);
+    rate_limiter(10, 1, NULL);
 }
 
 int main(void) {
     log_utils_init();
+
+    device_result = CUDA_ERROR_INVALID_CONTEXT;
+    run(50, 1, 0);
+    check(fake_recent_kernel == 0 && g_cur_cuda_cores[0] == 1000,
+          "missing context leaves device 0 and recent_kernel alone");
+
+    cuda_library_entry[OVERRIDE_cuStreamGetDevice].fn_ptr = stream_device;
+    cached_sm_limit[1] = 50;
+    g_cur_cuda_cores[1] = 1000;
+    rate_limiter(4, 32, (CUstream)3);
+    check(fake_recent_kernel == 2 && g_cur_cuda_cores[1] == 872 && g_cur_cuda_cores[0] == 1000,
+          "explicit stream charges its device without a current context");
+
+    device_result = CUDA_SUCCESS;
+    current_device = 0;
+    fake_recent_kernel = 0;
+    rate_limiter(4, 32, (CUstream)4);
+    check(fake_recent_kernel == 0 && g_cur_cuda_cores[1] == 872 && g_cur_cuda_cores[0] == 1000,
+          "failed stream lookup does not charge the current device");
+    rate_limiter(4, 32, (CUstream)3);
+    check(g_cur_cuda_cores[1] == 744 && g_cur_cuda_cores[0] == 1000,
+          "stream device takes precedence over the current device");
+
+    current_device = -1;
+    run(50, 1, 0);
+    check(fake_recent_kernel == 0 && g_cur_cuda_cores[0] == 1000,
+          "negative device leaves device 0 and recent_kernel alone");
+    current_device = CUDA_DEVICE_MAX_COUNT;
+    run(50, 1, 0);
+    check(fake_recent_kernel == 0 && g_cur_cuda_cores[0] == 1000,
+          "unsupported device leaves device 0 and recent_kernel alone");
+    current_device = CUDA_DEVICE_MAX_COUNT - 1;
+    cached_sm_limit[current_device] = 50;
+    g_cur_cuda_cores[current_device] = 1000;
+    run(50, 1, 0);
+    check(g_cur_cuda_cores[current_device] == 990 && g_cur_cuda_cores[0] == 1000,
+          "only the last supported device pays for its launch");
+    current_device = 0;
 
     run(50, 0, 0);
     check(fake_recent_kernel == 2, "switch off: recent_kernel set to 2");
@@ -87,12 +135,12 @@ int main(void) {
           "switch on: recent_kernel set and tokens consumed");
 
     run(50, 1, 0);
-    rate_limiter(4, 32);
+    rate_limiter(4, 32, NULL);
     check(g_cur_cuda_cores[0] == 1000 - 10 - 128,
           "tokens are charged per thread, not per block");
 
     run(50, 1, 0);
-    rate_limiter(INT64_MAX / 2 + 1, 4);
+    rate_limiter(INT64_MAX / 2 + 1, 4, NULL);
     check(g_cur_cuda_cores[0] < 0, "huge launch saturates instead of wrapping");
 
     run(100, 0, 0);
@@ -107,7 +155,7 @@ int main(void) {
     fake_recent_kernel = -1;
     pthread_create(&tid, NULL, release, NULL);
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    rate_limiter(10, 1);
+    rate_limiter(10, 1, NULL);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     pthread_join(tid, NULL);
     check(t1.tv_sec > t0.tv_sec || t1.tv_nsec - t0.tv_nsec > 150 * 1000000L,
@@ -118,7 +166,7 @@ int main(void) {
     fake_recent_kernel = 2;
     g_cur_cuda_cores[0] = -1;
     pthread_create(&tid, NULL, monitor, NULL);
-    rate_limiter(10, 1);
+    rate_limiter(10, 1, NULL);
     pthread_join(tid, NULL);
     check(seen_decayed == 2, "token wait refreshes decayed recent_kernel");
     check(seen_negative == -1, "token wait keeps negative recent_kernel");

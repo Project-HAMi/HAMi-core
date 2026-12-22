@@ -160,3 +160,21 @@ HAMI_EXPORT int hami_core_nvml_to_cuda(unsigned int nvml_index) {
     }
     return -1;
 }
+
+HAMI_EXPORT int hami_core_cuda_index_for_uuid(const uint8_t uuid[16]) {
+    /* cuInit first: it loads the NVML override that ensure_device_uuid_table()
+     * needs and installs the reordered CUDA->NVML map. */
+    int init = hami_core_init();
+    if (init == -2) return -1;   /* no CUDA device: a clean miss, not transient */
+    if (init != 0) return -2;
+    int nvml = nvml_index_for_device_uuid(uuid);
+    if (nvml < 0) return nvml;   /* -1 no match, -2 not ready */
+    return hami_core_nvml_to_cuda((unsigned int)nvml);
+}
+
+HAMI_EXPORT int hami_core_device_count(void) {
+    int init = hami_core_init();
+    if (init == -2) return -1;   /* no CUDA device: a clean miss for the zero-UUID path */
+    if (init != 0) return -2;
+    return shared_region_device_count();
+}
