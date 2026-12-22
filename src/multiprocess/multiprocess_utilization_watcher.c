@@ -31,9 +31,9 @@ static volatile int64_t g_total_cuda_cores[CUDA_DEVICE_MAX_COUNT] = {0};
 extern int pidfound;
 int cuda_to_nvml_map_array[CUDA_DEVICE_MAX_COUNT];
 
-/* Cached at init — these values do not change at runtime */
+/* The limits are fixed at startup. The watcher refreshes the switch. */
 static int cached_sm_limit[CUDA_DEVICE_MAX_COUNT] = {0};
-static int cached_util_switch = 0;
+static _Atomic int cached_util_switch;
 /* Chosen at init, before the watcher thread starts. */
 static struct timespec watcher_interval;
 
@@ -69,12 +69,12 @@ void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
       if (rk == 2 || cas_recent_kernel(rk, 2)) break;
   }
 
-  if (cached_util_switch == 0) {
-      return;
-  }
-
   do {
 CHECK:
+      /* The watcher can stop or disable throttling while a launch waits. */
+      if (!atomic_load_explicit(&cached_util_switch, memory_order_relaxed)) {
+          return;
+      }
       before_cuda_cores = g_cur_cuda_cores[device_id];
       if (before_cuda_cores < 0) {
         /* Keep publishing activity while waiting for tokens, or the monitor
@@ -319,6 +319,8 @@ void* utilization_watcher() {
 
     unsigned int device_count;
     if (nvmlDeviceGetCount(&device_count) != NVML_SUCCESS) {
+        cached_util_switch = 0;
+        LOG_WARN("Cannot query devices in utilization watcher, disabling throttling");
         return NULL;
     }
 
@@ -374,6 +376,11 @@ void init_utilization_watcher() {
     int has_limit = 0;
     for (unsigned int dev = 0; dev < device_count && dev < CUDA_DEVICE_MAX_COUNT; dev++) {
         cached_sm_limit[dev] = get_current_device_sm_limit(dev);
+        /* A device that setspec could not size cannot repay a token debit. */
+        if (cached_sm_limit[dev] > 0 && cached_sm_limit[dev] < 100 && g_total_cuda_cores[dev] == 0) {
+            LOG_WARN("device %u: no token capacity, disabling throttling", dev);
+            cached_sm_limit[dev] = 0;
+        }
         LOG_INFO("device %d: core utilization limit = %d", dev, cached_sm_limit[dev]);
         if (cached_sm_limit[dev] > 0 && cached_sm_limit[dev] <= 100) {
             has_limit = 1;
@@ -387,6 +394,13 @@ void init_utilization_watcher() {
                                 &watcher_interval);
         LOG_INFO("utilization watcher polls every %d ms",
                  (int)(watcher_interval.tv_sec * 1000 + watcher_interval.tv_nsec / 1000000));
-        pthread_create(&tid, NULL, utilization_watcher, NULL);
+        /* The watcher sleeps before its first poll. Account for launches
+         * during that interval using the current policy. */
+        cached_util_switch = get_utilization_switch();
+        int err = pthread_create(&tid, NULL, utilization_watcher, NULL);
+        if (err != 0) {
+            cached_util_switch = 0;
+            LOG_WARN("Cannot start utilization watcher (%d), disabling throttling", err);
+        }
     }
 }

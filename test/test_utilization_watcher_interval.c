@@ -1,13 +1,38 @@
 /*
- * GPU-free test for the utilization watcher poll interval.
+ * GPU-free tests for the utilization watcher's startup policy and interval.
  * The watcher needs 120 ms ticks only when a device has a core limit from 1
  * to 99; otherwise it polls once a second.  The watcher source is included to
  * reach its static helper; the shared region is stubbed below.
  */
+#include <pthread.h>
 #include <stdio.h>
 #include <time.h>
 
+/* Hold the watcher before its first poll, independently of thread timing. */
+static int thread_result;
+#define pthread_create(tid, attr, start, arg) ((void)(tid), thread_result)
 #include "multiprocess/multiprocess_utilization_watcher.c"  // NOLINT(build/include)
+#undef pthread_create
+
+static int policy_switch;
+static CUresult attribute_result;
+int get_utilization_switch(void) { return policy_switch; }
+int get_current_device_sm_limit(int dev) { (void)dev; return 50; }
+nvmlReturn_t nvmlInit(void) { return NVML_SUCCESS; }
+nvmlReturn_t nvmlDeviceGetCount(unsigned int *count) {
+    *count = 1;
+    return NVML_SUCCESS;
+}
+CUresult cuDeviceGet(CUdevice *device, int ordinal) {
+    *device = ordinal;
+    return CUDA_SUCCESS;
+}
+CUresult cuDeviceGetAttribute(int *value, CUdevice_attribute attr, CUdevice dev) {
+    (void)dev;
+    if (attribute_result != CUDA_SUCCESS) return attribute_result;
+    *value = attr == CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT ? 20 : 1536;
+    return CUDA_SUCCESS;
+}
 
 int get_recent_kernel(void) { return 0; }
 int set_recent_kernel(int value) { (void)value; return 0; }
@@ -47,6 +72,21 @@ int main(void) {
     check(polls_every(highest, 1, &g_wait), "limit 99: 120 ms");
     check(polls_every(out_of_range, 2, &g_idle_wait), "limits outside 1..99 do not need the limiter: 1 s");
     check(polls_every(one_limited, 2, &g_idle_wait), "devices past count are ignored: 1 s");
+
+    policy_switch = 1;
+    attribute_result = CUDA_ERROR_INVALID_DEVICE;
+    init_utilization_watcher();
+    check(cached_sm_limit[0] == 0, "no throttling when device capacity is unavailable");
+    attribute_result = CUDA_SUCCESS;
+    init_utilization_watcher();
+    check(cached_util_switch == 1, "enforcement enabled before the first poll");
+    policy_switch = 0;
+    init_utilization_watcher();
+    check(cached_util_switch == 0, "disabled policy respected at startup");
+    policy_switch = 1;
+    thread_result = EAGAIN;
+    init_utilization_watcher();
+    check(cached_util_switch == 0, "failed watcher startup cannot block launches on missing refills");
 
     printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
