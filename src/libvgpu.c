@@ -233,6 +233,8 @@ static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuDeviceSetMemPool);
     DLSYM_HOOK_FUNC(cuFlushGPUDirectRDMAWrites);
     DLSYM_HOOK_FUNC(cuCtxDestroy_v2);
+    DLSYM_HOOK_FUNC(cuCtxAttach);
+    DLSYM_HOOK_FUNC(cuCtxDetach);
     DLSYM_HOOK_FUNC(cuCtxGetApiVersion);
     DLSYM_HOOK_FUNC(cuCtxGetCacheConfig);
     DLSYM_HOOK_FUNC(cuCtxGetCurrent);
