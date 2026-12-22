@@ -277,9 +277,9 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             _GNU_SOURCE)
         target_compile_options(${TEST_TARGET_NAME} PRIVATE
             -ffunction-sections -fdata-sections)
-        # --wrap=malloc lets the test fail any allocation of the code under test.
+        # --wrap=malloc,calloc lets the test fail any allocation of the code under test.
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
-            LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections,--wrap=malloc")
+            LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections,--wrap=malloc,--wrap=calloc")
     elseif (TEST_TARGET_NAME STREQUAL "test_sm_limiter_step"
             OR TEST_TARGET_NAME STREQUAL "test_utilization_watcher_interval")
         # Includes the watcher source to reach its static helpers and stubs

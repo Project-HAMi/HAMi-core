@@ -238,7 +238,16 @@ void module_charge_resident(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
  * the device: the charge is split among them (src/allocator/allocator.c). */
 CUresult module_admit_library_load(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
                                    CUdevice dev, size_t size);
+CUresult module_charge_library_resident(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
+                                        CUdevice dev, size_t size);
 void module_release_unloaded(CUmodule handle);
+/* A placement whose post-call sample failed, charged by the next sample on
+ * its device; resolve returns what it charged (src/allocator/allocator.c). */
+void module_pending_set(CUdevice dev, CUmodule handle, const void *kernel, CUcontext ctx,
+                        cuuint64_t ctx_id, int every_context, int64_t before, void *record);
+size_t module_pending_resolve(CUdevice dev, int64_t now);
+/* Whether the driver loads modules eagerly (src/cuda/event.c). */
+int module_eager_loading(void);
 typedef struct {
     CUdevice dev;
     CUcontext ctx;
@@ -250,13 +259,12 @@ int module_context_reserve(CUdevice dev, void **records);
 void module_context_unreserve(void *records);
 void module_context_placed(CUcontext ctx, cuuint64_t id, CUdevice dev, void *records);
 /* CUlibrary kernels: first use per context is when lazy loading places them. */
-void module_kernel_register(const void *kernel, const void *library);
+int module_kernel_register(const void *kernel, const void *library);
 int module_kernels_tracked(void);
 uint64_t module_kernel_generation(void);
-int module_kernel_unused(const void *kernel, CUcontext ctx, const void **library,
-                         int64_t *before);
+int module_kernel_unused(const void *kernel, CUcontext ctx, const void **library);
 void module_kernel_mark_used(const void *kernel, CUcontext ctx);
-void module_kernel_mark_pending(const void *kernel, CUcontext ctx, int64_t before);
+void module_kernel_mark_pending(const void *kernel, CUcontext ctx);
 void module_library_unloaded(const void *library);
 /* Runs call; if it is the first use of a library kernel in the current
  * context, charges what the driver places for it (src/cuda/event.c). */

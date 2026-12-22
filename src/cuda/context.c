@@ -148,6 +148,21 @@ static void charge_unsized_created_contexts(void) {
     pthread_mutex_unlock(&created_context_mutex);
 }
 
+/* With eager loading, a new context receives every library already loaded,
+ * so no library load may run between reserving its records and charging
+ * them (module_context_reserve). */
+static int lock_module_loads(void) {
+    if (!module_eager_loading()) return 0;
+    module_load_lock();
+    return 1;
+}
+
+static void unlock_module_loads_cleanup(void *arg) {
+    int *locked = arg;
+    if (*locked) module_load_unlock();
+    *locked = 0;
+}
+
 static void module_context_unreserve_cleanup(void *arg) {
     void **records = arg;
     module_context_unreserve(*records);
@@ -313,6 +328,8 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
         lease_fd = driver_admission_acquire(HOSTPID_DRIVER_ADMISSION_RETAIN);
     }
     pthread_cleanup_push(driver_admission_cleanup, &lease_fd);
+    int loads_locked = lock_module_loads();
+    pthread_cleanup_push(unlock_module_loads_cleanup, &loads_locked);
     lock_primary_context(dev, &locks);
     pthread_cleanup_push(unlock_primary_context, &locks);
     memory_op_enter();
@@ -326,7 +343,8 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     void *module_records = NULL;
     pthread_cleanup_push(module_context_unreserve_cleanup, &module_records);
     //for Initialization only
-    if (creates && !module_context_reserve(dev, &module_records)) {
+    int reserve_failed = creates && !module_context_reserve(dev, &module_records);
+    if (reserve_failed) {
         res = CUDA_ERROR_OUT_OF_MEMORY;
     } else {
         res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuDevicePrimaryCtxRetain,pctx,dev);
@@ -348,12 +366,16 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
         size_primary_context_lazily(dev);
         charge_unsized_created_contexts();
     }
-    if (ctx_activate[dev] == 0) {
-        add_gpu_device_memory_usage(getpid(),dev,context_size,0); 
+    /* A retain refused before the driver ran created no context to charge. */
+    if (!reserve_failed) {
+        if (ctx_activate[dev] == 0) {
+            add_gpu_device_memory_usage(getpid(),dev,context_size,0); 
+        }
+        if (context_size>0) {
+            ctx_activate[dev] = 1;
+        }
     }
-    if (context_size>0) {
-        ctx_activate[dev] = 1;
-    }
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
@@ -493,6 +515,8 @@ CUresult cuCtxCreate_v2 ( CUcontext* pctx, unsigned int  flags, CUdevice dev ){
     CUresult res;
     /* Waiting at the memory-op gate can be cancelled; free the record then. */
     pthread_cleanup_push(free_entry_cleanup, &entry);
+    int loads_locked = lock_module_loads();
+    pthread_cleanup_push(unlock_module_loads_cleanup, &loads_locked);
     pthread_mutex_t *legacy = legacy_context_lock();
     LOG_DEBUG("into cuCtxCreate pctx=%p flags=%d dev=%d", pctx, flags, dev);
     /* Inside the memory-op gate, like a primary retain, so a module load
@@ -520,6 +544,7 @@ CUresult cuCtxCreate_v2 ( CUcontext* pctx, unsigned int  flags, CUdevice dev ){
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
     return res;
 }
 
@@ -534,6 +559,8 @@ CUresult cuCtxCreate_v3 ( CUcontext* pctx, CUexecAffinityParam* paramsArray, int
     CUresult res;
     /* Waiting at the memory-op gate can be cancelled; free the record then. */
     pthread_cleanup_push(free_entry_cleanup, &entry);
+    int loads_locked = lock_module_loads();
+    pthread_cleanup_push(unlock_module_loads_cleanup, &loads_locked);
     pthread_mutex_t *legacy = legacy_context_lock();
     LOG_DEBUG("into cuCtxCreate_v3 pctx=%p paramsArray=%p numParams=%d flags=%d dev=%d",
               pctx, paramsArray, numParams, flags, dev);
@@ -555,6 +582,7 @@ CUresult cuCtxCreate_v3 ( CUcontext* pctx, CUexecAffinityParam* paramsArray, int
         charge_created_context(*pctx, graph_context_id(*pctx), dev, entry);
         entry = NULL;
     }
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
@@ -600,6 +628,8 @@ CUresult cuCtxCreate_v4(CUcontext* pctx, CUctxCreateParams* ctxCreateParams, uns
     CUresult res;
     /* Waiting at the memory-op gate can be cancelled; free the record then. */
     pthread_cleanup_push(free_entry_cleanup, &entry);
+    int loads_locked = lock_module_loads();
+    pthread_cleanup_push(unlock_module_loads_cleanup, &loads_locked);
     pthread_mutex_t *legacy = legacy_context_lock();
     LOG_DEBUG("into cuCtxCreate_v4 pctx=%p ctxCreateParams=%p flags=%d dev=%d", pctx, ctxCreateParams, flags, dev);
     pthread_cleanup_push(unlock_legacy_context_cleanup, legacy);
@@ -620,6 +650,7 @@ CUresult cuCtxCreate_v4(CUcontext* pctx, CUctxCreateParams* ctxCreateParams, uns
         charge_created_context(*pctx, graph_context_id(*pctx), dev, entry);
         entry = NULL;
     }
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);

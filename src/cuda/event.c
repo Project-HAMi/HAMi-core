@@ -94,22 +94,23 @@ static void begin_module_load(module_load_scope_t *scope) {
         CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetCurrent, &scope->ctx) == CUDA_SUCCESS &&
         scope->ctx != NULL &&
         CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetDevice, &scope->dev) == CUDA_SUCCESS) {
-        int64_t pending_before = 0;
-        int state = scope->kernel == NULL ? 1 :
-            module_kernel_unused(scope->kernel, scope->ctx, &scope->library, &pending_before);
-        if (state == 0) {
+        if (scope->kernel != NULL &&
+            !module_kernel_unused(scope->kernel, scope->ctx, &scope->library)) {
             scope->kernel_used = 1;
             return;
         }
         scope->ctx_id = graph_context_id(scope->ctx);
-        if (state == 2) {
-            /* An earlier use placed the code but its sample after failed.
-             * Its baseline predates the placement, so measure from there. */
-            scope->before = pending_before;
-            scope->sampled = 1;
-            return;
-        }
         scope->sampled = sample_unaccounted_self_bytes(scope->dev, &scope->before) == 0;
+        if (scope->sampled) {
+            /* An earlier placement on this device whose own sample failed is
+             * charged first, and its bytes leave this baseline. */
+            scope->before -= (int64_t)module_pending_resolve(scope->dev, scope->before);
+            if (scope->kernel != NULL &&
+                !module_kernel_unused(scope->kernel, scope->ctx, &scope->library)) {
+                scope->kernel_used = 1;
+                return;
+            }
+        }
         int valid_dev = scope->dev >= 0 && scope->dev < CUDA_DEVICE_MAX_COUNT;
         if (!scope->sampled && (!valid_dev || !pre_load_failed[scope->dev])) {
             LOG_WARN("failed to sample pre-load GPU memory on dev=%d, skipping module accounting", scope->dev);
@@ -149,13 +150,19 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
     } else {
         LOG_WARN("failed to sample post-load GPU memory on dev=%d", scope->dev);
     }
+    if (!measured) {
+        /* The next sample on this device charges it from this baseline. */
+        void *record = scope->record != NULL ? scope->record : module_record_reserve();
+        scope->record = NULL;
+        module_pending_set(scope->dev, (CUmodule)handle, scope->kernel, scope->ctx,
+                           scope->ctx_id, 0, scope->before, record);
+    }
     if (scope->kernel != NULL) {
-        /* Marked under the load lock, so no other thread samples it too. A
-         * use whose sample failed keeps its baseline for the next launch. */
+        /* Marked under the load lock, so no other thread samples it too. */
         if (measured) {
             module_kernel_mark_used(scope->kernel, scope->ctx);
         } else {
-            module_kernel_mark_pending(scope->kernel, scope->ctx, scope->before);
+            module_kernel_mark_pending(scope->kernel, scope->ctx);
         }
     }
     if (scope->graph_quiesced) {
@@ -171,12 +178,21 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
                                                  scope->dev, size);
         if (admit_res != CUDA_SUCCESS) {
             CUresult unload_res = rollback(handle);
-            if (unload_res != CUDA_SUCCESS) {
-                LOG_WARN("failed to roll back rejected module load: %d", unload_res);
+            void *record = unload_res == CUDA_SUCCESS ? NULL : module_record_reserve();
+            if (record == NULL) {
+                if (unload_res != CUDA_SUCCESS) {
+                    LOG_WARN("failed to roll back rejected module load: %d", unload_res);
+                }
+                module_load_scope_cleanup(scope);
+                allocator_no_cancel_leave();
+                return admit_res;
             }
-            module_load_scope_cleanup(scope);
-            allocator_no_cancel_leave();
-            return admit_res;
+            /* It stays resident, so keep it: the caller can still unload it,
+             * and the charge past the limit refuses the next allocation. */
+            LOG_WARN("failed to roll back rejected module load: %d, keeping it charged",
+                     unload_res);
+            module_charge_resident((CUmodule)handle, scope->ctx, scope->ctx_id, scope->dev,
+                                   size, record);
         }
     }
     module_load_scope_cleanup(scope);
@@ -309,7 +325,7 @@ static CUresult unload_library_native(void *handle) {
 
 /* With eager loading a library is placed in every context at once; with
  * lazy loading only in the context where a kernel is first used. */
-static int eager_loading(void) {
+int module_eager_loading(void) {
     CUmoduleLoadingMode mode;
     return CUDA_FIND_ENTRY(cuda_library_entry, cuModuleGetLoadingMode) != NULL &&
            CUDA_OVERRIDE_CALL(cuda_library_entry, cuModuleGetLoadingMode, &mode) ==
@@ -331,6 +347,7 @@ typedef struct {
 static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
     allocator_no_cancel_enter();
     size_t size[CUDA_DEVICE_MAX_COUNT] = {0};
+    int measured[CUDA_DEVICE_MAX_COUNT] = {0};
     for (size_t i = 0; i < e->n; i++) {
         int64_t after = 0;
         if (!e->sampled[i]) {
@@ -338,7 +355,10 @@ static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
         }
         if (sample_unaccounted_self_bytes(e->ctx[i].dev, &after) != 0) {
             LOG_WARN("failed to sample post-load GPU memory on dev=%d", e->ctx[i].dev);
-        } else if (after > e->before[i]) {
+            continue;
+        }
+        measured[i] = 1;
+        if (after > e->before[i]) {
             size[i] = (size_t)(after - e->before[i]);
         }
     }
@@ -347,18 +367,40 @@ static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
         e->lock.graph_quiesced = 0;
     }
     CUresult res = CUDA_SUCCESS;
-    for (size_t i = 0; i < e->n && res == CUDA_SUCCESS; i++) {
+    size_t i = 0;
+    for (; i < e->n && res == CUDA_SUCCESS; i++) {
         if (size[i] > 0) {
             res = module_admit_library_load((CUmodule)lib, e->ctx[i].ctx, e->ctx[i].id,
                                             e->ctx[i].dev, size[i]);
         }
     }
     if (res != CUDA_SUCCESS) {
-        /* Gives back what other devices were already charged. */
-        module_release_unloaded((CUmodule)lib);
         CUresult unload_res = unload_library_native(lib);
-        if (unload_res != CUDA_SUCCESS) {
-            LOG_WARN("failed to roll back rejected library load: %d", unload_res);
+        if (unload_res == CUDA_SUCCESS) {
+            /* Gives back what other devices were already charged. */
+            module_release_unloaded((CUmodule)lib);
+        } else {
+            /* It stays resident, so keep it: the caller can still unload
+             * it, and the charge past the limit refuses the next
+             * allocation.  i - 1 is the device that was refused. */
+            LOG_WARN("failed to roll back rejected library load: %d, keeping it charged",
+                     unload_res);
+            for (size_t j = i - 1; j < e->n; j++) {
+                if (size[j] > 0) {
+                    module_charge_library_resident((CUmodule)lib, e->ctx[j].ctx, e->ctx[j].id,
+                                                   e->ctx[j].dev, size[j]);
+                }
+            }
+            res = CUDA_SUCCESS;
+        }
+    }
+    if (res == CUDA_SUCCESS) {
+        for (size_t j = 0; j < e->n; j++) {
+            if (e->sampled[j] && !measured[j]) {
+                /* The next sample on that device charges it. */
+                module_pending_set(e->ctx[j].dev, (CUmodule)lib, NULL, e->ctx[j].ctx,
+                                   e->ctx[j].id, 1, e->before[j], NULL);
+            }
         }
     }
     module_load_scope_cleanup(&e->lock);
@@ -392,7 +434,9 @@ static CUresult load_library_eager(CUlibrary *library, CUresult (*call)(void *),
     e.lock.graph_quiesced = 1;
     for (size_t i = 0; i < e.n; i++) {
         e.sampled[i] = sample_unaccounted_self_bytes(e.ctx[i].dev, &e.before[i]) == 0;
-        if (!e.sampled[i]) {
+        if (e.sampled[i]) {
+            e.before[i] -= (int64_t)module_pending_resolve(e.ctx[i].dev, e.before[i]);
+        } else {
             LOG_WARN("failed to sample pre-load GPU memory on dev=%d, skipping its library accounting",
                      e.ctx[i].dev);
         }
@@ -411,7 +455,7 @@ static CUresult load_library_eager(CUlibrary *library, CUresult (*call)(void *),
 static CUresult load_library(CUlibrary *library, CUresult (*call)(void *), void *arg) {
     CUcontext ctx;
     int has_ctx = current_context(&ctx);
-    if (eager_loading()) {
+    if (module_eager_loading()) {
         return load_library_eager(library, call, arg, has_ctx ? ctx : NULL);
     }
     if (!has_ctx) {
@@ -496,8 +540,9 @@ CUresult cuLibraryUnload(CUlibrary library) {
 
 CUresult cuLibraryGetKernel(CUkernel *pKernel, CUlibrary library, const char *name) {
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuLibraryGetKernel, pKernel, library, name);
-    if (res == CUDA_SUCCESS && pKernel != NULL) {
-        module_kernel_register(*pKernel, library);
+    if (res == CUDA_SUCCESS && pKernel != NULL && !module_kernel_register(*pKernel, library)) {
+        /* An untracked kernel's first launch would place memory uncharged. */
+        return CUDA_ERROR_OUT_OF_MEMORY;
     }
     return res;
 }
@@ -521,7 +566,9 @@ CUresult cuLibraryEnumerateKernels(CUkernel *kernels, unsigned int numKernels, C
             count = numKernels;
         }
         for (unsigned int i = 0; i < count; i++) {
-            module_kernel_register(kernels[i], lib);
+            if (!module_kernel_register(kernels[i], lib)) {
+                return CUDA_ERROR_OUT_OF_MEMORY;
+            }
         }
     }
     return res;
@@ -559,7 +606,10 @@ CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUlibrary library,
     if (library == NULL) {
         return library_get_global_native(&args);
     }
-    module_kernel_register(library, library);
+    if (!module_kernel_register(library, library)) {
+        /* Untracked, its first lookup would place the globals uncharged. */
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     return module_kernel_first_use(library, NULL, library_get_global_native, &args);
 }
 #endif
@@ -609,7 +659,7 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
     if (seen->kernel == kernel && seen->ctx == ctx && seen->gen == gen) {
         return call(arg);
     }
-    if (!module_kernel_unused(kernel, ctx, NULL, NULL)) {
+    if (!module_kernel_unused(kernel, ctx, NULL)) {
         *seen = (kernel_seen_t){kernel, ctx, gen};
         return call(arg);
     }
@@ -660,7 +710,9 @@ CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod, c
     if (hmod == NULL) {
         return module_get_global_native(&args);
     }
-    module_kernel_register(hmod, hmod);
+    if (!module_kernel_register(hmod, hmod)) {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     return module_kernel_first_use(hmod, NULL, module_get_global_native, &args);
 }
 
