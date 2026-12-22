@@ -129,7 +129,6 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
 int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
 /* Refund a context's whole limit charge after a change that could not be
  * measured: its limits are then uncharged, as without limit accounting. */
-void module_forget_limit_charge(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
 /* Bracket a context teardown, so a limit measurement that overlaps one is
  * treated as unmeasured instead of counting the freed memory as its own. */
 void module_teardown_begin(void);

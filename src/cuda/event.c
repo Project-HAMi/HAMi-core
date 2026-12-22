@@ -185,8 +185,10 @@ static int limit_reserves_memory(CUlimit limit) {
 }
 
 /* A change that cannot be measured after retries, or whose samples a context
- * teardown may have changed, stays as the driver made it and leaves the
- * context's limits uncharged, as without limit accounting. Accounting fails
+ * teardown may have changed, stays as the driver made it and is not charged.
+ * The context keeps what earlier changes were charged: that memory may still
+ * be resident, and the charge is refunded when the context is destroyed.
+ * Accounting fails
  * the call only when a measured raise does not fit the quota and the old limit
  * can be put back; if it cannot, the raise stays and is charged even over
  * quota. */
@@ -209,9 +211,8 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
     }
     if (!measured) {
         if (scope->ctx != NULL && scope->dev >= 0) {
-            LOG_WARN("could not measure limit %d on dev=%d; its limits are not charged",
+            LOG_WARN("could not measure limit %d on dev=%d; the change is not charged",
                      (int)limit, scope->dev);
-            module_forget_limit_charge(scope->ctx, scope->ctx_id, scope->dev);
         }
     } else {
         int64_t delta = after - scope->before;

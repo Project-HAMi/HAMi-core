@@ -2651,30 +2651,6 @@ int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
     return ret;
 }
 
-void module_forget_limit_charge(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
-    if (ctx == NULL || dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
-        return;
-    }
-    module_alloc_entry_t *victim = NULL;
-    no_cancel_enter();
-    lock_module_list();
-    module_alloc_entry_t **pp = &module_alloc_list;
-    while (*pp != NULL && !((*pp)->handle == NULL && (*pp)->ctx == ctx &&
-                            (*pp)->ctx_id == ctx_id && (*pp)->dev == dev)) {
-        pp = &(*pp)->next;
-    }
-    if (*pp != NULL) {
-        victim = *pp;
-        *pp = victim->next;
-    }
-    pthread_mutex_unlock(&module_list_mutex);
-    if (victim != NULL) {
-        release_entry_memory(victim);
-        free(victim);
-    }
-    no_cancel_leave();
-}
-
 void module_teardown_begin(void) {
     __atomic_add_fetch(&ctx_teardown_active, 1, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&ctx_teardown_gen, 1, __ATOMIC_SEQ_CST);
