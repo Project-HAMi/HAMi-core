@@ -23,6 +23,8 @@
 #include "include/log_utils.h"
 #include "include/nvml_processes_utilization_subset.h"
 
+#define UTILIZATION_UNAVAILABLE (-1)
+#define ZERO_REFILL_GRACE_POLLS 3
 
 static int g_sm_num[CUDA_DEVICE_MAX_COUNT];
 static int g_max_thread_per_sm[CUDA_DEVICE_MAX_COUNT];
@@ -123,6 +125,37 @@ static int64_t delta(int up_limit, int user_current, int64_t share, int device_i
     share = (share - increment) < 0 ? 0 : (share - increment);
   }
 
+  return share;
+}
+
+static int64_t refill_tokens(int dev, int utilization, int64_t share) {
+  /* Only the watcher updates these per-device counters. */
+  static unsigned int missed[CUDA_DEVICE_MAX_COUNT];
+  if (utilization == UTILIZATION_UNAVAILABLE) {
+    if (share == 0) {
+      if (++missed[dev] == ZERO_REFILL_GRACE_POLLS) {
+        /* Repay outstanding debt once per grace period. With no positive
+         * balance, the next charged launch immediately owes tokens again. */
+        int64_t balance = g_cur_cuda_cores[dev];
+        if (balance < 0) CAS(&g_cur_cuda_cores[dev], balance, 0);
+        missed[dev] = 0;
+      }
+    } else {
+      missed[dev] = 0;
+      change_token(share, dev);
+    }
+    return share;
+  }
+
+  missed[dev] = 0;
+  if (share == g_total_cuda_cores[dev] && g_cur_cuda_cores[dev] < 0) {
+    g_total_cuda_cores[dev] *= 2;
+    share = g_total_cuda_cores[dev];
+  }
+  if (utilization >= 0 && utilization <= 100) {
+    share = delta(cached_sm_limit[dev], utilization, share, dev);
+    change_token(share, dev);
+  }
   return share;
 }
 
@@ -238,6 +271,10 @@ int get_used_gpu_utilization(int *userutil,int *sysprocnum) {
     nvmlProcessInfo_v1_t infos[SHARED_REGION_MAX_PROCESS_NUM];
 
     unsigned int nvmlCounts;
+    /* A count, mapping or handle lookup can fail before we get a sample. */
+    for (i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
+      userutil[i] = UTILIZATION_UNAVAILABLE;
+    }
     CHECK_NVML_API(nvmlDeviceGetCount(&nvmlCounts));
 
     int devi,cudadev;
@@ -248,9 +285,12 @@ int get_used_gpu_utilization(int *userutil,int *sysprocnum) {
       cudadev = nvml_to_cuda_map((unsigned int)(devi));
       if (cudadev<0)
         continue;
-      userutil[cudadev] = 0;
       nvmlDevice_t device;
-      CHECK_NVML_API(nvmlDeviceGetHandleByIndex(devi, &device));
+      nvmlReturn_t status = nvmlDeviceGetHandleByIndex(devi, &device);
+      if (status != NVML_SUCCESS) {
+        LOG_WARN("Cannot get NVML handle for device %d: %d", devi, status);
+        continue;
+      }
 
       // OPTIMIZATION: Do slow NVML queries WITHOUT holding lock
       // This prevents blocking memory allocation operations
@@ -290,7 +330,10 @@ int get_used_gpu_utilization(int *userutil,int *sysprocnum) {
 
       unlock_shrreg();
 
-      userutil[cudadev] = sum;
+      /* NVML_ERROR_NOT_FOUND means the sampling window was empty. */
+      if (res2 == NVML_SUCCESS || res2 == NVML_ERROR_NOT_FOUND) {
+        userutil[cudadev] = sum;
+      }
     }
     return 0;
 }
@@ -346,15 +389,7 @@ void* utilization_watcher() {
                 continue;
             }
 
-            if ((share[dev] == g_total_cuda_cores[dev]) && (g_cur_cuda_cores[dev] < 0)) {
-              g_total_cuda_cores[dev] *= 2;
-              share[dev] = g_total_cuda_cores[dev];
-            }
-
-            if ((userutil[dev] <= 100) && (userutil[dev] >= 0)) {
-              share[dev] = delta(cached_sm_limit[dev], userutil[dev], share[dev], dev);
-              change_token(share[dev], dev);
-            }
+            share[dev] = refill_tokens(dev, userutil[dev], share[dev]);
 
             LOG_INFO("device %d: userutil=%d currentcores=%ld total=%ld limit=%d share=%ld\n",
                      dev, userutil[dev], g_cur_cuda_cores[dev], g_total_cuda_cores[dev],
