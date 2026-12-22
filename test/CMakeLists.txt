@@ -407,6 +407,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         # stubs the driver and shared region, so it needs no GPU.
         add_executable(${TEST_TARGET_NAME}
             ${TEST_SCRIPT}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src/allocator/allocator.c
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
         target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
             _GNU_SOURCE)

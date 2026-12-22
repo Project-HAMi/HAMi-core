@@ -6,10 +6,9 @@
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
 #include "include/memory_limit.h"
+#include "multiprocess/multiprocess_utilization_watcher.h"
 
 extern int pidfound;
-
-extern void rate_limiter(int64_t grids, int64_t blocks);
 
 int check_oom() {
 //    return 0;
@@ -1029,7 +1028,7 @@ CUresult cuLaunchKernel ( CUfunction f, unsigned int  gridDimX, unsigned int  gr
     pre_launch_kernel();
     if (kernel_charged(hStream)){
         rate_limiter((int64_t)gridDimX * gridDimY * gridDimZ,
-                   (int64_t)blockDimX * blockDimY * blockDimZ);
+                   (int64_t)blockDimX * blockDimY * blockDimZ, hStream);
     }
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuLaunchKernel,f,gridDimX,gridDimY,gridDimZ,blockDimX,blockDimY,blockDimZ,sharedMemBytes,hStream,kernelParams,extra);
     return res;
@@ -1046,7 +1045,7 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **ker
     pre_launch_kernel();
     if (kernel_charged(config->hStream)){
         rate_limiter((int64_t)config->gridDimX * config->gridDimY * config->gridDimZ,
-                   (int64_t)config->blockDimX * config->blockDimY * config->blockDimZ);
+                   (int64_t)config->blockDimX * config->blockDimY * config->blockDimZ, config->hStream);
     }
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuLaunchKernelEx,config,f,kernelParams,extra);
     return res;
@@ -1057,7 +1056,7 @@ CUresult cuLaunchCooperativeKernel ( CUfunction f, unsigned int  gridDimX, unsig
     pre_launch_kernel();
     if (kernel_charged(hStream)){
         rate_limiter((int64_t)gridDimX * gridDimY * gridDimZ,
-                   (int64_t)blockDimX * blockDimY * blockDimZ);
+                   (int64_t)blockDimX * blockDimY * blockDimZ, hStream);
     }
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuLaunchCooperativeKernel,f,gridDimX,gridDimY,gridDimZ,blockDimX,blockDimY,blockDimZ,sharedMemBytes,hStream,kernelParams);
     return res;

@@ -43,7 +43,8 @@ void allocator_init(void);
 
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
 
-void rate_limiter(int64_t grids, int64_t blocks) {
+void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
+    (void)stream;
     (void)grids;
     (void)blocks;
 }

@@ -17,7 +17,7 @@
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
 pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static CUresult native_result;
-static CUstream seen_stream;
+static CUstream seen_stream, limited_stream;
 static int calls, completions, legacy_calls, checks;
 static int launches, capture_starts, capture_ends;
 static CUstream expected_stream;
@@ -26,7 +26,11 @@ int pidfound = 1;
 static int preparations, limits;
 void pre_launch_kernel(void) { preparations++; }
 /** Require the existing quota throttle for the kernel dimensions. */
-void rate_limiter(int64_t grid, int64_t block) { REQUIRE(grid == 24 && block == 120); limits++; }
+void rate_limiter(int64_t grid, int64_t block, CUstream stream) {
+    REQUIRE(grid == 24 && block == 120);
+    limited_stream = stream;
+    limits++;
+}
 
 void ensure_initialized(void) {}
 void ensure_hostpid(void) {}
@@ -199,7 +203,7 @@ static CUresult native_kernel(CUfunction function, unsigned int gx, unsigned int
                                CUstream stream, void **params, void **extra) {
     REQUIRE(function == (CUfunction)8 && gx == 2 && gy == 3 && gz == 4);
     REQUIRE(bx == 4 && by == 5 && bz == 6 && shared == 32 && params == NULL && extra == NULL);
-    REQUIRE(preparations == 1 && limits == 1);
+    REQUIRE(preparations == 1 && limits == 1 && limited_stream == stream);
     return record_stream(stream);
 }
 

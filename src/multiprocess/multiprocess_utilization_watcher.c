@@ -17,6 +17,7 @@
 #include "include/nvml_prefix.h"
 #include <nvml.h>
 
+#include "allocator/allocator.h"
 #include "multiprocess/multiprocess_memory_limit.h"
 #include "multiprocess/multiprocess_utilization_watcher.h"
 #include "include/log_utils.h"
@@ -36,10 +37,13 @@ static int cached_util_switch = 0;
 /* Chosen at init, before the watcher thread starts. */
 static struct timespec watcher_interval;
 
-void rate_limiter(int64_t grids, int64_t blocks) {
-  CUdevice current_device;
-  CUresult res = cuCtxGetDevice(&current_device);
-  int device_id = (res == CUDA_SUCCESS) ? (int)current_device : 0;
+void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
+  CUdevice device_id;
+  /* An explicit stream can be valid even without a current context. */
+  if (resolve_stream_device(stream, &device_id) != CUDA_SUCCESS ||
+      device_id < 0 || device_id >= CUDA_DEVICE_MAX_COUNT) {
+      return;
+  }
 
   int64_t before_cuda_cores = 0;
   int64_t after_cuda_cores = 0;
