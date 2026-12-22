@@ -1,0 +1,404 @@
+/*
+ * Copyright 2026 Project-HAMi Authors.
+ *
+ * GPU-free regression test for cuMemCreate() target device attribution.
+ *
+ * cuMemCreate() allocates physical memory on prop->location.id regardless of
+ * the calling thread's current CUDA context device. Quota checks, reservations,
+ * chunk tracking, failure rollbacks, and cuMemRelease() refunds must all target
+ * prop->location.id, while out-of-range ordinals (including -1) and non-device
+ * locations bypass device accounting and preserve native driver validation.
+ */
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "allocator/allocator.h"
+#include "include/libcuda_hook.h"
+#include "multiprocess/multiprocess_memory_limit.h"
+
+#define MIB (1024ULL * 1024ULL)
+
+cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
+int pidfound = 1;
+
+static int failures;
+static size_t g_usage[CUDA_DEVICE_MAX_COUNT];
+static uint64_t g_limit[CUDA_DEVICE_MAX_COUNT];
+static CUdevice g_ctx_device;
+static CUresult g_ctx_result = CUDA_SUCCESS;
+static int g_ctx_get_device_calls;
+
+static int g_device_count = 3;
+static CUresult g_device_count_result = CUDA_SUCCESS;
+
+static int g_add_calls;
+static int g_rm_calls;
+static int g_last_add_dev = -1;
+static int g_last_rm_dev = -1;
+
+static int g_driver_create_calls;
+static int g_driver_release_calls;
+static CUresult g_driver_create_result = CUDA_SUCCESS;
+static CUmemGenericAllocationHandle g_next_handle = 0x1000ULL;
+
+static void check_eq(const char *what, int64_t got, int64_t want) {
+    if (got != want) {
+        fprintf(stderr, "FAIL %s: got %" PRId64 ", expected %" PRId64 "\n",
+                what, got, want);
+        failures++;
+    }
+}
+
+static void check_u64(const char *what, uint64_t got, uint64_t want) {
+    if (got != want) {
+        fprintf(stderr, "FAIL %s: got %" PRIu64 ", expected %" PRIu64 "\n",
+                what, got, want);
+        failures++;
+    }
+}
+
+void ensure_initialized(void) {}
+void ensure_hostpid(void) {}
+void lock_shrreg(void) {}
+void unlock_shrreg(void) {}
+int is_gpu_core_limit_enabled(void) { return 0; }
+int wait_status_self(int status) { return status == 1; }
+int clear_proc_slot_nolock(int force) {
+    (void)force;
+    return 0;
+}
+
+unsigned int cuda_to_nvml_map(unsigned int dev) {
+    if (dev >= CUDA_DEVICE_MAX_COUNT) {
+        return CUDA_DEVICE_MAX_COUNT;
+    }
+    return dev;
+}
+
+uint64_t get_current_device_memory_limit(const int dev) {
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        fprintf(stderr, "FAIL get_current_device_memory_limit: OOB dev=%d\n", dev);
+        failures++;
+        return 0;
+    }
+    return g_limit[dev];
+}
+
+size_t get_gpu_memory_usage(const int dev) {
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        fprintf(stderr, "FAIL get_gpu_memory_usage: OOB dev=%d\n", dev);
+        failures++;
+        return 0;
+    }
+    return g_usage[dev];
+}
+
+int add_gpu_device_memory_usage(int32_t pid, int dev, size_t usage, int type) {
+    check_eq("add_gpu_device_memory_usage pid", pid, getpid());
+    check_eq("add_gpu_device_memory_usage type", type, 2);
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        fprintf(stderr, "FAIL add_gpu_device_memory_usage: OOB dev=%d\n", dev);
+        failures++;
+        return -1;
+    }
+    g_usage[dev] += usage;
+    g_add_calls++;
+    g_last_add_dev = dev;
+    return 0;
+}
+
+int rm_gpu_device_memory_usage(int32_t pid, int dev, size_t usage, int type) {
+    check_eq("rm_gpu_device_memory_usage pid", pid, getpid());
+    check_eq("rm_gpu_device_memory_usage type", type, 2);
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        fprintf(stderr, "FAIL rm_gpu_device_memory_usage: OOB dev=%d\n", dev);
+        failures++;
+        return -1;
+    }
+    if (g_usage[dev] < usage) {
+        fprintf(stderr, "FAIL rm_gpu_device_memory_usage: underflow on dev=%d\n",
+                dev);
+        failures++;
+        g_usage[dev] = 0;
+    } else {
+        g_usage[dev] -= usage;
+    }
+    g_rm_calls++;
+    g_last_rm_dev = dev;
+    return 0;
+}
+
+CUresult cuCtxGetDevice(CUdevice *device) {
+    g_ctx_get_device_calls++;
+    if (g_ctx_result == CUDA_SUCCESS && device != NULL) {
+        *device = g_ctx_device;
+    }
+    return g_ctx_result;
+}
+
+static CUresult stub_cuDeviceGetCount(int *count) {
+    if (g_device_count_result != CUDA_SUCCESS) {
+        return g_device_count_result;
+    }
+    *count = g_device_count;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_cuMemCreate(CUmemGenericAllocationHandle *handle,
+                                 size_t size, const CUmemAllocationProp *prop,
+                                 cuuint64_t flags) {
+    (void)size;
+    (void)flags;
+    g_driver_create_calls++;
+    if (prop == NULL || handle == NULL) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (prop->location.type == CU_MEM_LOCATION_TYPE_DEVICE &&
+        (prop->location.id < 0 || prop->location.id >= g_device_count)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (g_driver_create_result == CUDA_SUCCESS) {
+        *handle = ++g_next_handle;
+    }
+    return g_driver_create_result;
+}
+
+static CUresult stub_cuMemRelease(CUmemGenericAllocationHandle handle) {
+    (void)handle;
+    g_driver_release_calls++;
+    return CUDA_SUCCESS;
+}
+
+static void reset_state(void) {
+    memset(g_usage, 0, sizeof(g_usage));
+    memset(g_limit, 0, sizeof(g_limit));
+    g_ctx_device = 0;
+    g_ctx_result = CUDA_SUCCESS;
+    g_ctx_get_device_calls = 0;
+    g_device_count = 3;
+    g_device_count_result = CUDA_SUCCESS;
+    g_add_calls = 0;
+    g_rm_calls = 0;
+    g_last_add_dev = -1;
+    g_last_rm_dev = -1;
+    g_driver_create_calls = 0;
+    g_driver_release_calls = 0;
+    g_driver_create_result = CUDA_SUCCESS;
+}
+
+static void test_cross_device_charge_and_release(void) {
+    CUmemAllocationProp prop = {0};
+    CUmemGenericAllocationHandle handle = 0;
+    CUresult res;
+
+    reset_state();
+    g_ctx_device = 0;
+    g_limit[0] = 100 * MIB;
+    g_usage[0] = 90 * MIB;
+    g_limit[1] = 100 * MIB;
+    g_usage[1] = 0;
+
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = 1;
+
+    res = cuMemCreate(&handle, 50 * MIB, &prop, 0);
+    check_eq("cross-device create status", res, CUDA_SUCCESS);
+    check_eq("cross-device create driver calls", g_driver_create_calls, 1);
+    check_eq("cross-device create cuCtxGetDevice calls", g_ctx_get_device_calls, 0);
+    check_eq("cross-device create charged dev", g_last_add_dev, 1);
+    check_u64("cross-device create dev0 usage", g_usage[0], 90 * MIB);
+    check_u64("cross-device create dev1 usage", g_usage[1], 50 * MIB);
+
+    if (res == CUDA_SUCCESS) {
+        res = cuMemRelease(handle);
+        check_eq("cross-device release status", res, CUDA_SUCCESS);
+        check_eq("cross-device release driver calls", g_driver_release_calls, 1);
+        check_eq("cross-device release refunded dev", g_last_rm_dev, 1);
+        check_u64("cross-device release dev0 usage", g_usage[0], 90 * MIB);
+        check_u64("cross-device release dev1 usage", g_usage[1], 0);
+    }
+}
+
+static void test_cross_device_quota_enforced(void) {
+    CUmemAllocationProp prop = {0};
+    CUmemGenericAllocationHandle handle = 0;
+    CUresult res;
+
+    reset_state();
+    g_ctx_device = 0;
+    g_limit[0] = 100 * MIB;
+    g_usage[0] = 0;
+    g_limit[1] = 100 * MIB;
+    g_usage[1] = 80 * MIB;
+
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = 1;
+
+    res = cuMemCreate(&handle, 50 * MIB, &prop, 0);
+    check_eq("cross-device oom status", res, CUDA_ERROR_OUT_OF_MEMORY);
+    check_eq("cross-device oom driver calls", g_driver_create_calls, 0);
+    check_eq("cross-device oom add calls", g_add_calls, 0);
+    check_u64("cross-device oom dev0 usage", g_usage[0], 0);
+    check_u64("cross-device oom dev1 usage", g_usage[1], 80 * MIB);
+}
+
+static void test_driver_failure_refunds_location_device(void) {
+    CUmemAllocationProp prop = {0};
+    CUmemGenericAllocationHandle handle = 0;
+    CUresult res;
+
+    reset_state();
+    g_ctx_device = 0;
+    g_limit[0] = 100 * MIB;
+    g_usage[0] = 20 * MIB;
+    g_limit[1] = 100 * MIB;
+    g_usage[1] = 10 * MIB;
+    g_driver_create_result = CUDA_ERROR_OUT_OF_MEMORY;
+
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = 1;
+
+    res = cuMemCreate(&handle, 50 * MIB, &prop, 0);
+    check_eq("driver-fail status", res, CUDA_ERROR_OUT_OF_MEMORY);
+    check_eq("driver-fail driver calls", g_driver_create_calls, 1);
+    check_eq("driver-fail add calls", g_add_calls, 1);
+    check_eq("driver-fail rm calls", g_rm_calls, 1);
+    check_eq("driver-fail charged dev", g_last_add_dev, 1);
+    check_eq("driver-fail refunded dev", g_last_rm_dev, 1);
+    check_u64("driver-fail dev0 usage", g_usage[0], 20 * MIB);
+    check_u64("driver-fail dev1 usage", g_usage[1], 10 * MIB);
+}
+
+static void test_no_current_context_uses_location_device(void) {
+    CUmemAllocationProp prop = {0};
+    CUmemGenericAllocationHandle handle = 0;
+    CUresult res;
+
+    reset_state();
+    g_ctx_result = CUDA_ERROR_INVALID_CONTEXT;
+    g_limit[2] = 100 * MIB;
+
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = 2;
+
+    res = cuMemCreate(&handle, 40 * MIB, &prop, 0);
+    check_eq("no-ctx create status", res, CUDA_SUCCESS);
+    check_eq("no-ctx charged dev", g_last_add_dev, 2);
+    check_u64("no-ctx dev2 usage", g_usage[2], 40 * MIB);
+
+    if (res == CUDA_SUCCESS) {
+        res = cuMemRelease(handle);
+        check_eq("no-ctx release status", res, CUDA_SUCCESS);
+        check_u64("no-ctx dev2 usage after release", g_usage[2], 0);
+    }
+}
+
+static void test_invalid_location_ordinals_forwarded(void) {
+    const int bad_devices[] = {
+        -1, -5, 2, CUDA_DEVICE_MAX_COUNT, CUDA_DEVICE_MAX_COUNT + 1
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(bad_devices) / sizeof(bad_devices[0]); i++) {
+        CUmemAllocationProp prop = {0};
+        CUmemGenericAllocationHandle handle = 0;
+        CUresult res;
+
+        reset_state();
+        g_device_count = 2;
+        g_ctx_device = 0;
+        g_limit[0] = 100 * MIB;
+        g_usage[0] = 100 * MIB;
+        g_limit[2] = 10 * MIB;
+
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = bad_devices[i];
+
+        res = cuMemCreate(&handle, 50 * MIB, &prop, 0);
+        check_eq("invalid-dev status", res, CUDA_ERROR_INVALID_VALUE);
+        check_eq("invalid-dev driver calls", g_driver_create_calls, 1);
+        check_eq("invalid-dev add calls", g_add_calls, 0);
+        check_eq("invalid-dev rm calls", g_rm_calls, 0);
+        check_eq("invalid-dev cuCtxGetDevice calls", g_ctx_get_device_calls, 0);
+        check_u64("invalid-dev dev0 usage", g_usage[0], 100 * MIB);
+    }
+}
+
+static void test_non_device_location_untracked(void) {
+    CUmemAllocationProp prop = {0};
+    CUmemGenericAllocationHandle handle = 0;
+    CUresult res;
+
+    reset_state();
+    g_ctx_device = 0;
+    g_limit[0] = 100 * MIB;
+    g_usage[0] = 100 * MIB;
+
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+#if CUDA_VERSION >= 12020
+    prop.location.type = CU_MEM_LOCATION_TYPE_HOST;
+#else
+    prop.location.type = CU_MEM_LOCATION_TYPE_INVALID;
+#endif
+    prop.location.id = 0;
+
+    res = cuMemCreate(&handle, 50 * MIB, &prop, 0);
+    check_eq("non-device status", res, CUDA_SUCCESS);
+    check_eq("non-device driver calls", g_driver_create_calls, 1);
+    check_eq("non-device add calls", g_add_calls, 0);
+    check_u64("non-device dev0 usage", g_usage[0], 100 * MIB);
+}
+
+static void test_device_count_error_propagated(void) {
+    CUmemAllocationProp prop = {0};
+    CUmemGenericAllocationHandle handle = 0;
+    CUresult res;
+
+    reset_state();
+    g_device_count_result = CUDA_ERROR_NOT_INITIALIZED;
+    g_limit[0] = 100 * MIB;
+
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = 0;
+
+    res = cuMemCreate(&handle, 50 * MIB, &prop, 0);
+    check_eq("device-count error status", res, CUDA_ERROR_NOT_INITIALIZED);
+    check_eq("device-count error driver calls", g_driver_create_calls, 0);
+    check_eq("device-count error add calls", g_add_calls, 0);
+}
+
+int main(void) {
+    allocated_list list = {0};
+
+    log_utils_init();
+    device_overallocated = &list;
+    cuda_library_entry[OVERRIDE_cuDeviceGetCount].fn_ptr = stub_cuDeviceGetCount;
+    cuda_library_entry[OVERRIDE_cuMemCreate].fn_ptr = stub_cuMemCreate;
+    cuda_library_entry[OVERRIDE_cuMemRelease].fn_ptr = stub_cuMemRelease;
+
+    test_cross_device_charge_and_release();
+    test_cross_device_quota_enforced();
+    test_driver_failure_refunds_location_device();
+    test_no_current_context_uses_location_device();
+    test_invalid_location_ordinals_forwarded();
+    test_non_device_location_untracked();
+    test_device_count_error_propagated();
+
+    device_overallocated = NULL;
+    if (failures != 0) {
+        fprintf(stderr, "%d cuMemCreate device assertion(s) failed\n", failures);
+        return 1;
+    }
+    puts("cuMemCreate device attribution tests passed");
+    return 0;
+}

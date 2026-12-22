@@ -650,11 +650,25 @@ static CUresult stub_primary_ctx_get_state(CUdevice dev, unsigned int *flags,
     return CUDA_SUCCESS;
 }
 
+static int v2_resets, legacy_resets;
+
 static CUresult stub_primary_ctx_reset(CUdevice dev) {
     if (dev != TEST_DEV) {
         return CUDA_ERROR_INVALID_DEVICE;
     }
     primary_ctx_gen++;
+    v2_resets++;
+    return CUDA_SUCCESS;
+}
+
+/* The driver's pre-11.0 cuDevicePrimaryCtxReset, which cudaDeviceReset looks
+ * up through cuGetProcAddress. */
+static CUresult stub_legacy_primary_ctx_reset(CUdevice dev) {
+    if (dev != TEST_DEV) {
+        return CUDA_ERROR_INVALID_DEVICE;
+    }
+    primary_ctx_gen++;
+    legacy_resets++;
     return CUDA_SUCCESS;
 }
 
@@ -2733,6 +2747,21 @@ static int run_tests(void) {
     REQUIRE(current_module_size() == 110 * MIB);
     fake_nvml_used -= 110 * MIB;
     REQUIRE(cuDevicePrimaryCtxReset_v2(TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(current_module_size() == 0);
+
+    /* A reset through the legacy entry point cuGetProcAddress hands
+     * cudaDeviceReset calls the driver's legacy reset and refunds too. */
+    next_module_size = 70 * MIB;
+    REQUIRE(cuModuleLoadData(&m1, "legacy_reset_mod") == CUDA_SUCCESS);
+    REQUIRE(current_module_size() == 70 * MIB);
+    fake_nvml_used -= 70 * MIB;
+    CUresult (*legacy_reset)(CUdevice) =
+        (CUresult (*)(CUdevice))primary_context_reset_legacy(
+            (void *)stub_legacy_primary_ctx_reset);
+    REQUIRE(legacy_reset != NULL);
+    v2_resets = legacy_resets = 0;
+    REQUIRE(legacy_reset(TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(legacy_resets == 1 && v2_resets == 0);
     REQUIRE(current_module_size() == 0);
 
     next_module_size = 90 * MIB;

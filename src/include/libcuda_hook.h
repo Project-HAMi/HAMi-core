@@ -73,6 +73,8 @@ typedef enum {
     CUDA_OVERRIDE_ENUM(cuCtxCreate_v4),
     CUDA_OVERRIDE_ENUM(cuGreenCtxCreate),
     CUDA_OVERRIDE_ENUM(cuCtxDestroy_v2),
+    CUDA_OVERRIDE_ENUM(cuCtxAttach),
+    CUDA_OVERRIDE_ENUM(cuCtxDetach),
     CUDA_OVERRIDE_ENUM(cuCtxGetApiVersion),
     CUDA_OVERRIDE_ENUM(cuCtxGetCacheConfig),
     CUDA_OVERRIDE_ENUM(cuCtxGetCurrent),

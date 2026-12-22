@@ -121,6 +121,55 @@ static int check_symbol_status(void) {
     return 0;
 }
 
+/* Replaces the wrapper context.c provides in libvgpu.so, to see what it gets. */
+static void *wrapped_native;
+static char legacy_wrapper[] = "legacy reset wrapper";
+void *primary_context_reset_legacy(void *native) {
+    wrapped_native = native;
+    return legacy_wrapper;
+}
+
+/** A CUDA 10.0 lookup of cuDevicePrimaryCtxReset keeps the driver's legacy
+ *  entry point behind HAMi's reset cleanup, through every lookup entry. */
+static int check_legacy_primary_reset(void) {
+    static char native_reset[] = "native legacy reset";
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGetProcAddress)].fn_ptr = (void *)stub_get_proc_address;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGetProcAddress_v2)].fn_ptr =
+        (void *)stub_get_proc_address_v2;
+    g_present[0] = "cuDevicePrimaryCtxReset_v2";
+    g_present[1] = NULL;
+    for (int failure = 0; failure < 3; failure++) {
+        lookup_result = failure == 1 ? CUDA_ERROR_NOT_FOUND : CUDA_SUCCESS;
+        lookup_status = failure == 2 ? CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT
+                                     : CU_GET_PROC_ADDRESS_SUCCESS;
+        lookup_pointer = failure == 1 ? NULL : native_reset;
+        for (int entry = 0; entry < 4; entry++) {
+            void *pfn = NULL;
+            CUdriverProcAddressQueryResult status = STATUS_POISON;
+            CUresult result;
+            wrapped_native = NULL;
+            if (entry == 0) result = cuGetProcAddress("cuDevicePrimaryCtxReset", &pfn, 10000, 0);
+            else if (entry == 1) result = _cuGetProcAddress("cuDevicePrimaryCtxReset", &pfn, 10000, 0);
+            else if (entry == 2) result = cuGetProcAddress_v2("cuDevicePrimaryCtxReset", &pfn, 10000, 0, &status);
+            else result = _cuGetProcAddress_v2("cuDevicePrimaryCtxReset", &pfn, 10000, 0, &status);
+            /* Only a lookup that found the symbol is wrapped; status only
+             * exists for the _v2 entries. */
+            int found = failure == 0 || (failure == 2 && entry < 2);
+            void *want = found ? (void *)legacy_wrapper : lookup_pointer;
+            if (result != lookup_result || pfn != want ||
+                wrapped_native != (found ? (void *)native_reset : NULL)) {
+                printf("FAIL legacy primary reset: entry=%d failure=%d pfn=%p\n", entry, failure, pfn);
+                return 1;
+            }
+        }
+    }
+    lookup_result = CUDA_SUCCESS;
+    lookup_status = CU_GET_PROC_ADDRESS_SUCCESS;
+    lookup_pointer = (void *)"native";
+    puts("ok   legacy cuDevicePrimaryCtxReset keeps HAMi's reset cleanup");
+    return 0;
+}
+
 /** Check per-thread graph and capture hooks across procedure lookup entry points. */
 static int check_graph_stream_flags(void) {
     const char *names[] = {"cuGraphLaunch", "cuGraphUpload", "cuGraphInstantiateWithParams",
@@ -410,6 +459,7 @@ int main(void) {
     failures += check_symbol_status();
     failures += check_graph_stream_flags();
     failures += check_graph_lookup_failures();
+    failures += check_legacy_primary_reset();
     failures += check_stream_procs();
     failures += check_legacy_copy_abi();
     failures += check_graph_node_procs();

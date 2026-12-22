@@ -149,6 +149,8 @@ static int parse_limit_value(const char *value, int is_sm, size_t *out) {
     errno = 0;
     digits = strtoull(p, &end, 10);
     if (end == p || errno == ERANGE) return 0;
+    /* An out-of-range override would disable a valid global SM limit. */
+    if (is_sm && digits > 100) return 0;
 
     if (*end == '.') {
         end++;
@@ -156,6 +158,7 @@ static int parse_limit_value(const char *value, int is_sm, size_t *out) {
         has_frac = 1;
         /* Past the ninth digit nothing can move the byte count. */
         for (; isdigit((unsigned char)*end); end++) {
+            if (is_sm && digits == 100 && *end != '0') return 0;
             if (frac_den < UINT64_C(1000000000)) {
                 frac_num = frac_num * 10 + (uint64_t)(*end - '0');
                 frac_den *= 10;
@@ -206,7 +209,7 @@ size_t get_limit_from_env(const char* env_name) {
     size_t value = 0;
 
     if (!parse_limit_value(env_limit, is_sm, &value)) {
-        LOG_ERROR("Unparsable limit, no limit applied: %s=%s", env_name, env_limit);
+        LOG_ERROR("Ignoring invalid limit: %s=%s", env_name, env_limit);
         return 0;
     }
     if (value == 0) {

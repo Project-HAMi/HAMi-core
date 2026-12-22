@@ -12,7 +12,19 @@ set(DLSYM_CALLER_SOURCE
     "${TEST_CPP_SOURCE_DIR}/dlsym_rtld_next_caller.c")
 set(BROKER_NVML_FIXTURE_SOURCE
     "${TEST_CPP_SOURCE_DIR}/broker_nvml_fixture.c")
-list(REMOVE_ITEM TEST_SCRIPTS ${DLSYM_CALLER_SOURCE} ${BROKER_NVML_FIXTURE_SOURCE})
+set(WSL_LOADER_FIXTURE_SOURCE
+    "${TEST_CPP_SOURCE_DIR}/wsl_loader_fixture.c")
+set(WSL_DRIVER_FIXTURE_SOURCE
+    "${TEST_CPP_SOURCE_DIR}/wsl_driver_fixture.c")
+list(REMOVE_ITEM TEST_SCRIPTS ${DLSYM_CALLER_SOURCE} ${BROKER_NVML_FIXTURE_SOURCE}
+    ${WSL_LOADER_FIXTURE_SOURCE} ${WSL_DRIVER_FIXTURE_SOURCE})
+# A WSL2-style libcuda.so.1 loader and the driver it opens (test_wsl_loader_init).
+add_library(wsl_loader_fixture SHARED ${WSL_LOADER_FIXTURE_SOURCE})
+target_link_libraries(wsl_loader_fixture -ldl)
+set_target_properties(wsl_loader_fixture PROPERTIES
+    OUTPUT_NAME "cuda" SOVERSION 1
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/wsl_loader_fixture")
+add_library(wsl_driver_fixture SHARED ${WSL_DRIVER_FIXTURE_SOURCE})
 add_library(dlsym_rtld_next_caller SHARED ${DLSYM_CALLER_SOURCE})
 target_link_libraries(dlsym_rtld_next_caller -ldl)
 add_library(broker_nvml_fixture SHARED ${BROKER_NVML_FIXTURE_SOURCE})
@@ -140,7 +152,9 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections,--wrap=hostpid_broker_acquire_driver_admission_trusted")
     elseif (TEST_TARGET_NAME STREQUAL "test_cuda_memory_compat"
             OR TEST_TARGET_NAME STREQUAL "test_cuda_null_args"
-            OR TEST_TARGET_NAME STREQUAL "test_cuda_ptsz_wrappers")
+            OR TEST_TARGET_NAME STREQUAL "test_cuda_ptsz_wrappers"
+            OR TEST_TARGET_NAME STREQUAL "test_mem_create_device"
+            OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch")
         add_executable(${TEST_TARGET_NAME}
             ${TEST_SCRIPT}
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/memory.c
@@ -149,7 +163,9 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             target_sources(${TEST_TARGET_NAME} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/graph.c
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/stream.c)
-        elseif (TEST_TARGET_NAME STREQUAL "test_cuda_memory_compat")
+        elseif (TEST_TARGET_NAME STREQUAL "test_cuda_memory_compat"
+                OR TEST_TARGET_NAME STREQUAL "test_mem_create_device"
+                OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch")
             target_sources(${TEST_TARGET_NAME} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/allocator/allocator.c)
         endif()
@@ -186,7 +202,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/stream.c)
         endif()
     elseif (TEST_TARGET_NAME STREQUAL "test_device_total_mem"
-            OR TEST_TARGET_NAME STREQUAL "test_primary_context_charge")
+            OR TEST_TARGET_NAME STREQUAL "test_primary_context_charge"
+            OR TEST_TARGET_NAME STREQUAL "test_created_context_charge")
         if (TEST_TARGET_NAME STREQUAL "test_device_total_mem")
             set(HOOK_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/device.c)
         else()
@@ -353,6 +370,18 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             -ffunction-sections -fdata-sections)
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
             LINK_FLAGS "-Wl,--gc-sections,--wrap=dlopen,--wrap=dlclose")
+    elseif (TEST_TARGET_NAME STREQUAL "test_library_loader_null")
+        add_executable(${TEST_TARGET_NAME}
+            ${TEST_SCRIPT}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/hook.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src/nvml/hook.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
+        target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
+            _GNU_SOURCE)
+        target_compile_options(${TEST_TARGET_NAME} PRIVATE
+            -ffunction-sections -fdata-sections)
+        set_target_properties(${TEST_TARGET_NAME} PROPERTIES
+            LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections,--wrap=dlopen,--wrap=dlclose")
     elseif (TEST_TARGET_NAME STREQUAL "test_rate_limiter_recent_kernel")
         # Includes the watcher source to reach its static limit state and
         # stubs the driver and shared region, so it needs no GPU.
@@ -407,8 +436,11 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_rate_limiter_recent_kernel"
             OR TEST_TARGET_NAME STREQUAL "test_cuda_memory_compat"
             OR TEST_TARGET_NAME STREQUAL "test_cuda_null_args"
+            OR TEST_TARGET_NAME STREQUAL "test_mem_create_device"
+            OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch"
             OR TEST_TARGET_NAME STREQUAL "test_device_total_mem"
             OR TEST_TARGET_NAME STREQUAL "test_primary_context_charge"
+            OR TEST_TARGET_NAME STREQUAL "test_created_context_charge"
             OR TEST_TARGET_NAME STREQUAL "test_graph_capture_lifecycle"
             OR TEST_TARGET_NAME STREQUAL "test_graph_pool_lifetimes"
             OR TEST_TARGET_NAME STREQUAL "test_graph_submission_accounting"
@@ -424,9 +456,11 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_mapping"
             OR TEST_TARGET_NAME STREQUAL "test_driver_admission_cancel")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -lpthread -ldl)
-    elseif (TEST_TARGET_NAME STREQUAL "test_cuda_version_map")
+    elseif (TEST_TARGET_NAME STREQUAL "test_cuda_version_map"
+            OR TEST_TARGET_NAME STREQUAL "test_library_loader_null")
         target_link_libraries(${TEST_TARGET_NAME} -lpthread -ldl)
-    elseif (TEST_TARGET_NAME STREQUAL "bench_cuda_symbol_lookup")
+    elseif (TEST_TARGET_NAME STREQUAL "bench_cuda_symbol_lookup"
+            OR TEST_TARGET_NAME STREQUAL "test_wsl_loader_init")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -ldl -lcuda)
     elseif (TEST_TARGET_NAME STREQUAL "test_lazy_hostpid")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -lpthread -ldl
@@ -501,6 +535,24 @@ set_tests_properties(limit_env_parsing PROPERTIES TIMEOUT 20)
 add_test(NAME override_env
     COMMAND test_override_env)
 set_tests_properties(override_env PROPERTIES TIMEOUT 20)
+
+# Opening a directory for append fails even as root. Invalid overrides must
+# still fall back to the global SM limit in FILEDEBUG builds.
+add_executable(test_override_env_filedebug
+    test_override_env.c
+    ../src/multiprocess/multiprocess_memory_limit.c
+    ../src/log_utils.c)
+target_compile_definitions(test_override_env_filedebug PRIVATE
+    _GNU_SOURCE FILEDEBUG
+    HAMI_LOG_PATH=\"${CMAKE_CURRENT_BINARY_DIR}\"
+    ENV_OVERRIDE_FILE=\"${CMAKE_CURRENT_BINARY_DIR}/override_env_filedebug.test\")
+target_compile_options(test_override_env_filedebug PRIVATE
+    -ffunction-sections -fdata-sections ${TEST_COMPILE_FLAGS})
+target_link_options(test_override_env_filedebug PRIVATE -Wl,--no-export-dynamic,--gc-sections)
+target_link_libraries(test_override_env_filedebug -lpthread)
+add_test(NAME override_env_filedebug COMMAND test_override_env_filedebug)
+set_tests_properties(override_env_filedebug PROPERTIES TIMEOUT 20)
+
 # libnvoptix passes free=NULL and the hook used to dereference it (issue #333).
 add_test(NAME meminfo_null_out
     COMMAND test_meminfo_null_out)
@@ -607,6 +659,9 @@ set_tests_properties(utilization_nvml_index PROPERTIES TIMEOUT 10)
 add_test(NAME cuda_version_map
     COMMAND test_cuda_version_map)
 set_tests_properties(cuda_version_map PROPERTIES TIMEOUT 10)
+add_test(NAME library_loader_null
+    COMMAND test_library_loader_null)
+set_tests_properties(library_loader_null PROPERTIES TIMEOUT 10)
 # rate_limiter must publish recent_kernel even with the utilization switch
 # off, or vGPUmonitor can never switch it back on (issue #350).
 add_test(NAME rate_limiter_recent_kernel
@@ -619,6 +674,12 @@ if (TARGET vgpu)
     set_tests_properties(dlsym_rtld_next_preloaded dlsym_hook_exports PROPERTIES
         ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>"
         TIMEOUT 10)
+    # GPU-free: cuInit through a WSL2-style loader must not re-enter itself.
+    add_test(NAME wsl_loader_init COMMAND test_wsl_loader_init)
+    set_tests_properties(wsl_loader_init PROPERTIES
+        ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:wsl_loader_fixture>;WSL_FIXTURE_DRIVER=$<TARGET_FILE:wsl_driver_fixture>"
+        TIMEOUT 10)
+    add_dependencies(test_wsl_loader_init vgpu wsl_loader_fixture wsl_driver_fixture)
     # Needs a GPU: skips (77) when cuInit fails.
     foreach(LAZY_MODE primary v2 v3 v4 green)
         add_test(NAME lazy_hostpid_${LAZY_MODE} COMMAND test_lazy_hostpid ${LAZY_MODE})
@@ -656,6 +717,7 @@ add_custom_target(python_test ALL
 
 add_test(NAME device_total_mem COMMAND test_device_total_mem)
 add_test(NAME primary_context_charge COMMAND test_primary_context_charge)
+add_test(NAME created_context_charge COMMAND test_created_context_charge)
 add_test(NAME cuda_memory_compat COMMAND test_cuda_memory_compat)
 set_tests_properties(cuda_memory_compat PROPERTIES
     ENVIRONMENT "LIBCUDA_LOG_LEVEL=4"
@@ -695,6 +757,12 @@ set_tests_properties(cuda_ptsz_wrappers PROPERTIES TIMEOUT 10)
 
 add_test(NAME cuda_null_args COMMAND test_cuda_null_args)
 set_tests_properties(cuda_null_args PROPERTIES TIMEOUT 10)
+
+add_test(NAME mem_create_device COMMAND test_mem_create_device)
+set_tests_properties(mem_create_device PROPERTIES TIMEOUT 10)
+
+add_test(NAME mem_alloc_pitch COMMAND test_mem_alloc_pitch)
+set_tests_properties(mem_alloc_pitch PROPERTIES TIMEOUT 10)
 
 add_test(NAME module_accounting COMMAND test_module_accounting)
 set_tests_properties(module_accounting PROPERTIES TIMEOUT 10)

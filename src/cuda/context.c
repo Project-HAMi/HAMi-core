@@ -1,3 +1,5 @@
+#include <sched.h>
+
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
 #include "allocator/allocator.h"
@@ -53,6 +55,7 @@ static void unlock_primary_context(void *arg) {
     if (locks->legacy != NULL) pthread_mutex_unlock(locks->legacy);
 }
 
+/* Unlocks the mutex arg points to, if any; used for other context locks too. */
 static void unlock_legacy_context_cleanup(void *arg) {
     pthread_mutex_t *legacy = arg;
     if (legacy != NULL) pthread_mutex_unlock(legacy);
@@ -61,6 +64,197 @@ static void unlock_legacy_context_cleanup(void *arg) {
 static void leave_ctx_memory_op_cleanup(void *unused) {
     (void)unused;
     memory_op_leave();
+}
+
+/* A context from cuCtxCreate holds device memory like the primary context,
+ * so it is charged context_size until the driver frees it: on cuCtxDestroy,
+ * or on the cuCtxDetach that drops its last reference. */
+typedef struct created_context {
+    CUcontext ctx;
+    cuuint64_t id;  /* graph_context_id: tells a reused handle from the old context */
+    int dev;
+    size_t size;
+    int refs;  /* the driver's usage count: 1 from cuCtxCreate, +1 per cuCtxAttach */
+    struct created_context *next;
+} created_context_t;
+
+static created_context_t *created_contexts;
+static pthread_mutex_t created_context_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Held across cuCtxAttach and cuCtxDetach with their count updates, so two
+ * detaches cannot both read a count of 2 and neither refund the context. */
+static pthread_mutex_t created_context_ref_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* context_size is the process's usage at its first NVML sample. Contexts
+ * created while it is still 0 are created and sampled one at a time, so the
+ * sample sees only one context. Returns the lock to release, or NULL. */
+static pthread_mutex_t first_context_sizing_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_mutex_t *first_context_sizing_lock(void) {
+    if (context_size != 0) return NULL;
+    pthread_mutex_lock(&first_context_sizing_mutex);
+    return &first_context_sizing_mutex;
+}
+
+/* Refunds that missed the slot, for destroyed contexts; retried later. */
+static created_context_t *pending_refunds;
+
+/* Adding or removing usage misses this process's slot only while another
+ * process compacts the slot table, so retry, yielding to let it finish. */
+#define CREATED_CONTEXT_USAGE_TRIES 1000
+
+static int change_usage(int add, CUdevice dev, size_t size) {
+    for (int i = 0; i < CREATED_CONTEXT_USAGE_TRIES; i++) {
+        int ret = add ? add_gpu_device_memory_usage(getpid(), dev, size, 0)
+                      : rm_gpu_device_memory_usage(getpid(), dev, size, 0);
+        if (ret == 0) return 1;
+        sched_yield();
+    }
+    return 0;
+}
+
+/* Retry the refunds that missed before. Called with created_context_mutex. */
+static void retry_pending_refunds_locked(void) {
+    created_context_t **link = &pending_refunds;
+    while (*link != NULL) {
+        created_context_t *entry = *link;
+        if (rm_gpu_device_memory_usage(getpid(), entry->dev, entry->size, 0) == 0) {
+            *link = entry->next;
+            free(entry);
+        } else {
+            link = &entry->next;
+        }
+    }
+}
+
+/* Charge the created contexts recorded while their size was unknown (size
+ * 0), now that context_size is known. Called with created_context_mutex. */
+static void charge_unsized_locked(void) {
+    if (context_size == 0) return;
+    for (created_context_t *entry = created_contexts; entry != NULL; entry = entry->next) {
+        if (entry->size == 0 && change_usage(1, entry->dev, context_size)) {
+            entry->size = context_size;
+        }
+    }
+}
+
+static void charge_unsized_created_contexts(void) {
+    if (context_size == 0) return;
+    pthread_mutex_lock(&created_context_mutex);
+    charge_unsized_locked();
+    pthread_mutex_unlock(&created_context_mutex);
+}
+
+static void free_entry_cleanup(void *arg) {
+    created_context_t **entry = arg;
+    free(*entry);
+    *entry = NULL;
+}
+
+/* Charge a new context. entry is allocated before the context is created,
+ * so a live context is never left untracked by a failed allocation; it is
+ * consumed here (stored or freed). */
+static void charge_created_context(CUcontext ctx, cuuint64_t id, CUdevice dev,
+                                   created_context_t *entry) {
+    size_t size;
+
+    if (ctx == NULL || dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        free(entry);
+        return;
+    }
+    if (context_size == 0) size_primary_context_lazily(dev);
+    size = context_size;
+    if (size == 0) {
+        /* The size is not known yet: record the context uncharged, so the
+         * first sizing that succeeds charges it. */
+        pthread_mutex_lock(&created_context_mutex);
+        if (entry != NULL) {
+            entry->ctx = ctx;
+            entry->id = id;
+            entry->dev = dev;
+            entry->size = 0;
+            entry->refs = 1;
+            entry->next = created_contexts;
+            created_contexts = entry;
+        }
+        pthread_mutex_unlock(&created_context_mutex);
+        return;
+    }
+    if (!change_usage(1, dev, size)) {
+        /* Only a charge that was taken may be refunded later. */
+        LOG_WARN("failed to charge context %p on dev=%d", (void *)ctx, dev);
+        free(entry);
+        return;
+    }
+    pthread_mutex_lock(&created_context_mutex);
+    retry_pending_refunds_locked();
+    charge_unsized_locked();
+    if (entry == NULL) {
+        /* No record to refund from: the charge stays until exit. */
+        LOG_WARN("no memory to track context %p on dev=%d", (void *)ctx, dev);
+    } else {
+        entry->ctx = ctx;
+        entry->id = id;
+        entry->dev = dev;
+        entry->size = size;
+        entry->refs = 1;
+        entry->next = created_contexts;
+        created_contexts = entry;
+    }
+    pthread_mutex_unlock(&created_context_mutex);
+}
+
+static void uncharge_created_context(CUcontext ctx, cuuint64_t id) {
+    created_context_t *entry = NULL;
+
+    pthread_mutex_lock(&created_context_mutex);
+    retry_pending_refunds_locked();
+    for (created_context_t **link = &created_contexts; *link != NULL; link = &(*link)->next) {
+        if ((*link)->ctx == ctx && (*link)->id == id) {
+            entry = *link;
+            *link = entry->next;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&created_context_mutex);
+    /* A context recorded before its size was known was never charged. */
+    if (entry == NULL || entry->size == 0 || change_usage(0, entry->dev, entry->size)) {
+        free(entry);
+        return;
+    }
+    /* Keep the refund for a later create or destroy to retry. */
+    LOG_WARN("failed to refund context %p on dev=%d; will retry", (void *)ctx, entry->dev);
+    entry->ctx = NULL;
+    pthread_mutex_lock(&created_context_mutex);
+    entry->next = pending_refunds;
+    pending_refunds = entry;
+    pthread_mutex_unlock(&created_context_mutex);
+}
+
+/* The usage count of a charged created context, or 0 when it is not one. */
+static int created_context_refs(CUcontext ctx, cuuint64_t id) {
+    int refs = 0;
+    pthread_mutex_lock(&created_context_mutex);
+    for (created_context_t *entry = created_contexts; entry != NULL; entry = entry->next) {
+        if (entry->ctx == ctx && entry->id == id) {
+            refs = entry->refs;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&created_context_mutex);
+    return refs;
+}
+
+/* Follow cuCtxAttach (+1) and a cuCtxDetach that leaves the context alive (-1). */
+static void created_context_add_ref(CUcontext ctx, cuuint64_t id, int delta) {
+    pthread_mutex_lock(&created_context_mutex);
+    for (created_context_t *entry = created_contexts; entry != NULL; entry = entry->next) {
+        if (entry->ctx == ctx && entry->id == id) {
+            entry->refs += delta;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&created_context_mutex);
 }
 
 /* Successful retains minus releases through this hook, per device. */
@@ -113,6 +307,8 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     pthread_cleanup_push(unlock_primary_context, &locks);
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    pthread_mutex_t *sizing = first_context_sizing_lock();
+    pthread_cleanup_push(unlock_legacy_context_cleanup, sizing);
     LOG_INFO("dev=%d context_size=%ld", dev, context_size);
     //for Initialization only
     res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuDevicePrimaryCtxRetain,pctx,dev);
@@ -127,6 +323,7 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     }
     if (res == CUDA_SUCCESS && context_size == 0) {
         size_primary_context_lazily(dev);
+        charge_unsized_created_contexts();
     }
     if (ctx_activate[dev] == 0) {
         add_gpu_device_memory_usage(getpid(),dev,context_size,0); 
@@ -134,6 +331,7 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     if (context_size>0) {
         ctx_activate[dev] = 1;
     }
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
@@ -193,8 +391,11 @@ CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
 }
 
 
-/** Reset a primary context and retire its previous graph-accounting generation. */
-CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
+typedef CUresult (*primary_reset_fn)(CUdevice dev);
+
+/* Reset a primary context and retire its previous accounting generation.
+ * legacy is the driver's pre-11.0 cuDevicePrimaryCtxReset, or NULL for _v2. */
+static CUresult reset_primary_context(CUdevice dev, primary_reset_fn legacy) {
     int lease_fd = -1;
     primary_context_locks_t locks;
     CUresult res;
@@ -211,7 +412,11 @@ CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
     graph_primary_context_prepare_release(dev);
-    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuDevicePrimaryCtxReset_v2, dev);
+    if (legacy != NULL) {
+        res = legacy(dev);
+    } else {
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuDevicePrimaryCtxReset_v2, dev);
+    }
     driver_admission_release(&lease_fd);
     // The driver keeps its retain count across a reset, so the count here
     // stays as it is and releases after the reset count down as before.
@@ -227,6 +432,27 @@ CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
     return res;
 }
 
+CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
+    return reset_primary_context(dev, NULL);
+}
+
+/* The driver's legacy reset, as found by the last cuGetProcAddress for it. */
+static primary_reset_fn native_legacy_reset;
+
+static CUresult legacy_primary_context_reset(CUdevice dev) {
+    return reset_primary_context(dev, __atomic_load_n(&native_legacy_reset, __ATOMIC_ACQUIRE));
+}
+
+/* cudaDeviceReset looks up cuDevicePrimaryCtxReset for CUDA versions below
+ * 11.0 and gets the driver's legacy entry point. Call that one, with the same
+ * cleanup as cuDevicePrimaryCtxReset_v2, so the reset still refunds what the
+ * context was charged. */
+void *primary_context_reset_legacy(void *native) {
+    if (native == NULL) return NULL;
+    __atomic_store_n(&native_legacy_reset, (primary_reset_fn)native, __ATOMIC_RELEASE);
+    return (void *)legacy_primary_context_reset;
+}
+
 
 CUresult cuCtxGetDevice(CUdevice* device) {
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxGetDevice,device);
@@ -236,13 +462,32 @@ CUresult cuCtxGetDevice(CUdevice* device) {
 /** Create a context while serializing handle reuse on drivers without context IDs. */
 CUresult cuCtxCreate_v2 ( CUcontext* pctx, unsigned int  flags, CUdevice dev ){
     ensure_hostpid();
+    created_context_t *entry = malloc(sizeof(*entry));
+    /* Without a record its charge could never be refunded. */
+    if (entry == NULL) return CUDA_ERROR_OUT_OF_MEMORY;
+    CUresult res;
+    /* Waiting at the memory-op gate can be cancelled; free the record then. */
+    pthread_cleanup_push(free_entry_cleanup, &entry);
     pthread_mutex_t *legacy = legacy_context_lock();
     LOG_DEBUG("into cuCtxCreate pctx=%p flags=%d dev=%d", pctx, flags, dev);
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v2,pctx,flags,dev);
-    if (res == CUDA_SUCCESS && pctx != NULL) {
+    /* Inside the memory-op gate, like a primary retain, so a module load
+     * never samples the new context before it is charged. Waiting at the
+     * gate can be cancelled, so the legacy lock needs its cleanup too. */
+    pthread_cleanup_push(unlock_legacy_context_cleanup, legacy);
+    memory_op_enter();
+    pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    pthread_mutex_t *sizing = first_context_sizing_lock();
+    pthread_cleanup_push(unlock_legacy_context_cleanup, sizing);
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v2,pctx,flags,dev);
+    if (res == CUDA_SUCCESS) {
         module_context_created(*pctx, dev);
+        charge_created_context(*pctx, graph_context_id(*pctx), dev, entry);
+        entry = NULL;
     }
-    if (legacy != NULL) pthread_mutex_unlock(legacy);
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
     return res;
 }
 
@@ -250,14 +495,30 @@ CUresult cuCtxCreate_v2 ( CUcontext* pctx, unsigned int  flags, CUdevice dev ){
 /** Create a context with affinity parameters while guarding legacy handle reuse. */
 CUresult cuCtxCreate_v3 ( CUcontext* pctx, CUexecAffinityParam* paramsArray, int  numParams, unsigned int  flags, CUdevice dev ){
     ensure_hostpid();
+    created_context_t *entry = malloc(sizeof(*entry));
+    /* Without a record its charge could never be refunded. */
+    if (entry == NULL) return CUDA_ERROR_OUT_OF_MEMORY;
+    CUresult res;
+    /* Waiting at the memory-op gate can be cancelled; free the record then. */
+    pthread_cleanup_push(free_entry_cleanup, &entry);
     pthread_mutex_t *legacy = legacy_context_lock();
     LOG_DEBUG("into cuCtxCreate_v3 pctx=%p paramsArray=%p numParams=%d flags=%d dev=%d",
               pctx, paramsArray, numParams, flags, dev);
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v3,pctx,paramsArray,numParams,flags,dev);
-    if (res == CUDA_SUCCESS && pctx != NULL) {
+    pthread_cleanup_push(unlock_legacy_context_cleanup, legacy);
+    memory_op_enter();
+    pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    pthread_mutex_t *sizing = first_context_sizing_lock();
+    pthread_cleanup_push(unlock_legacy_context_cleanup, sizing);
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxCreate_v3,pctx,paramsArray,numParams,flags,dev);
+    if (res == CUDA_SUCCESS) {
         module_context_created(*pctx, dev);
+        charge_created_context(*pctx, graph_context_id(*pctx), dev, entry);
+        entry = NULL;
     }
-    if (legacy != NULL) pthread_mutex_unlock(legacy);
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
     return res;
 }
 
@@ -292,13 +553,29 @@ CUresult cuGreenCtxDestroy(CUgreenCtx green) {
 /** Create a context with creation parameters while guarding legacy handle reuse. */
 CUresult cuCtxCreate_v4(CUcontext* pctx, CUctxCreateParams* ctxCreateParams, unsigned int flags, CUdevice dev) {
     ensure_hostpid();
+    created_context_t *entry = malloc(sizeof(*entry));
+    /* Without a record its charge could never be refunded. */
+    if (entry == NULL) return CUDA_ERROR_OUT_OF_MEMORY;
+    CUresult res;
+    /* Waiting at the memory-op gate can be cancelled; free the record then. */
+    pthread_cleanup_push(free_entry_cleanup, &entry);
     pthread_mutex_t *legacy = legacy_context_lock();
     LOG_DEBUG("into cuCtxCreate_v4 pctx=%p ctxCreateParams=%p flags=%d dev=%d", pctx, ctxCreateParams, flags, dev);
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxCreate_v4, pctx, ctxCreateParams, flags, dev);
-    if (res == CUDA_SUCCESS && pctx != NULL) {
+    pthread_cleanup_push(unlock_legacy_context_cleanup, legacy);
+    memory_op_enter();
+    pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    pthread_mutex_t *sizing = first_context_sizing_lock();
+    pthread_cleanup_push(unlock_legacy_context_cleanup, sizing);
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxCreate_v4, pctx, ctxCreateParams, flags, dev);
+    if (res == CUDA_SUCCESS) {
         module_context_created(*pctx, dev);
+        charge_created_context(*pctx, graph_context_id(*pctx), dev, entry);
+        entry = NULL;
     }
-    if (legacy != NULL) pthread_mutex_unlock(legacy);
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
     return res;
 }
 
@@ -319,6 +596,7 @@ CUresult cuCtxDestroy_v2 ( CUcontext ctx ){
         module_context_destroyed(ctx, id);
         array_context_destroyed(ctx, id);
         chunk_context_destroyed(ctx, id);
+        uncharge_created_context(ctx, id);
     }
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
@@ -413,5 +691,51 @@ CUresult cuCtxSynchronize(void) {
         graph_synchronized(ctx, NULL, 1, submitted);
         memory_op_leave();
     }
+    return res;
+}
+
+/** Attach to the current context, counting the reference a later cuCtxDetach drops. */
+CUresult cuCtxAttach(CUcontext *pctx, unsigned int flags) {
+    LOG_DEBUG("into cuCtxAttach pctx=%p flags=%u", pctx, flags);
+    CUresult res;
+    pthread_mutex_lock(&created_context_ref_mutex);
+    pthread_cleanup_push(unlock_legacy_context_cleanup, &created_context_ref_mutex);
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxAttach, pctx, flags);
+    if (res == CUDA_SUCCESS && pctx != NULL) {
+        created_context_add_ref(*pctx, graph_context_id(*pctx), 1);
+    }
+    pthread_cleanup_pop(1);
+    return res;
+}
+
+/** Detach from a context. Dropping the last reference destroys it like
+ * cuCtxDestroy, so the same cleanup runs and its charge is refunded. */
+CUresult cuCtxDetach(CUcontext ctx) {
+    pthread_mutex_t *legacy = legacy_context_lock();
+    CUresult res;
+    pthread_cleanup_push(unlock_legacy_context_cleanup, legacy);
+    cuuint64_t id = graph_context_id(ctx);
+    LOG_DEBUG("into cuCtxDetach ctx=%p", ctx);
+    memory_op_enter();
+    pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    pthread_mutex_lock(&created_context_ref_mutex);
+    pthread_cleanup_push(unlock_legacy_context_cleanup, &created_context_ref_mutex);
+    int last = created_context_refs(ctx, id) == 1;
+    if (last) graph_context_prepare_destroy(ctx, id);
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxDetach, ctx);
+    if (res == CUDA_SUCCESS) {
+        if (last) {
+            graph_context_destroyed(ctx, id);
+            module_context_destroyed(ctx, id);
+            array_context_destroyed(ctx, id);
+            chunk_context_destroyed(ctx, id);
+            uncharge_created_context(ctx, id);
+        } else {
+            created_context_add_ref(ctx, id, -1);
+        }
+    }
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
     return res;
 }
