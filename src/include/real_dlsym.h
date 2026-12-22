@@ -1,5 +1,8 @@
-#ifndef HAMI_REAL_DLSYM_H
-#define HAMI_REAL_DLSYM_H
+/*
+ * Copyright 2026 Project-HAMi Authors.
+ */
+#ifndef SRC_INCLUDE_REAL_DLSYM_H_
+#define SRC_INCLUDE_REAL_DLSYM_H_
 
 #include <dlfcn.h>
 #include <stddef.h>
@@ -45,4 +48,4 @@ static inline hami_dlsym_fn hami_find_real_dlsym(void) {
     return NULL;
 }
 
-#endif
+#endif  // SRC_INCLUDE_REAL_DLSYM_H_
