@@ -245,6 +245,17 @@ static pthread_mutex_t g_uuid_slot_lock = PTHREAD_MUTEX_INITIALIZER;
  * with the legacy lookup, which can be another GPU's UUID. Kept across fork:
  * the child sees the same devices at the same indexes. */
 static int g_slot_verified[CUDA_DEVICE_MAX_COUNT];
+/* The UUID this process stored in each verified slot. A slot stays verified
+ * only while the shared bytes still equal it: a process of an older build
+ * sharing the cache can rewrite a slot with another GPU's UUID. */
+static char g_slot_verified_uuid[CUDA_DEVICE_MAX_COUNT][NVML_DEVICE_UUID_V2_BUFFER_SIZE];
+
+/* Caller holds g_uuid_slot_lock. */
+static int slot_verified_locked(unsigned int i) {
+    return g_slot_verified[i] &&
+           memcmp(region_info.shared_region->uuids[i], g_slot_verified_uuid[i],
+                  NVML_DEVICE_UUID_V2_BUFFER_SIZE) == 0;
+}
 /* Set once this process's own count query has published device_num. Until
  * then, with this process's NVML up, the count may be a stale one from a
  * cache written on another node. Kept across fork, like the slots. */
@@ -281,6 +292,7 @@ int init_device_info() {
             pthread_mutex_lock(&g_uuid_slot_lock);
             memcpy(region_info.shared_region->uuids[i], uuid_buf, sizeof(uuid_buf));
             g_slot_verified[i] = 1;
+            memcpy(g_slot_verified_uuid[i], uuid_buf, sizeof(uuid_buf));
             pthread_mutex_unlock(&g_uuid_slot_lock);
             filled[i] = 1;
         }
@@ -397,7 +409,7 @@ static int uuid_table_complete(void) {
     for (unsigned int i = 0; i < n; i++) {
         uint8_t bin[16];
         if (parse_device_uuid_str(region_info.shared_region->uuids[i], bin) != 0 ||
-            (g_local_nvml_ok && !g_slot_verified[i])) {
+            (g_local_nvml_ok && !slot_verified_locked(i))) {
             complete = 0;
             break;
         }
@@ -420,7 +432,7 @@ static int scan_uuid_slots(const uint8_t raw_uuid[16], unsigned int n,
     for (unsigned int i = 0; i < n; i++) {
         uint8_t bin[16];
         if (parse_device_uuid_str(region_info.shared_region->uuids[i], bin) != 0 ||
-            (g_local_nvml_ok && !g_slot_verified[i])) {
+            (g_local_nvml_ok && !slot_verified_locked(i))) {
             /* An empty or unparseable entry means a GPU's query failed,
              * leaving the table partial; an unverified one is treated the
              * same until this process's query fills it. */

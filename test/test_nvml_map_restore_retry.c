@@ -288,6 +288,22 @@ int main(int argc, char **argv) {
             check(found == 1 || found == -2, "GPU 1 is never a clean miss");
         }
         check(found == 1, "GPU 1 matches once nvmlInit succeeds");
+    } else if (strcmp(mode, "verified_slot_overwritten") == 0) {
+        /* This process verified both slots; then a process of an older build
+         * sharing the cache, with GPU 0 hidden, rewrites slot 0 with GPU 1's
+         * UUID. The rewritten slot must not match GPU 1. */
+        setenv("NVML_FIXTURE_INIT_OK", "1", 1);
+        check(nvml_index_for_device_uuid(gpu1) == 1, "GPU 1 matches before the rewrite");
+        if (prefill_slots(cache_path, 2, UUID_GPU1, UUID_GPU1) != 0) return 1;
+        check(nvml_index_for_device_uuid(gpu1) == 1,
+              "GPU 1 still matches its own slot after slot 0 is rewritten");
+        static const uint8_t gpu0[16] = {0, 0, 0, 0};
+        int found = -2;
+        for (int i = 0; i < 8 && found != 0; i++) {
+            found = nvml_index_for_device_uuid(gpu0);
+            check(found == 0 || found == -2, "GPU 0 is never a clean miss");
+        }
+        check(found == 0, "GPU 0 matches once its slot is collected again");
     } else if (strcmp(mode, "count_fails") == 0) {
         /* nvmlInit succeeds but the device count does not: the table stays
          * empty and lookups report not ready, without initializing NVML
