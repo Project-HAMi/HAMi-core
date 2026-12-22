@@ -403,17 +403,36 @@ int parse_cuda_visible_env() {
     }
 
     if (need_cuda_virtualize()) {
+        int numeric = 1;
         for (int i = 0; i < strlen(s); i++) {
             if ((s[i] == ',') || (i == 0)) {
                 if (count >= CUDA_DEVICE_MAX_COUNT) {
                     LOG_ERROR("CUDA_VISIBLE_DEVICES exceeds max count");
                     break;
                 }
-                int tmp = (i==0) ? atoi(s) : atoi(s + i +1);
-                map[count] = tmp;
+                const char *entry = (i == 0) ? s : s + i + 1;
+                char *end = NULL;
+                long tmp = strtol(entry, &end, 10);
+                /* An entry that is not a plain index (a GPU UUID, a MIG
+                 * device) cannot be mapped here. */
+                if (end == entry || (*end != ',' && *end != '\0') ||
+                    tmp < 0 || tmp >= CUDA_DEVICE_MAX_COUNT) {
+                    numeric = 0;
+                    break;
+                }
+                map[count] = (int)tmp;
                 count++;
             }
-        } 
+        }
+        if (!numeric) {
+            /* Keep identity rather than send every device to NVML index 0,
+             * which atoi made of each UUID: identity is also what the map
+             * held before it was restored from CUDA_VISIBLE_DEVICES. */
+            LOG_WARN("CUDA_VISIBLE_DEVICES has a non-index entry; keeping the identity map");
+            for (int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
+                map[i] = i;
+            }
+        }
     }
     map_write_lock();
     for (int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {

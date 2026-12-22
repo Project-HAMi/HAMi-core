@@ -228,6 +228,18 @@ int main(int argc, char **argv) {
                   "GPU 1 is not ready or matches slot 1, never the stale slot 0");
         }
         check(found == 1, "GPU 1 matches slot 1 once its UUID query recovers");
+    } else if (strcmp(mode, "uuid_visible_devices") == 0) {
+        /* CUDA_VISIBLE_DEVICES may list GPU UUIDs. They are not indexes, so
+         * the map stays identity instead of sending every device to 0, and
+         * nvmlInit keeps it that way. */
+        setenv("CUDA_VISIBLE_DEVICES", UUID_GPU0 "," UUID_GPU1, 1);
+        setenv("NVML_FIXTURE_INIT_OK", "1", 1);
+        map_cuda_visible_devices();
+        check(cuda_to_nvml_map(0) == 0 && cuda_to_nvml_map(1) == 1,
+              "UUID entries leave the map identity after CUDA builds it");
+        check(nvml_index_for_device_uuid(gpu1) == 1, "lookup matches NVML index 1");
+        check(cuda_to_nvml_map(0) == 0 && cuda_to_nvml_map(1) == 1,
+              "UUID entries leave the map identity after nvmlInit");
     } else if (strcmp(mode, "replaced_gpu1") == 0) {
         /* GPU 1 was replaced: the cache still holds the old GPU's UUID in
          * slot 1, and the new GPU's first two UUID queries fail. Its lookup
