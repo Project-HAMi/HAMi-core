@@ -252,6 +252,8 @@ typedef enum {
     CUDA_OVERRIDE_ENUM(cuMemPoolGetAccess),
     CUDA_OVERRIDE_ENUM(cuMemPoolCreate),
     CUDA_OVERRIDE_ENUM(cuMemPoolDestroy),
+    CUDA_OVERRIDE_ENUM(cuMemGetDefaultMemPool),
+    CUDA_OVERRIDE_ENUM(cuMemGetMemPool),
     CUDA_OVERRIDE_ENUM(cuMemAllocFromPoolAsync),
     CUDA_OVERRIDE_ENUM(cuMemAllocFromPoolAsync_ptsz),
     CUDA_OVERRIDE_ENUM(cuMemPoolExportToShareableHandle),

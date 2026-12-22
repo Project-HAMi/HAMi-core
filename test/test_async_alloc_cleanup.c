@@ -5,8 +5,9 @@
  * (cuMemAllocAsync and cuMemAllocFromPoolAsync):
  *
  * 1. cuMemAllocFromPoolAsync must attribute allocations to the pool's owning
- *    device (via cuMemPoolCreate tracking or device pool lookup, falling back
- *    to resolve_stream_device) rather than ignoring cuCtxGetDevice().
+ *    device (via cuMemPoolCreate tracking, device pinned/managed pool lookup,
+ *    or host-pool passthrough, falling back to cuCtxGetDevice and then
+ *    resolve_stream_device when no context is current).
  * 2. NULL output pointer arguments must forward directly to the driver without
  *    allocating GPU memory or dereferencing NULL.
  * 3. Driver, pool-query, and bookkeeping-allocation failures must return valid
@@ -41,6 +42,11 @@ static CUmemoryPool g_pool1;
 static CUmemoryPool g_default_pool0;
 static CUmemoryPool g_default_pool1;
 static CUmemoryPool g_created_pool0;
+static CUmemoryPool g_created_host_pool;
+static CUmemoryPool g_managed_def_pool0;
+static CUmemoryPool g_managed_cur_pool0;
+static CUmemoryPool g_host_def_pool;
+static CUmemoryPool g_host_numa_pool;
 static int g_device_count = 2;
 static CUresult g_alloc_result = CUDA_SUCCESS;
 static CUresult g_free_result = CUDA_SUCCESS;
@@ -299,6 +305,56 @@ static CUresult stub_cuDeviceGetMemPool(CUmemoryPool *pool, CUdevice dev) {
     return stub_cuDeviceGetDefaultMemPool(pool, dev);
 }
 
+static CUresult stub_cuMemGetDefaultMemPool(CUmemoryPool *pool,
+                                            CUmemLocation *location,
+                                            CUmemAllocationType type) {
+    int alloc_type = type;
+    if (pool == NULL || location == NULL) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (location->type == CU_MEM_LOCATION_TYPE_DEVICE && location->id == 0) {
+        if (type == CU_MEM_ALLOCATION_TYPE_PINNED) {
+            *pool = g_default_pool0;
+            return CUDA_SUCCESS;
+        }
+        if (alloc_type == 0x2) {
+            *pool = g_managed_def_pool0;
+            return CUDA_SUCCESS;
+        }
+    }
+    if (location->type == CU_MEM_LOCATION_TYPE_DEVICE && location->id == 1 &&
+        type == CU_MEM_ALLOCATION_TYPE_PINNED) {
+        *pool = g_default_pool1;
+        return CUDA_SUCCESS;
+    }
+    if (location->type == CU_MEM_LOCATION_TYPE_HOST &&
+        type == CU_MEM_ALLOCATION_TYPE_PINNED) {
+        *pool = g_host_def_pool;
+        return CUDA_SUCCESS;
+    }
+    if (location->type == CU_MEM_LOCATION_TYPE_HOST_NUMA &&
+        location->id == 0 && type == CU_MEM_ALLOCATION_TYPE_PINNED) {
+        *pool = g_host_numa_pool;
+        return CUDA_SUCCESS;
+    }
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+static CUresult stub_cuMemGetMemPool(CUmemoryPool *pool,
+                                     CUmemLocation *location,
+                                     CUmemAllocationType type) {
+    int alloc_type = type;
+    if (pool == NULL || location == NULL) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (location->type == CU_MEM_LOCATION_TYPE_DEVICE && location->id == 0 &&
+        alloc_type == 0x2) {
+        *pool = g_managed_cur_pool0;
+        return CUDA_SUCCESS;
+    }
+    return stub_cuMemGetDefaultMemPool(pool, location, type);
+}
+
 static CUresult stub_cuMemPoolCreate(CUmemoryPool *pool,
                                      const CUmemPoolProps *props) {
     g_pool_create_calls++;
@@ -308,7 +364,11 @@ static CUresult stub_cuMemPoolCreate(CUmemoryPool *pool,
     if (g_pool_create_result != CUDA_SUCCESS) {
         return g_pool_create_result;
     }
-    *pool = g_created_pool0;
+    if (props->location.type == CU_MEM_LOCATION_TYPE_DEVICE) {
+        *pool = g_created_pool0;
+    } else {
+        *pool = g_created_host_pool;
+    }
     return CUDA_SUCCESS;
 }
 
@@ -361,14 +421,14 @@ static void test_pool_async_stream_device_and_no_context(allocated_list *list) {
     CUdeviceptr ptr = 0xdeadULL;
     CUresult res;
 
-    /* 1. Named stream on GPU 1 while current context is on nearly-full GPU 0. */
+    /* 1. GPU 1's pool on GPU 1 stream while current context is on full GPU 0. */
     reset_state(list);
     g_ctx_device = 0;
     g_limit[0] = 100 * MIB;
     g_usage[0] = 90 * MIB;
     g_limit[1] = 100 * MIB;
     g_usage[1] = 0;
-    res = cuMemAllocFromPoolAsync(&ptr, 50 * MIB, g_pool1, g_stream1);
+    res = cuMemAllocFromPoolAsync(&ptr, 50 * MIB, g_default_pool1, g_stream1);
     check_eq("pool async cross-dev status", res, CUDA_SUCCESS);
     check_eq("pool async cross-dev calls", g_pool_alloc_calls, 1);
     check_u64("pool async cross-dev gpu0 usage", g_usage[0], 90 * MIB);
@@ -377,6 +437,25 @@ static void test_pool_async_stream_device_and_no_context(allocated_list *list) {
         res = cuMemFreeAsync(ptr, g_stream1);
         check_eq("pool async cross-dev free status", res, CUDA_SUCCESS);
         check_u64("pool async cross-dev gpu1 usage after free", g_usage[1], 0);
+    }
+
+    /* 1b. Unknown pool with valid current context on GPU 0 falls back to GPU 0
+     * instead of falsely OOMing against nearly-full stream GPU 1. */
+    reset_state(list);
+    g_ctx_device = 0;
+    g_limit[0] = 100 * MIB;
+    g_usage[0] = 0;
+    g_limit[1] = 100 * MIB;
+    g_usage[1] = 90 * MIB;
+    res = cuMemAllocFromPoolAsync(&ptr, 50 * MIB, g_pool1, g_stream1);
+    check_eq("unknown pool ctx-fallback status", res, CUDA_SUCCESS);
+    check_u64("unknown pool ctx-fallback gpu0 usage", g_usage[0], 50 * MIB);
+    check_u64("unknown pool ctx-fallback gpu1 usage", g_usage[1], 90 * MIB);
+    if (res == CUDA_SUCCESS) {
+        res = cuMemFreeAsync(ptr, g_stream1);
+        check_eq("unknown pool ctx-fallback free status", res, CUDA_SUCCESS);
+        check_u64("unknown pool ctx-fallback gpu0 usage after free",
+                  g_usage[0], 0);
     }
 
     /* 2. Named stream on GPU 1 with no current context succeeds on GPU 1. */
@@ -622,6 +701,102 @@ static void test_pool_owner_beats_stream_device(allocated_list *list) {
         check_eq("default pool0 free status", res, CUDA_SUCCESS);
         check_u64("default pool0 gpu0 usage after free", g_usage[0], 0);
     }
+
+    /* 3. CUDA 13 default managed pool on GPU 0 used on nearly-full GPU 1 stream. */
+    reset_state(list);
+    g_ctx_device = 1;
+    g_limit[0] = 100 * MIB;
+    g_usage[0] = 0;
+    g_limit[1] = 100 * MIB;
+    g_usage[1] = 90 * MIB;
+    res = cuMemAllocFromPoolAsync(&ptr, 50 * MIB, g_managed_def_pool0,
+                                  g_stream1);
+    check_eq("default managed pool0 on stream1 status", res, CUDA_SUCCESS);
+    check_u64("default managed pool0 gpu0 usage", g_usage[0], 50 * MIB);
+    check_u64("default managed pool0 gpu1 usage", g_usage[1], 90 * MIB);
+    if (res == CUDA_SUCCESS) {
+        check_eq("default managed pool0 free", cuMemFreeAsync(ptr, g_stream1),
+                 CUDA_SUCCESS);
+        check_u64("default managed pool0 gpu0 after free", g_usage[0], 0);
+    }
+
+    /* 4. CUDA 13 current managed pool on GPU 0 used on nearly-full GPU 1 stream. */
+    reset_state(list);
+    g_ctx_device = 1;
+    g_limit[0] = 100 * MIB;
+    g_usage[0] = 0;
+    g_limit[1] = 100 * MIB;
+    g_usage[1] = 90 * MIB;
+    res = cuMemAllocFromPoolAsync(&ptr, 50 * MIB, g_managed_cur_pool0,
+                                  g_stream1);
+    check_eq("current managed pool0 on stream1 status", res, CUDA_SUCCESS);
+    check_u64("current managed pool0 gpu0 usage", g_usage[0], 50 * MIB);
+    check_u64("current managed pool0 gpu1 usage", g_usage[1], 90 * MIB);
+    if (res == CUDA_SUCCESS) {
+        check_eq("current managed pool0 free", cuMemFreeAsync(ptr, g_stream1),
+                 CUDA_SUCCESS);
+        check_u64("current managed pool0 gpu0 after free", g_usage[0], 0);
+    }
+
+    /* 5. Built-in host and host-NUMA pools bypass GPU VRAM quota even when all
+     * GPUs are full. */
+    reset_state(list);
+    g_ctx_device = 1;
+    g_limit[0] = 100 * MIB;
+    g_usage[0] = 90 * MIB;
+    g_limit[1] = 100 * MIB;
+    g_usage[1] = 90 * MIB;
+    res = cuMemAllocFromPoolAsync(&ptr, 50 * MIB, g_host_def_pool, g_stream1);
+    check_eq("host default pool status", res, CUDA_SUCCESS);
+    check_u64("host default pool gpu0 untouched", g_usage[0], 90 * MIB);
+    check_u64("host default pool gpu1 untouched", g_usage[1], 90 * MIB);
+    check_eq("host default pool free", cuMemFreeAsync(ptr, g_stream1),
+             CUDA_SUCCESS);
+
+    res = cuMemAllocFromPoolAsync(&ptr, 50 * MIB, g_host_numa_pool, g_stream1);
+    check_eq("host numa pool status", res, CUDA_SUCCESS);
+    check_u64("host numa pool gpu0 untouched", g_usage[0], 90 * MIB);
+    check_u64("host numa pool gpu1 untouched", g_usage[1], 90 * MIB);
+    check_eq("host numa pool free", cuMemFreeAsync(ptr, g_stream1),
+             CUDA_SUCCESS);
+
+    /* 6. Explicit cuMemPoolCreate host pool bypasses GPU VRAM quota with zero
+     * heap leaks across create/alloc/free/destroy and malloc failure. */
+    reset_state(list);
+    g_limit[0] = 100 * MIB;
+    g_usage[0] = 90 * MIB;
+    g_limit[1] = 100 * MIB;
+    g_usage[1] = 90 * MIB;
+    memset(&props, 0, sizeof(props));
+    props.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+    props.location.type = CU_MEM_LOCATION_TYPE_HOST;
+    props.location.id = 0;
+
+    heap_track_begin(0);
+    created = NULL;
+    res = cuMemPoolCreate(&created, &props);
+    check_eq("host pool create status", res, CUDA_SUCCESS);
+    res = cuMemAllocFromPoolAsync(&ptr, 50 * MIB, created, g_stream1);
+    check_eq("host custom pool alloc status", res, CUDA_SUCCESS);
+    check_u64("host custom pool gpu0 untouched", g_usage[0], 90 * MIB);
+    check_u64("host custom pool gpu1 untouched", g_usage[1], 90 * MIB);
+    check_eq("host custom pool free", cuMemFreeAsync(ptr, g_stream1),
+             CUDA_SUCCESS);
+    check_eq("host custom pool destroy", cuMemPoolDestroy(created),
+             CUDA_SUCCESS);
+    leaked = heap_track_end();
+    check_eq("host custom pool lifecycle heap leaks", leaked, 0);
+
+    reset_state(list);
+    created = NULL;
+    heap_track_begin(1);
+    res = cuMemPoolCreate(&created, &props);
+    leaked = heap_track_end();
+    check_eq("host pool create malloc-fail status", res,
+             CUDA_ERROR_OUT_OF_MEMORY);
+    check_eq("host pool create malloc-fail driver calls", g_pool_create_calls,
+             0);
+    check_eq("host pool create malloc-fail heap leaks", leaked, 0);
 }
 
 int main(void) {
@@ -631,12 +806,22 @@ int main(void) {
     int def_pool0_tag = 0;
     int def_pool1_tag = 0;
     int created_pool0_tag = 0;
+    int created_host_tag = 0;
+    int managed_def0_tag = 0;
+    int managed_cur0_tag = 0;
+    int host_def_tag = 0;
+    int host_numa_tag = 0;
 
     void *stream_ptr = &stream_tag;
     void *pool_ptr = &pool_tag;
     void *def_pool0_ptr = &def_pool0_tag;
     void *def_pool1_ptr = &def_pool1_tag;
     void *created_pool0_ptr = &created_pool0_tag;
+    void *created_host_ptr = &created_host_tag;
+    void *managed_def0_ptr = &managed_def0_tag;
+    void *managed_cur0_ptr = &managed_cur0_tag;
+    void *host_def_ptr = &host_def_tag;
+    void *host_numa_ptr = &host_numa_tag;
 
     log_utils_init();
     g_stream1 = stream_ptr;
@@ -644,12 +829,20 @@ int main(void) {
     g_default_pool0 = def_pool0_ptr;
     g_default_pool1 = def_pool1_ptr;
     g_created_pool0 = created_pool0_ptr;
+    g_created_host_pool = created_host_ptr;
+    g_managed_def_pool0 = managed_def0_ptr;
+    g_managed_cur_pool0 = managed_cur0_ptr;
+    g_host_def_pool = host_def_ptr;
+    g_host_numa_pool = host_numa_ptr;
     device_allocasync = &async_list;
 
     cuda_library_entry[OVERRIDE_cuDeviceGetCount].fn_ptr =
         stub_cuDeviceGetCount;
     cuda_library_entry[OVERRIDE_cuDeviceGetDefaultMemPool].fn_ptr =
         stub_cuDeviceGetDefaultMemPool;
+    cuda_library_entry[OVERRIDE_cuMemGetDefaultMemPool].fn_ptr =
+        stub_cuMemGetDefaultMemPool;
+    cuda_library_entry[OVERRIDE_cuMemGetMemPool].fn_ptr = stub_cuMemGetMemPool;
     cuda_library_entry[OVERRIDE_cuMemPoolCreate].fn_ptr = stub_cuMemPoolCreate;
     cuda_library_entry[OVERRIDE_cuMemPoolDestroy].fn_ptr =
         stub_cuMemPoolDestroy;

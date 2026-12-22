@@ -1339,13 +1339,23 @@ CUresult cuMemPoolGetAccess(CUmemAccess_flags *flags, CUmemoryPool memPool, CUme
 CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *poolProps) {
     LOG_DEBUG("cuMemPoolCreate");
     mem_pool_device_entry *entry = NULL;
-    if (pool != NULL && poolProps != NULL &&
-        poolProps->location.type == CU_MEM_LOCATION_TYPE_DEVICE &&
-        poolProps->location.id >= 0 &&
-        poolProps->location.id < CUDA_DEVICE_MAX_COUNT) {
-        entry = mem_pool_prepare_device(poolProps->location.id);
-        if (entry == NULL) {
-            return CUDA_ERROR_OUT_OF_MEMORY;
+    if (pool != NULL && poolProps != NULL) {
+        if (poolProps->location.type == CU_MEM_LOCATION_TYPE_DEVICE &&
+            poolProps->location.id >= 0 &&
+            poolProps->location.id < CUDA_DEVICE_MAX_COUNT) {
+            entry = mem_pool_prepare_device(poolProps->location.id);
+            if (entry == NULL) {
+                return CUDA_ERROR_OUT_OF_MEMORY;
+            }
+#if CUDA_VERSION >= 12020
+        } else if (poolProps->location.type == CU_MEM_LOCATION_TYPE_HOST ||
+                   poolProps->location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA ||
+                   poolProps->location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT) {
+            entry = mem_pool_prepare_host();
+            if (entry == NULL) {
+                return CUDA_ERROR_OUT_OF_MEMORY;
+            }
+#endif
         }
     }
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolCreate, pool, poolProps);

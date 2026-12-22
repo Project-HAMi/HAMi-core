@@ -2240,6 +2240,7 @@ void graph_release(CUgraph graph) {
 
 struct mem_pool_device_entry {
     CUmemoryPool pool;
+    int is_device;
     CUdevice dev;
     struct mem_pool_device_entry *next;
 };
@@ -2275,7 +2276,20 @@ mem_pool_device_entry *mem_pool_prepare_device(CUdevice dev) {
         return NULL;
     }
     entry->pool = NULL;
+    entry->is_device = 1;
     entry->dev = dev;
+    entry->next = NULL;
+    return entry;
+}
+
+mem_pool_device_entry *mem_pool_prepare_host(void) {
+    mem_pool_device_entry *entry = malloc(sizeof(*entry));
+    if (entry == NULL) {
+        return NULL;
+    }
+    entry->pool = NULL;
+    entry->is_device = 0;
+    entry->dev = -1;
     entry->next = NULL;
     return entry;
 }
@@ -2291,6 +2305,7 @@ void mem_pool_commit_device(mem_pool_device_entry *entry, CUmemoryPool pool) {
     lock_mem_pool_devices();
     for (mem_pool_device_entry *cur = mem_pool_devices; cur != NULL; cur = cur->next) {
         if (cur->pool == pool) {
+            cur->is_device = entry->is_device;
             cur->dev = entry->dev;
             pthread_mutex_unlock(&mem_pool_devices_mutex);
             free(entry);
@@ -2321,13 +2336,14 @@ void mem_pool_forget(CUmemoryPool pool) {
     pthread_mutex_unlock(&mem_pool_devices_mutex);
 }
 
-static int mem_pool_lookup_device(CUmemoryPool pool, CUdevice *dev) {
-    if (pool == NULL || dev == NULL) {
+static int mem_pool_lookup_device(CUmemoryPool pool, int *is_device, CUdevice *dev) {
+    if (pool == NULL || is_device == NULL || dev == NULL) {
         return 0;
     }
     lock_mem_pool_devices();
     for (mem_pool_device_entry *cur = mem_pool_devices; cur != NULL; cur = cur->next) {
         if (cur->pool == pool) {
+            *is_device = cur->is_device;
             *dev = cur->dev;
             pthread_mutex_unlock(&mem_pool_devices_mutex);
             return 1;
@@ -2536,40 +2552,109 @@ int add_chunk_async(CUdeviceptr *address, size_t size, CUstream hStream) {
     return res;
 }
 
-/** Resolve the device that owns a caller-supplied memory pool. */
-static CUresult async_pool_device(CUmemoryPool pool, CUstream stream, CUdevice *dev) {
-    if (mem_pool_lookup_device(pool, dev)) {
+#if CUDA_VERSION >= 13000
+#define HAMI_MEM_ALLOCATION_TYPE_MANAGED CU_MEM_ALLOCATION_TYPE_MANAGED
+#else
+#define HAMI_MEM_ALLOCATION_TYPE_MANAGED 0x2
+#endif
+
+static int match_typed_mem_pool(CUmemoryPool pool,
+                                CUmemLocationType loc_type, int loc_id) {
+    int has_default = CUDA_FIND_ENTRY(cuda_library_entry, cuMemGetDefaultMemPool) != NULL;
+    int has_current = CUDA_FIND_ENTRY(cuda_library_entry, cuMemGetMemPool) != NULL;
+    if (!has_default && !has_current) {
+        return 0;
+    }
+    static const unsigned int kTypes[2] = {
+        CU_MEM_ALLOCATION_TYPE_PINNED,
+        HAMI_MEM_ALLOCATION_TYPE_MANAGED,
+    };
+    CUmemLocation loc;
+    loc.type = loc_type;
+    loc.id = loc_id;
+    for (size_t i = 0; i < 2; i++) {
+        CUmemoryPool candidate = NULL;
+        if (has_default &&
+            CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemGetDefaultMemPool,
+                               &candidate, &loc, kTypes[i]) == CUDA_SUCCESS &&
+            candidate == pool) {
+            return 1;
+        }
+        candidate = NULL;
+        if (has_current &&
+            CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemGetMemPool,
+                               &candidate, &loc, kTypes[i]) == CUDA_SUCCESS &&
+            candidate == pool) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** Resolve whether a caller-supplied pool is device-backed and which GPU owns it. */
+static CUresult async_pool_device(CUmemoryPool pool, CUstream stream,
+                                  int *is_device, CUdevice *dev) {
+    if (mem_pool_lookup_device(pool, is_device, dev)) {
         return CUDA_SUCCESS;
     }
-    if (pool != NULL &&
-        CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetCount) != NULL &&
-        (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetDefaultMemPool) != NULL ||
-         CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetMemPool) != NULL)) {
-        int count = 0;
-        CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetCount, &count);
-        if (res != CUDA_SUCCESS) {
-            return res;
+    if (pool != NULL) {
+        if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetCount) != NULL &&
+            (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetDefaultMemPool) != NULL ||
+             CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetMemPool) != NULL ||
+             CUDA_FIND_ENTRY(cuda_library_entry, cuMemGetDefaultMemPool) != NULL ||
+             CUDA_FIND_ENTRY(cuda_library_entry, cuMemGetMemPool) != NULL)) {
+            int count = 0;
+            if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetCount, &count) == CUDA_SUCCESS) {
+                if (count > CUDA_DEVICE_MAX_COUNT) {
+                    count = CUDA_DEVICE_MAX_COUNT;
+                }
+                for (int d = 0; d < count; d++) {
+                    CUmemoryPool candidate = NULL;
+                    if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetDefaultMemPool) != NULL &&
+                        CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetDefaultMemPool,
+                                           &candidate, d) == CUDA_SUCCESS &&
+                        candidate == pool) {
+                        *is_device = 1;
+                        *dev = d;
+                        return CUDA_SUCCESS;
+                    }
+                    candidate = NULL;
+                    if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetMemPool) != NULL &&
+                        CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetMemPool,
+                                           &candidate, d) == CUDA_SUCCESS &&
+                        candidate == pool) {
+                        *is_device = 1;
+                        *dev = d;
+                        return CUDA_SUCCESS;
+                    }
+                    if (match_typed_mem_pool(pool, CU_MEM_LOCATION_TYPE_DEVICE, d)) {
+                        *is_device = 1;
+                        *dev = d;
+                        return CUDA_SUCCESS;
+                    }
+                }
+            }
         }
-        if (count > CUDA_DEVICE_MAX_COUNT) {
-            count = CUDA_DEVICE_MAX_COUNT;
-        }
-        for (int d = 0; d < count; d++) {
-            CUmemoryPool candidate = NULL;
-            if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetDefaultMemPool) != NULL &&
-                CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetDefaultMemPool,
-                                   &candidate, d) == CUDA_SUCCESS &&
-                candidate == pool) {
-                *dev = d;
+#if CUDA_VERSION >= 12020
+        if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemGetDefaultMemPool) != NULL ||
+            CUDA_FIND_ENTRY(cuda_library_entry, cuMemGetMemPool) != NULL) {
+            if (match_typed_mem_pool(pool, CU_MEM_LOCATION_TYPE_HOST, 0) ||
+                match_typed_mem_pool(pool, CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT, 0)) {
+                *is_device = 0;
                 return CUDA_SUCCESS;
             }
-            if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetMemPool) != NULL &&
-                CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetMemPool,
-                                   &candidate, d) == CUDA_SUCCESS &&
-                candidate == pool) {
-                *dev = d;
-                return CUDA_SUCCESS;
+            for (int node = 0; node < 16; node++) {
+                if (match_typed_mem_pool(pool, CU_MEM_LOCATION_TYPE_HOST_NUMA, node)) {
+                    *is_device = 0;
+                    return CUDA_SUCCESS;
+                }
             }
         }
+#endif
+    }
+    *is_device = 1;
+    if (cuCtxGetDevice(dev) == CUDA_SUCCESS) {
+        return CUDA_SUCCESS;
     }
     return resolve_stream_device(stream, dev);
 }
@@ -2584,9 +2669,14 @@ int add_chunk_from_pool_async(CUdeviceptr *address, size_t size, CUmemoryPool po
                                   address, size, pool, hStream);
     }
     size_t addr = 0;
-    CUdevice dev;
-    CUresult res = async_pool_device(pool, hStream, &dev);
+    int is_device = 1;
+    CUdevice dev = 0;
+    CUresult res = async_pool_device(pool, hStream, &is_device, &dev);
     if (res != CUDA_SUCCESS) return res;
+    if (!is_device) {
+        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemAllocFromPoolAsync,
+                                  address, size, pool, hStream);
+    }
     int capturing;
     res = allocate_captured(address, size, dev, pool, hStream, 1, &capturing);
     if (capturing) return res;

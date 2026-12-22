@@ -324,6 +324,7 @@ int allocate_from_pool_async_raw(CUdeviceptr *dptr, size_t size, CUmemoryPool po
 int free_raw_async(CUdeviceptr dptr, CUstream hStream);
 typedef struct mem_pool_device_entry mem_pool_device_entry;
 mem_pool_device_entry *mem_pool_prepare_device(CUdevice dev);
+mem_pool_device_entry *mem_pool_prepare_host(void);
 void mem_pool_commit_device(mem_pool_device_entry *entry, CUmemoryPool pool);
 void mem_pool_forget(CUmemoryPool pool);
 
