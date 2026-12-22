@@ -168,14 +168,18 @@ extern pthread_mutex_t mutex;
     list->length--;                         \
 }   
 
-#define INIT_ALLOCATED_LIST_ENTRY(__list_entry, __address, __size, __dev) {             \
+#define INIT_ALLOCATED_LIST_ENTRY(__list_entry, __address, __size, __dev) {    \
     __list_entry = malloc(sizeof(allocated_list_entry));                       \
     if (__list_entry == NULL) QUIT_WITH_ERROR("malloc failed");                \
     __list_entry->entry = malloc(sizeof(allocated_device_memory));             \
-    if (__list_entry->entry == NULL) QUIT_WITH_ERROR("malloc failed");         \
+    if (__list_entry->entry == NULL) {                                         \
+        free(__list_entry);                                                    \
+        __list_entry = NULL;                                                   \
+        QUIT_WITH_ERROR("malloc failed");                                      \
+    }                                                                          \
     __list_entry->entry->address=__address;                                    \
     __list_entry->entry->length=__size;                                        \
-    __list_entry->entry->dev = __dev;                                            \
+    __list_entry->entry->dev = __dev;                                          \
     __list_entry->entry->ctx = NULL;                                           \
     __list_entry->entry->ctx_id = 0;                                           \
     __list_entry->next=NULL;                                                   \
@@ -318,6 +322,10 @@ CUresult resolve_stream_device(CUstream stream, CUdevice *dev);
 int allocate_async_raw(CUdeviceptr *dptr, size_t size, CUstream hStream);
 int allocate_from_pool_async_raw(CUdeviceptr *dptr, size_t size, CUmemoryPool pool, CUstream hStream);
 int free_raw_async(CUdeviceptr dptr, CUstream hStream);
+typedef struct mem_pool_device_entry mem_pool_device_entry;
+mem_pool_device_entry *mem_pool_prepare_device(CUdevice dev);
+void mem_pool_commit_device(mem_pool_device_entry *entry, CUmemoryPool pool);
+void mem_pool_forget(CUmemoryPool pool);
 
 // Checks memory type
 int check_memory_type(CUdeviceptr address);
