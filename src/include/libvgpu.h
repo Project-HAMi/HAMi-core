@@ -55,6 +55,8 @@ void reset_primary_context_retains(void);
 int map_cuda_visible_devices();
 void ensure_post_init();
 void ensure_hostpid();
+// True when the CUDA driver library provided cuInit.
+int cuda_driver_loaded(void);
 int driver_admission_enabled(void);
 // Returns a lease fd, or -1 when admission is off or no permit was granted.
 int driver_admission_acquire(hostpid_driver_admission_operation_t operation);
