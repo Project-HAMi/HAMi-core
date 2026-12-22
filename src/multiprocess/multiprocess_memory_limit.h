@@ -177,5 +177,12 @@ int load_env_from_file(char *filename);
 unsigned int nvml_to_cuda_map(unsigned int nvmldev);
 unsigned int cuda_to_nvml_map(unsigned int cudadev);
 
+/* Number of NVML devices in the shared-region table, filled on first use.
+ * Returns -2 when the shared region is not mapped. */
+int shared_region_device_count(void);
+/* NVML index of the device whose UUID matches raw_uuid (16 bytes), -1 when
+ * none matches, -2 when the table is not available yet. */
+int nvml_index_for_device_uuid(const uint8_t raw_uuid[16]);
+
 int clear_proc_slot_nolock(int);
 #endif  // __MULTIPROCESS_MEMORY_LIMIT_H__

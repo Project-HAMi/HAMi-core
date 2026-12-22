@@ -265,6 +265,7 @@ pthread_once_t init_virtual_map_post_flag = PTHREAD_ONCE_INIT;
 typedef void* (*fp_dlsym)(void*, const char*);
 extern fp_dlsym real_dlsym;
 extern int cuda_to_nvml_map_array[CUDA_DEVICE_MAX_COUNT];
+void reset_cuda_to_nvml_map_for_nvml(void);   /* src/utils.c */
 
 nvmlReturn_t nvmlDeviceGetIndex(nvmlDevice_t device, unsigned int *index) {
     return NVML_OVERRIDE_CALL(nvml_library_entry, nvmlDeviceGetIndex, device, index);
@@ -314,9 +315,9 @@ void load_nvml_libraries() {
 void nvml_preInit() {
     ensure_initialized();
     load_nvml_libraries();
-    for (int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
-        cuda_to_nvml_map_array[i] = i;
-    }   
+    /* Identity until CUDA builds the map from CUDA_VISIBLE_DEVICES; a map
+     * CUDA already built is left alone. */
+    reset_cuda_to_nvml_map_for_nvml();
 }
 
 void nvml_postInit() {
