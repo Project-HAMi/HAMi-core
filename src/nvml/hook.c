@@ -6,6 +6,11 @@
 #include "include/utils.h"
 #include "multiprocess/multiprocess_memory_limit.h"
 
+/* libvgpu.c defines these; the fallbacks serve builds without it. */
+__attribute__((weak)) void driver_init_enter(void) {}
+__attribute__((weak)) void driver_init_leave(void) {}
+__attribute__((weak)) void driver_library_opened(void *handle) { (void)handle; }
+
 entry_t nvml_library_entry[] = {
     {.name = "nvmlInit"},
     {.name = "nvmlShutdown"},
@@ -271,14 +276,17 @@ void load_nvml_libraries() {
     char driver_filename[FILENAME_MAX];
 
     if (real_dlsym == NULL) {
-        real_dlsym = dlvsym(RTLD_NEXT,"dlsym","GLIBC_2.2.5");
+        real_dlsym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
         if (real_dlsym == NULL) {
             void *libc_handle = dlopen("libc.so.6", RTLD_LAZY);
             if (libc_handle) {
                 real_dlsym = dlsym(libc_handle, "dlsym");
+                dlclose(libc_handle);
             }
-            if (real_dlsym == NULL)
+            if (real_dlsym == NULL) {
                 LOG_ERROR("real dlsym not found");
+                return;
+            }
         }
     }
     snprintf(driver_filename, FILENAME_MAX - 1, "%s", "libnvidia-ml.so.1");
@@ -286,11 +294,13 @@ void load_nvml_libraries() {
 
     table = dlopen(driver_filename, RTLD_NOW | RTLD_NODELETE);
     if (!table) {
-        LOG_WARN("can't find library %s", driver_filename);  
+        LOG_WARN("can't find library %s", driver_filename);
+        return;
     }
+    driver_library_opened(table);
     int i;
     for (i = 0; i < NVML_ENTRY_END; i++) {
-        LOG_DEBUG("loading %s:%d",nvml_library_entry[i].name,i);
+        LOG_DEBUG("loading %s:%d", nvml_library_entry[i].name, i);
         nvml_library_entry[i].fn_ptr = real_dlsym(table, nvml_library_entry[i].name);
         if (!nvml_library_entry[i].fn_ptr) {
             LOG_INFO("can't find function %s in %s", nvml_library_entry[i].name,
@@ -450,7 +460,9 @@ nvmlReturn_t nvmlDeviceGetCount_v2 ( unsigned int* deviceCount ) {
 nvmlReturn_t nvmlInitWithFlags( unsigned int  flags ) {
     LOG_DEBUG("nvmlInitWithFlags")
     pthread_once(&init_virtual_map_pre_flag, (void(*) (void))nvml_preInit);
+    driver_init_enter();
     nvmlReturn_t res =  NVML_OVERRIDE_CALL(nvml_library_entry, nvmlInitWithFlags,flags);
+    driver_init_leave();
 
     if (res == NVML_SUCCESS) {
         pthread_once(&init_virtual_map_post_flag,(void (*)(void))nvml_postInit);
@@ -461,7 +473,9 @@ nvmlReturn_t nvmlInitWithFlags( unsigned int  flags ) {
 nvmlReturn_t nvmlInit(void) {
     LOG_DEBUG("nvmlInit")
     pthread_once(&init_virtual_map_pre_flag,(void (*)(void))nvml_preInit);
+    driver_init_enter();
     nvmlReturn_t res = NVML_OVERRIDE_CALL(nvml_library_entry, nvmlInit_v2);
+    driver_init_leave();
 
     if (res == NVML_SUCCESS) {
         pthread_once(&init_virtual_map_post_flag,(void (*)(void))nvml_postInit);
@@ -472,7 +486,9 @@ nvmlReturn_t nvmlInit(void) {
 nvmlReturn_t nvmlInit_v2(void) {
     LOG_DEBUG("nvmlInit_v2");
     pthread_once(&init_virtual_map_pre_flag,(void (*)(void))nvml_preInit);
+    driver_init_enter();
     nvmlReturn_t res = NVML_OVERRIDE_CALL(nvml_library_entry, nvmlInit_v2);
+    driver_init_leave();
 
     if (res == NVML_SUCCESS) {
         pthread_once(&init_virtual_map_post_flag,(void (*)(void))nvml_postInit);

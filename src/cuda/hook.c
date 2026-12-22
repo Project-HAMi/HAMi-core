@@ -3,6 +3,10 @@
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
 #include "include/multi_func_hook.h"
+#include "include/utils.h"
+
+/* libvgpu.c defines this; the fallback serves builds without it. */
+__attribute__((weak)) void driver_library_opened(void *handle) { (void)handle; }
 
 
 typedef void* (*fp_dlsym)(void*, const char*);
@@ -42,6 +46,8 @@ cuda_entry_t cuda_library_entry[] = {
     {.name = "cuCtxCreate_v4"},
     {.name = "cuGreenCtxCreate"},
     {.name = "cuCtxDestroy_v2"},
+    {.name = "cuCtxAttach"},
+    {.name = "cuCtxDetach"},
     {.name = "cuCtxGetApiVersion"},
     {.name = "cuCtxGetCacheConfig"},
     {.name = "cuCtxGetCurrent"},
@@ -333,17 +339,23 @@ void load_cuda_libraries() {
     char tmpfunc[500];
 
     LOG_INFO("Start hijacking");
+    if (real_dlsym == NULL) {
+        LOG_ERROR("real dlsym not found");
+        return;
+    }
 
     table = dlopen(cuda_filename, RTLD_NOW | RTLD_NODELETE);
     if (!table) {
         LOG_WARN("can't find library %s", cuda_filename);
     }
+    driver_library_opened(table);
 
     for (i = 0; i < CUDA_ENTRY_END; i++) {
-        LOG_DEBUG("LOADING %s %d",cuda_library_entry[i].name,i);
-        cuda_library_entry[i].fn_ptr = real_dlsym(table, cuda_library_entry[i].name);
+        LOG_DEBUG("LOADING %s %d", cuda_library_entry[i].name, i);
+        cuda_library_entry[i].fn_ptr =
+            table != NULL ? real_dlsym(table, cuda_library_entry[i].name) : NULL;
         if (!cuda_library_entry[i].fn_ptr) {
-            cuda_library_entry[i].fn_ptr=real_dlsym(RTLD_NEXT,cuda_library_entry[i].name);
+            cuda_library_entry[i].fn_ptr = real_dlsym(RTLD_NEXT, cuda_library_entry[i].name);
             if (!cuda_library_entry[i].fn_ptr){
                 LOG_INFO("can't find function %s in %s", cuda_library_entry[i].name,cuda_filename);
                 /* Older spellings of these take other arguments; leave the slot empty instead. */
@@ -363,10 +375,12 @@ void load_cuda_libraries() {
         }
     }
     LOG_INFO("loaded_cuda_libraries");
-    if (cuda_library_entry[0].fn_ptr==NULL){
+    if (cuda_library_entry[0].fn_ptr == NULL) {
         LOG_WARN("is NULL");
     }
-    dlclose(table);
+    if (table != NULL) {
+        dlclose(table);
+    }
 }
 
 

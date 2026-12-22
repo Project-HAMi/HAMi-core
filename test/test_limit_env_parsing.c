@@ -81,6 +81,10 @@ int main(void) {
     expect(SM_ENV, "50", 50);
     expect(SM_ENV, "50%", 50);
     expect(SM_ENV, "50.5", 50);
+    expect(SM_ENV, "100.0%", 100);
+    expect(SM_ENV, "100.1%", 0);
+    expect(SM_ENV, "101", 0);
+    expect(SM_ENV, "4294967346", 0);
     expect(SM_ENV, "0", 0);
     expect(SM_ENV, "-1", 0);
     expect(SM_ENV, "50KiB", 0);
