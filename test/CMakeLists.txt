@@ -748,6 +748,9 @@ add_test(NAME rate_limiter_recent_kernel
     COMMAND test_rate_limiter_recent_kernel)
 set_tests_properties(rate_limiter_recent_kernel PROPERTIES TIMEOUT 20)
 if (TARGET vgpu)
+    add_test(NAME vgpu_needed
+        COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vgpu_needed.sh $<TARGET_FILE:vgpu>)
+    set_tests_properties(vgpu_needed PROPERTIES TIMEOUT 10)
     add_test(NAME dlsym_rtld_next_preloaded
         COMMAND test_dlsym_rtld_next)
     add_test(NAME dlsym_hook_exports COMMAND test_dlsym_rtld_next hooks)

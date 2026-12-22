@@ -17,7 +17,10 @@ add_subdirectory(nvml)
 set(LIBVGPU vgpu)
 add_library(${LIBVGPU} SHARED libvgpu.c dlsym_entry.S utils.c log_utils.c hostpid_broker.c hostpid_fallback_lock.c hami_core_export.c $<TARGET_OBJECTS:nvml_mod> $<TARGET_OBJECTS:cuda_mod> $<TARGET_OBJECTS:allocator_mod> $<TARGET_OBJECTS:multiprocess_mod>)
 target_compile_options(${LIBVGPU} PUBLIC ${LIBRARY_COMPILE_FLAGS})
-target_link_libraries(${LIBVGPU} PUBLIC -lcuda -lnvidia-ml -lpthread)
+# NVML stays a load-time dependency: memory accounting needs it. libcuda does
+# not, so a graphics-only container without it can still start.
+target_link_libraries(${LIBVGPU} PUBLIC -lpthread ${CMAKE_DL_LIBS}
+    "-Wl,--push-state,--no-as-needed" -lnvidia-ml "-Wl,--pop-state")
 
 # libvgpu_vk.so: the Vulkan implicit layer. The loader opens it through
 # etc/vulkan/implicit_layer.d/hami.json only when HAMI_VULKAN_ENABLE=1.
