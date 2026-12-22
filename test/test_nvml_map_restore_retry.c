@@ -200,6 +200,21 @@ int main(int argc, char **argv) {
         setenv("NVML_FIXTURE_GPU0_FAILS", "1", 1);
         check(nvml_index_for_device_uuid(gpu1) == 1,
               "GPU 1 matches its own slot, not the stale legacy one");
+    } else if (strcmp(mode, "legacy_slots_gpu1_fails") == 0) {
+        /* The same legacy table, but GPU 1's own UUID query also fails during
+         * the first collection and the first re-collection. The stale slot 0
+         * must never be returned for GPU 1, before or after it recovers. */
+        if (prefill_table_as(cache_path, 1) != 0) return 1;
+        setenv("NVML_FIXTURE_INIT_OK", "1", 1);
+        setenv("NVML_FIXTURE_GPU0_FAILS", "1", 1);
+        setenv("NVML_FIXTURE_UUID1_FAILS", "2", 1);
+        int found = -2;
+        for (int i = 0; i < 8 && found != 1; i++) {
+            found = nvml_index_for_device_uuid(gpu1);
+            check(found == 1 || found == -2,
+                  "GPU 1 is not ready or matches slot 1, never the stale slot 0");
+        }
+        check(found == 1, "GPU 1 matches slot 1 once its UUID query recovers");
     } else if (strcmp(mode, "count_fails") == 0) {
         /* nvmlInit succeeds but the device count does not: the table stays
          * empty and lookups report not ready, without initializing NVML

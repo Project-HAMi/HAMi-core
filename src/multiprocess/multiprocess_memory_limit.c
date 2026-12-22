@@ -239,6 +239,12 @@ size_t get_limit_from_env(const char* env_name) {
  * runs init_device_info(). Writers in other processes sharing the region are
  * not covered. Re-initialized in a fork child. */
 static pthread_mutex_t g_uuid_slot_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Slots this process has filled from its own NVML query, under
+ * g_uuid_slot_lock. Once this process's NVML is up, a lookup trusts only
+ * these: a slot it could not query may still hold what an older build wrote
+ * with the legacy lookup, which can be another GPU's UUID. Kept across fork:
+ * the child sees the same devices at the same indexes. */
+static int g_slot_verified[CUDA_DEVICE_MAX_COUNT];
 
 int init_device_info() {
     unsigned int i,nvmlDevicesCount;
@@ -270,6 +276,7 @@ int init_device_info() {
             nvmlDeviceGetUUID(dev, uuid_buf, sizeof(uuid_buf)) == NVML_SUCCESS) {
             pthread_mutex_lock(&g_uuid_slot_lock);
             memcpy(region_info.shared_region->uuids[i], uuid_buf, sizeof(uuid_buf));
+            g_slot_verified[i] = 1;
             pthread_mutex_unlock(&g_uuid_slot_lock);
             filled[i] = 1;
         }
@@ -367,7 +374,8 @@ static uint64_t uuid_table_now_ms(void) {
 }
 
 /* True when the table is published and every slot in it parses -- no GPU left
- * an empty slot behind. Caller holds g_uuid_table_lock. */
+ * an empty slot behind -- and, once this process's NVML is up, every slot has
+ * been verified by this process. Caller holds g_uuid_table_lock. */
 static int uuid_table_complete(void) {
     unsigned int n = (unsigned int)region_info.shared_region->device_num;
     if (n == 0) return 0;
@@ -376,7 +384,8 @@ static int uuid_table_complete(void) {
     pthread_mutex_lock(&g_uuid_slot_lock);
     for (unsigned int i = 0; i < n; i++) {
         uint8_t bin[16];
-        if (parse_device_uuid_str(region_info.shared_region->uuids[i], bin) != 0) {
+        if (parse_device_uuid_str(region_info.shared_region->uuids[i], bin) != 0 ||
+            (g_local_nvml_ok && !g_slot_verified[i])) {
             complete = 0;
             break;
         }
@@ -386,7 +395,9 @@ static int uuid_table_complete(void) {
 }
 
 /* Index of the first slot holding raw_uuid, or -1. Sets *incomplete when a
- * slot is empty or does not parse. Reads under g_uuid_slot_lock. */
+ * slot is empty or does not parse, or when the UUID matches a slot this
+ * process could not verify. Reads under g_uuid_slot_lock. Caller holds
+ * g_uuid_table_lock. */
 static int scan_uuid_slots(const uint8_t raw_uuid[16], unsigned int n,
                            int *incomplete) {
     int result = -1;
@@ -401,6 +412,13 @@ static int scan_uuid_slots(const uint8_t raw_uuid[16], unsigned int n,
             continue;
         }
         if (memcmp(bin, raw_uuid, 16) == 0) {
+            if (g_local_nvml_ok && !g_slot_verified[i]) {
+                /* Possibly a legacy slot holding another GPU's UUID. Keep
+                 * looking for a verified match; without one the lookup
+                 * reports "not ready" and re-collects. */
+                *incomplete = 1;
+                continue;
+            }
             result = (int)i;
             break;
         }
