@@ -139,6 +139,25 @@ int main(int argc, char **argv) {
                   "an unresolved GPU is reported as not ready, never as a miss");
         }
         check(found == 1, "GPU 1 is matched once its UUID query recovers");
+    } else if (strcmp(mode, "gpu0_fails") == 0) {
+        /* GPU 0 can never be queried; GPU 1 must still match, and lookups
+         * after the first successful nvmlInit must not call it again. */
+        setenv("NVML_FIXTURE_INIT_OK", "1", 1);
+        setenv("NVML_FIXTURE_GPU0_FAILS", "1", 1);
+        check(nvml_index_for_device_uuid(gpu1) == 1, "GPU 1 matches while GPU 0 fails");
+        void *fixture = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_NOLOAD);
+        int (*init_calls)(void) = fixture == NULL ? NULL :
+            (int (*)(void))dlsym(fixture, "nvml_fixture_init_calls");
+        check(init_calls != NULL, "fixture exports nvml_fixture_init_calls");
+        int before = init_calls ? init_calls() : 0;
+        static const uint8_t gpu0[16] = {0, 0, 0, 0};
+        for (int i = 0; i < 4; i++) {
+            check(nvml_index_for_device_uuid(gpu1) == 1, "GPU 1 keeps matching");
+            check(nvml_index_for_device_uuid(gpu0) == -2, "GPU 0 stays not ready");
+        }
+        if (init_calls != NULL) {
+            check(init_calls() == before, "no nvmlInit after the first success");
+        }
     } else {
         fprintf(stderr, "unknown mode %s\n", mode);
         return 1;

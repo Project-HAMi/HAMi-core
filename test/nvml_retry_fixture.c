@@ -18,7 +18,9 @@ int nvml_fixture_init_calls(void) {
 }
 
 nvmlReturn_t nvmlInit_v2(void) {
-    return init_calls++ == 0 ? NVML_ERROR_DRIVER_NOT_LOADED : NVML_SUCCESS;
+    int first = init_calls++ == 0;
+    if (getenv("NVML_FIXTURE_INIT_OK") != NULL) return NVML_SUCCESS;
+    return first ? NVML_ERROR_DRIVER_NOT_LOADED : NVML_SUCCESS;
 }
 
 nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count) {
@@ -27,6 +29,9 @@ nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count) {
 }
 
 nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int index, nvmlDevice_t *device) {
+    if (index == 0 && getenv("NVML_FIXTURE_GPU0_FAILS") != NULL) {
+        return NVML_ERROR_NO_PERMISSION;
+    }
     *device = (nvmlDevice_t)(uintptr_t)(index + 1);
     return NVML_SUCCESS;
 }

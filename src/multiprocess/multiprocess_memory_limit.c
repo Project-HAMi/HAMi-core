@@ -291,9 +291,10 @@ static int parse_device_uuid_str(const char *s, uint8_t out[16]) {
  *
  * g_nvml_ready is set only after NVML is up, the map is restored, and the table
  * is non-empty, so a failed init leaves it 0 and a later call retries (no
- * once-guard, which would record completion after a failure). init_device_info()
- * is called directly, not through the hook's nvml_postInit once-guard, so a
- * table the hook left empty is recollected.
+ * once-guard, which would record completion after a failure). nvmlInit_v2 is
+ * not called again once it has succeeded. init_device_info() is called
+ * directly, not through the hook's nvml_postInit once-guard, so a table the
+ * hook left empty or partial is recollected.
  *
  * nvml_preInit resets the CUDA->NVML map to identity; map_cuda_visible_devices()
  * restores the reordered CUDA_VISIBLE_DEVICES map, but only when this process's
@@ -308,15 +309,16 @@ static pthread_mutex_t g_uuid_table_lock = PTHREAD_MUTEX_INITIALIZER;
  * be per-process: the shared device_num may already be non-zero (another process
  * filled the table) while this process has never initialized its own NVML. */
 static atomic_int g_nvml_ready = 0;
-/* Minimum time between two collection attempts while the table is still
- * incomplete. Readiness is published only once every slot is filled, so a GPU
- * whose query recovers is always picked up later; the interval keeps a GPU
- * that fails for good from forcing an NVML scan on every lookup. Tests build
- * with 0. Reset in a fork child. */
+/* Minimum time between two nvmlInit_v2 attempts while NVML is not up, and
+ * between two re-collections while a slot is still empty. A GPU whose query
+ * recovers is picked up by a later lookup; the interval keeps a GPU that fails
+ * for good from forcing an NVML scan on every lookup. Tests build with 0.
+ * Reset in a fork child. */
 #ifndef UUID_RECOLLECT_INTERVAL_MS
 #define UUID_RECOLLECT_INTERVAL_MS 1000
 #endif
 static uint64_t g_last_collect_ms = 0;   /* 0: no attempt yet */
+static uint64_t g_last_init_ms = 0;      /* last nvmlInit_v2 attempt, 0: none */
 /* Set once nvmlInit_v2 has succeeded in this process. A table another process
  * filled can match while this process's NVML is still down, but the caller then
  * needs process-local NVML queries (hami_core_nvml_to_cuda), so readiness also
@@ -343,41 +345,53 @@ static int uuid_table_complete(void) {
     return 1;
 }
 
+/* Re-collects the table when a GPU's query left a slot empty, at most once per
+ * UUID_RECOLLECT_INTERVAL_MS, so a GPU that recovers is picked up later while
+ * one that fails for good does not force an NVML scan on every lookup. Only
+ * init_device_info() runs here, never nvmlInit_v2. Caller holds
+ * g_uuid_table_lock and has seen g_local_nvml_ok set. */
+static void recollect_if_incomplete_locked(void) {
+    if (uuid_table_complete()) return;
+    uint64_t now = uuid_table_now_ms();
+    if (g_last_collect_ms != 0 &&
+        now - g_last_collect_ms < UUID_RECOLLECT_INTERVAL_MS) return;
+    g_last_collect_ms = now ? now : 1;
+    init_device_info();
+}
+
 static void ensure_device_uuid_table(void) {
     ensure_initialized();
     if (region_info.shared_region == NULL) return;
     if (atomic_load_explicit(&g_nvml_ready, memory_order_acquire)) return;
     pthread_mutex_lock(&g_uuid_table_lock);
     if (!atomic_load_explicit(&g_nvml_ready, memory_order_relaxed)) {
+        /* nvmlInit_v2 runs only until it first succeeds in this process; a
+         * GPU whose query fails later is handled by re-collecting the table,
+         * not by initializing NVML again. Retries of a failed init are spaced
+         * by the same interval. */
         uint64_t now = uuid_table_now_ms();
-        if (g_last_collect_ms == 0 ||
-            now - g_last_collect_ms >= UUID_RECOLLECT_INTERVAL_MS) {
-            g_last_collect_ms = now ? now : 1;
-            nvmlReturn_t init_rc = nvmlInit_v2();
-            if (init_rc == NVML_SUCCESS) g_local_nvml_ok = 1;
-            /* nvml_preInit (fired by the first nvmlInit in this process,
-             * whether or not that call succeeds) resets the CUDA->NVML map to
-             * identity and marks it for restore. Rebuild it right away, also
-             * when the init just failed: the map comes from
-             * CUDA_VISIBLE_DEVICES, not NVML, and a table filled by another
-             * process can still match before NVML is up here. When no reset
-             * is pending, leave the map alone so threads reading it never see
-             * it flip. */
-            if (__atomic_load_n(&nvml_map_reset_pending, __ATOMIC_ACQUIRE))
-                map_cuda_visible_devices();
-            if (init_rc == NVML_SUCCESS && !uuid_table_complete()) {
-                /* Empty table, or a slot a failed GPU query left empty:
-                 * collect again so a GPU that has since recovered is picked
-                 * up (the hook's nvml_postInit once-guard will not re-run). */
-                init_device_info();
-            }
+        if (g_last_init_ms == 0 ||
+            now - g_last_init_ms >= UUID_RECOLLECT_INTERVAL_MS) {
+            g_last_init_ms = now ? now : 1;
+            if (nvmlInit_v2() == NVML_SUCCESS) g_local_nvml_ok = 1;
         }
-        /* Publish readiness to the fast path only once every slot is filled
-         * (here or by another process). Until then lookups keep taking this
-         * slow path, report the empty slots as transient, and retry the
-         * collection once the interval has passed. Concurrent lookups block
-         * on the mutex until here, so none sees the identity map. */
-        if (g_local_nvml_ok && uuid_table_complete())
+        /* nvml_preInit (fired by the first nvmlInit in this process,
+         * whether or not that call succeeds) resets the CUDA->NVML map to
+         * identity and marks it for restore. Rebuild it right away, also
+         * when the init just failed: the map comes from CUDA_VISIBLE_DEVICES,
+         * not NVML, and a table filled by another process can still match
+         * before NVML is up here. When no reset is pending, leave the map
+         * alone so threads reading it never see it flip. */
+        if (__atomic_load_n(&nvml_map_reset_pending, __ATOMIC_ACQUIRE))
+            map_cuda_visible_devices();
+        if (g_local_nvml_ok) recollect_if_incomplete_locked();
+        /* Ready once this process's NVML is up and the table lists the
+         * devices. A slot a failed GPU left empty does not hold readiness
+         * back: the other GPUs match, and a lookup that misses while the
+         * table is incomplete re-collects it and reports "not ready".
+         * Concurrent lookups block on the mutex until here, so none sees the
+         * identity map. */
+        if (g_local_nvml_ok && region_info.shared_region->device_num != 0)
             atomic_store_explicit(&g_nvml_ready, 1, memory_order_release);
     }
     pthread_mutex_unlock(&g_uuid_table_lock);
@@ -419,7 +433,23 @@ int nvml_index_for_device_uuid(const uint8_t raw_uuid[16]) {
                 break;
             }
         }
-        if (result < 0 && incomplete) result = -2;
+        if (result < 0 && incomplete) {
+            /* The UUID may belong to the GPU whose slot is empty. Re-collect
+             * (rate-limited) and look once more; a miss stays "not ready" so
+             * the Vulkan layer never caches that GPU as untracked. */
+            result = -2;
+            if (g_local_nvml_ok) {
+                recollect_if_incomplete_locked();
+                for (unsigned int i = 0; i < n; i++) {
+                    uint8_t bin[16];
+                    if (parse_device_uuid_str(region_info.shared_region->uuids[i], bin) == 0 &&
+                        memcmp(bin, raw_uuid, 16) == 0) {
+                        result = (int)i;
+                        break;
+                    }
+                }
+            }
+        }
     }
     pthread_mutex_unlock(&g_uuid_table_lock);
     return result;
@@ -1530,6 +1560,7 @@ void child_reinit_flag() {
     pthread_mutex_init(&g_uuid_table_lock, NULL);
     atomic_store_explicit(&g_nvml_ready, 0, memory_order_relaxed);
     g_last_collect_ms = 0;
+    g_last_init_ms = 0;
     g_local_nvml_ok = 0;
 }
 
