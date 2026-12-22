@@ -30,7 +30,6 @@
 #include "include/libcuda_hook.h"
 #include "multiprocess/multiprocess_memory_limit.h"
 
-size_t context_size;
 fp_dlsym real_dlsym;
 static int failures;
 
