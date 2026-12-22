@@ -69,6 +69,8 @@ void graph_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)
 void module_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; }
 void module_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)reset; }
 void module_context_destroyed(CUcontext ctx, cuuint64_t id) { (void)ctx; (void)id; }
+void module_teardown_begin(void) {}
+void module_teardown_end(void) {}
 void array_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; }
 void array_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)reset; }
 void array_context_destroyed(CUcontext ctx, cuuint64_t id) { (void)ctx; (void)id; }

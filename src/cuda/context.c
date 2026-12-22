@@ -66,6 +66,11 @@ static void leave_ctx_memory_op_cleanup(void *unused) {
     memory_op_leave();
 }
 
+/* arg is NULL, or points to a flag that says whether the teardown began. */
+static void end_teardown_cleanup(void *arg) {
+    if (arg == NULL || *(int *)arg) module_teardown_end();
+}
+
 /* A context from cuCtxCreate holds device memory like the primary context,
  * so it is charged context_size until the driver frees it: on cuCtxDestroy,
  * or on the cuCtxDetach that drops its last reference. */
@@ -360,6 +365,14 @@ CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
     pthread_cleanup_push(unlock_primary_context, &locks);
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    // Retains and releases through this hook change the count under the
+    // device lock, so a count above one here means another reference stays
+    // and the driver frees nothing. Only a release that may free the context
+    // is marked as a teardown, which makes limit changes that overlap it go
+    // unmeasured.
+    int tearing_down = primary_context_release_is_final(dev);
+    if (tearing_down) module_teardown_begin();
+    pthread_cleanup_push(end_teardown_cleanup, &tearing_down);
     graph_primary_context_prepare_release(dev);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuDevicePrimaryCtxRelease_v2,dev);
     driver_admission_release(&lease_fd);
@@ -387,6 +400,7 @@ CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
     return res;
 }
 
@@ -408,6 +422,8 @@ CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
     pthread_cleanup_push(unlock_primary_context, &locks);
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    module_teardown_begin();
+    pthread_cleanup_push(end_teardown_cleanup, NULL);
     graph_primary_context_prepare_release(dev);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuDevicePrimaryCtxReset_v2, dev);
     driver_admission_release(&lease_fd);
@@ -419,6 +435,7 @@ CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
         array_primary_context_released(dev, 1);
         chunk_primary_context_released(dev, 1);
     }
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
@@ -508,6 +525,8 @@ CUresult cuGreenCtxDestroy(CUgreenCtx green) {
     cuuint64_t id = graph_context_id(ctx);
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    module_teardown_begin();
+    pthread_cleanup_push(end_teardown_cleanup, NULL);
     graph_context_prepare_destroy(ctx, id);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGreenCtxDestroy, green);
     if (res == CUDA_SUCCESS && ctx != NULL) {
@@ -515,6 +534,7 @@ CUresult cuGreenCtxDestroy(CUgreenCtx green) {
         module_context_destroyed(ctx, id);
         array_context_destroyed(ctx, id);
     }
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     return res;
 }
@@ -558,6 +578,8 @@ CUresult cuCtxDestroy_v2 ( CUcontext ctx ){
     LOG_DEBUG("into cuCtxDestroy_v2 ctx=%p",ctx);
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    module_teardown_begin();
+    pthread_cleanup_push(end_teardown_cleanup, NULL);
     graph_context_prepare_destroy(ctx, id);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxDestroy_v2, ctx);
     if (res == CUDA_SUCCESS) {
@@ -567,6 +589,7 @@ CUresult cuCtxDestroy_v2 ( CUcontext ctx ){
         chunk_context_destroyed(ctx, id);
         uncharge_created_context(ctx, id);
     }
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     return res;
@@ -636,11 +659,6 @@ CUresult cuCtxSetCurrent ( CUcontext ctx ){
         LOG_ERROR("cuCtxSetCurrent111 failed res=%d ctx=%p",res,ctx);
     }
     return res;
-}
-
-CUresult cuCtxSetLimit ( CUlimit limit, size_t value ){
-    LOG_DEBUG("cuCtxSetLimit");
-    return CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxSetLimit,limit,value);
 }
 
 CUresult cuCtxSetSharedMemConfig ( CUsharedconfig config ){

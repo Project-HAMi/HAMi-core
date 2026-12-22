@@ -113,32 +113,40 @@ void release_device_memory(CUdevice dev, size_t size) {
     unlock_shrreg();
 }
 
-static CUresult reserve_module_memory_impl(CUdevice dev, size_t size) {
+static CUresult reserve_typed_memory_impl(CUdevice dev, size_t size, int type) {
     lock_shrreg();
     if (oom_check_impl(dev, size, 1)) {
         unlock_shrreg();
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    add_gpu_device_memory_usage(getpid(), dev, size, 1);
+    add_gpu_device_memory_usage(getpid(), dev, size, type);
     unlock_shrreg();
     return CUDA_SUCCESS;
 }
 
-CUresult reserve_module_memory(CUdevice dev, size_t size) {
+static CUresult reserve_typed_memory(CUdevice dev, size_t size, int type) {
     graph_reclaim(0);
-    CUresult ret = reserve_module_memory_impl(dev, size);
+    CUresult ret = reserve_typed_memory_impl(dev, size, type);
     if (ret != CUDA_SUCCESS) {
         unsigned int trim_mask = graph_trim_mask(dev, size);
         if (trim_mask != 0) graph_reclaim(trim_mask);
-        ret = reserve_module_memory_impl(dev, size);
+        ret = reserve_typed_memory_impl(dev, size, type);
     }
     return ret;
 }
 
-void release_module_memory(CUdevice dev, size_t size) {
+static void release_typed_memory(CUdevice dev, size_t size, int type) {
     lock_shrreg();
-    rm_gpu_device_memory_usage(getpid(), dev, size, 1);
+    rm_gpu_device_memory_usage(getpid(), dev, size, type);
     unlock_shrreg();
+}
+
+CUresult reserve_module_memory(CUdevice dev, size_t size) {
+    return reserve_typed_memory(dev, size, 1);
+}
+
+void release_module_memory(CUdevice dev, size_t size) {
+    release_typed_memory(dev, size, 1);
 }
 
 static pthread_mutex_t mem_op_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -2441,6 +2449,8 @@ int allocate_from_pool_async_raw(CUdeviceptr *dptr, size_t size, CUmemoryPool po
     return tmp;
 }
 
+/* A NULL handle marks a context limit's reservation (see
+ * module_adjust_limit_reserve); it is charged as context memory. */
 typedef struct module_alloc_entry {
     CUmodule handle;
     CUcontext ctx;
@@ -2450,10 +2460,18 @@ typedef struct module_alloc_entry {
     struct module_alloc_entry *next;
 } module_alloc_entry_t;
 
+static void release_entry_memory(const module_alloc_entry_t *entry) {
+    release_typed_memory(entry->dev, entry->size, entry->handle == NULL ? 0 : 1);
+}
+
 static pthread_mutex_t module_load_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t module_list_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t module_atfork_once = PTHREAD_ONCE_INIT;
 static module_alloc_entry_t *module_alloc_list;
+/* Context teardowns in progress, and a count bumped as each starts and ends,
+ * so a limit measurement can tell that freed context memory may be in it. */
+static int ctx_teardown_active;
+static uint64_t ctx_teardown_gen;
 static CUcontext module_primary_ctx[CUDA_DEVICE_MAX_COUNT];
 static cuuint64_t module_primary_ctx_id[CUDA_DEVICE_MAX_COUNT];
 static pid_t module_owner_pid;
@@ -2466,6 +2484,7 @@ static void clear_local_module_entries_locked(void) {
     }
     memset(module_primary_ctx, 0, sizeof(module_primary_ctx));
     memset(module_primary_ctx_id, 0, sizeof(module_primary_ctx_id));
+    __atomic_store_n(&ctx_teardown_active, 0, __ATOMIC_SEQ_CST);
 }
 
 static void reset_module_tracking_after_fork(void) {
@@ -2533,6 +2552,132 @@ CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
     return CUDA_SUCCESS;
 }
 
+static module_alloc_entry_t *find_limit_entry_locked(CUcontext ctx, cuuint64_t ctx_id,
+                                                     CUdevice dev) {
+    module_alloc_entry_t *entry = module_alloc_list;
+    while (entry != NULL && !(entry->handle == NULL && entry->ctx == ctx &&
+                              entry->ctx_id == ctx_id && entry->dev == dev)) {
+        entry = entry->next;
+    }
+    return entry;
+}
+
+CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
+                                     CUdevice dev, int64_t delta, int force) {
+    if (ctx == NULL || delta == 0) {
+        return CUDA_SUCCESS;
+    }
+    no_cancel_enter();
+    if (delta > 0) {
+        /* cuCtxSetLimit creates the context's entry before the driver call
+         * (module_prepare_limit_entry), so a charge always has an entry to
+         * land on and nothing is allocated here. */
+        lock_module_list();
+        int tracked = find_limit_entry_locked(ctx, ctx_id, dev) != NULL;
+        pthread_mutex_unlock(&module_list_mutex);
+        if (!tracked && !force) {
+            no_cancel_leave();
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        if (force) {
+            /* Memory the driver keeps whatever happens here. */
+            lock_shrreg();
+            add_gpu_device_memory_usage(getpid(), dev, (size_t)delta, 0);
+            unlock_shrreg();
+        } else {
+            CUresult ret = reserve_typed_memory(dev, (size_t)delta, 0);
+            if (ret != CUDA_SUCCESS) {
+                no_cancel_leave();
+                return ret;
+            }
+        }
+        lock_module_list();
+        module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
+        if (entry != NULL) {
+            entry->size += (size_t)delta;
+        } else {
+            /* Only if the context is destroyed while its limit is being set:
+             * the charge stays until the process exits, never undercounted. */
+            LOG_WARN("no limit entry for a charge of %" PRId64 " on dev=%d",
+                     delta, dev);
+        }
+        pthread_mutex_unlock(&module_list_mutex);
+        no_cancel_leave();
+        return CUDA_SUCCESS;
+    }
+
+    size_t refund = 0;
+    module_alloc_entry_t *emptied = NULL;
+    lock_module_list();
+    module_alloc_entry_t **pp = &module_alloc_list;
+    while (*pp != NULL && !((*pp)->handle == NULL && (*pp)->ctx == ctx &&
+                            (*pp)->ctx_id == ctx_id && (*pp)->dev == dev)) {
+        pp = &(*pp)->next;
+    }
+    if (*pp != NULL) {
+        /* Refund at most what this context was charged. */
+        refund = (size_t)(-delta) < (*pp)->size ? (size_t)(-delta) : (*pp)->size;
+        (*pp)->size -= refund;
+        if ((*pp)->size == 0) {
+            emptied = *pp;
+            *pp = emptied->next;
+        }
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+
+    free(emptied);
+    if (refund > 0) {
+        release_typed_memory(dev, refund, 0);
+    }
+    no_cancel_leave();
+    return CUDA_SUCCESS;
+}
+
+int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
+    if (ctx == NULL || dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        return 0;
+    }
+    module_alloc_entry_t *fresh = malloc(sizeof(*fresh));
+    int ret = 0;
+    lock_module_list();
+    if (find_limit_entry_locked(ctx, ctx_id, dev) == NULL) {
+        if (fresh == NULL) {
+            ret = -1;
+        } else {
+            fresh->handle = NULL;
+            fresh->ctx = ctx;
+            fresh->ctx_id = ctx_id;
+            fresh->dev = dev;
+            fresh->size = 0;
+            fresh->next = module_alloc_list;
+            module_alloc_list = fresh;
+            fresh = NULL;
+        }
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    free(fresh);
+    return ret;
+}
+
+void module_teardown_begin(void) {
+    __atomic_add_fetch(&ctx_teardown_active, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&ctx_teardown_gen, 1, __ATOMIC_SEQ_CST);
+}
+
+void module_teardown_end(void) {
+    __atomic_add_fetch(&ctx_teardown_gen, 1, __ATOMIC_SEQ_CST);
+    __atomic_sub_fetch(&ctx_teardown_active, 1, __ATOMIC_SEQ_CST);
+}
+
+uint64_t module_teardown_snapshot(void) {
+    /* A teardown under way reads as 0, which never equals a reading taken
+     * with none under way, so it counts as overlapping. */
+    if (__atomic_load_n(&ctx_teardown_active, __ATOMIC_SEQ_CST) > 0) {
+        return 0;
+    }
+    return __atomic_load_n(&ctx_teardown_gen, __ATOMIC_SEQ_CST) | UINT64_C(1) << 63;
+}
+
 void module_release_unloaded(CUmodule handle) {
     if (handle == NULL) {
         return;
@@ -2553,7 +2698,7 @@ void module_release_unloaded(CUmodule handle) {
     pthread_mutex_unlock(&module_list_mutex);
 
     if (victim != NULL) {
-        release_module_memory(victim->dev, victim->size);
+        release_entry_memory(victim);
         free(victim);
     }
     no_cancel_leave();
@@ -2581,7 +2726,7 @@ void module_context_destroyed(CUcontext ctx, cuuint64_t id) {
 
     while (detached != NULL) {
         module_alloc_entry_t *next = detached->next;
-        release_module_memory(detached->dev, detached->size);
+        release_entry_memory(detached);
         free(detached);
         detached = next;
     }
