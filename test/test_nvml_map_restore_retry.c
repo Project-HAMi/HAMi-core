@@ -30,7 +30,10 @@
 #include "include/libcuda_hook.h"
 #include "multiprocess/multiprocess_memory_limit.h"
 
-fp_dlsym real_dlsym;
+/* The real dlsym, as libvgpu.c resolves it in a full build. Left NULL, the
+ * NVML loader looks it up as GLIBC_2.2.5 and then in libc.so.6, and neither
+ * finds it on arm64 with glibc older than 2.34. */
+fp_dlsym real_dlsym = dlsym;
 static int failures;
 
 static void check(int condition, const char *message) {
