@@ -367,7 +367,13 @@ void load_cuda_libraries() {
                     continue;
                 snprintf(tmpfunc, sizeof(tmpfunc), "%s", cuda_library_entry[i].name);
                 while (prior_function(tmpfunc)) {
-                    cuda_library_entry[i].fn_ptr=real_dlsym(RTLD_NEXT,tmpfunc);
+                    /* libvgpu.so does not link libcuda, so look in the
+                     * opened driver first; RTLD_NEXT only sees a driver the
+                     * application loaded into the global scope. */
+                    cuda_library_entry[i].fn_ptr =
+                        table != NULL ? real_dlsym(table, tmpfunc) : NULL;
+                    if (!cuda_library_entry[i].fn_ptr)
+                        cuda_library_entry[i].fn_ptr = real_dlsym(RTLD_NEXT, tmpfunc);
                     if (cuda_library_entry[i].fn_ptr) {
                         LOG_INFO("found prior function %s",tmpfunc);
                         break;
