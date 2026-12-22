@@ -1064,18 +1064,29 @@ CUresult cuMemCreate ( CUmemGenericAllocationHandle* handle, size_t size, const 
         return CUDA_OVERRIDE_CALL(cuda_library_entry,
             cuMemCreate, handle, size, prop, flags);
     }
-    LOG_INFO("cuMemCreate:%lld:%d", size, prop->location.id);
     ENSURE_RUNNING();
     /*
-     * cuMemCreate allocates physical memory on prop->location.id regardless of
+     * cuMemCreate allocates physical memory on the target device regardless of
      * which context is current on the calling thread. Skip device accounting
      * for non-device locations or out-of-range ordinals (including -1, which
      * oom_check treats as the current context device) so native driver
      * validation is preserved.
      */
-    CUdevice dev = prop->location.id;
-    int do_oom_check = (prop->location.type == CU_MEM_LOCATION_TYPE_DEVICE &&
-                        dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT);
+    CUdevice dev = 0;
+    int do_oom_check = 0;
+    if (prop->location.type == CU_MEM_LOCATION_TYPE_DEVICE) {
+        dev = prop->location.id;
+        do_oom_check = (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT);
+        LOG_INFO("cuMemCreate:%lld:%d", size, dev);
+#if CUDA_VERSION >= 13040
+    } else if (prop->location.type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN) {
+        dev = prop->location.localized.deviceId;
+        do_oom_check = (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT);
+        LOG_INFO("cuMemCreate:%lld:%d", size, dev);
+#endif
+    } else {
+        LOG_INFO("cuMemCreate:%lld:%d", size, prop->location.id);
+    }
     if (do_oom_check &&
         CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetCount) != NULL) {
         int count = 0;
