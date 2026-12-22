@@ -160,6 +160,21 @@ int main(int argc, char **argv) {
         if (init_calls != NULL) {
             check(init_calls() == before, "no nvmlInit after the first success");
         }
+    } else if (strcmp(mode, "count_fails") == 0) {
+        /* nvmlInit succeeds but the device count does not: the table stays
+         * empty and lookups report not ready, without initializing NVML
+         * again. */
+        setenv("NVML_FIXTURE_INIT_OK", "1", 1);
+        setenv("NVML_FIXTURE_COUNT_FAILS", "1", 1);
+        for (int i = 0; i < 4; i++) {
+            check(nvml_index_for_device_uuid(gpu1) == -2,
+                  "lookup is not ready while the count fails");
+        }
+        void *fixture = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_NOLOAD);
+        int (*init_calls)(void) = fixture == NULL ? NULL :
+            (int (*)(void))dlsym(fixture, "nvml_fixture_init_calls");
+        check(init_calls != NULL && init_calls() == 1,
+              "nvmlInit is called once after it succeeds");
     } else {
         fprintf(stderr, "unknown mode %s\n", mode);
         return 1;

@@ -373,8 +373,9 @@ static void ensure_device_uuid_table(void) {
          * not by initializing NVML again. Retries of a failed init are spaced
          * by the same interval. */
         uint64_t now = uuid_table_now_ms();
-        if (g_last_init_ms == 0 ||
-            now - g_last_init_ms >= UUID_RECOLLECT_INTERVAL_MS) {
+        if (!g_local_nvml_ok &&
+            (g_last_init_ms == 0 ||
+             now - g_last_init_ms >= UUID_RECOLLECT_INTERVAL_MS)) {
             g_last_init_ms = now ? now : 1;
             if (nvmlInit_v2() == NVML_SUCCESS) g_local_nvml_ok = 1;
         }

@@ -10,6 +10,7 @@
  * succeed. Two GPUs with fixed UUIDs GPU-0000000<i>-0000-0000-0000-000000000000.
  * NVML_FIXTURE_UUID1_FAILS=<n> makes the first n UUID queries of GPU 1 fail.
  * NVML_FIXTURE_INIT_OK makes every nvmlInit_v2 succeed.
+ * NVML_FIXTURE_COUNT_FAILS makes nvmlDeviceGetCount_v2 fail.
  * NVML_FIXTURE_GPU0_FAILS denies access to GPU 0, as NVML does for a device
  * without permission: the v2 lookup fails for index 0, and the legacy v1
  * lookup skips the device, so v1 index 0 is GPU 1. */
@@ -28,6 +29,7 @@ nvmlReturn_t nvmlInit_v2(void) {
 }
 
 nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count) {
+    if (getenv("NVML_FIXTURE_COUNT_FAILS") != NULL) return NVML_ERROR_UNKNOWN;
     *count = 2;
     return NVML_SUCCESS;
 }

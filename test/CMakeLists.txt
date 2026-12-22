@@ -664,8 +664,10 @@ add_test(NAME nvml_map_restore_populated
 add_test(NAME nvml_uuid_table_recover COMMAND test_nvml_map_restore_retry recover)
 add_test(NAME nvml_uuid_table_gpu0_fails
     COMMAND test_nvml_map_restore_retry gpu0_fails)
+add_test(NAME nvml_uuid_table_count_fails
+    COMMAND test_nvml_map_restore_retry count_fails)
 set_tests_properties(nvml_map_restore_retry nvml_map_restore_populated
-    nvml_uuid_table_recover nvml_uuid_table_gpu0_fails
+    nvml_uuid_table_recover nvml_uuid_table_gpu0_fails nvml_uuid_table_count_fails
     PROPERTIES TIMEOUT 10
     ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:nvml_retry_fixture>")
 
