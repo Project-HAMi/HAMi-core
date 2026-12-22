@@ -381,8 +381,8 @@ static void ensure_device_uuid_table(void) {
         }
         /* nvml_preInit (fired by the first nvmlInit in this process,
          * whether or not that call succeeds) resets the CUDA->NVML map to
-         * identity and marks it for restore. Rebuild it right away, also
-         * when the init just failed: the map comes from CUDA_VISIBLE_DEVICES,
+         * identity and marks it for restore when CUDA has not built it yet.
+         * Rebuild it right away, also when the init just failed: the map comes from CUDA_VISIBLE_DEVICES,
          * not NVML, and a table filled by another process can still match
          * before NVML is up here. When no reset is pending, leave the map
          * alone so threads reading it never see it flip. */

@@ -17,6 +17,13 @@
 static int init_calls;
 static int uuid1_calls;
 
+/* Called inside nvmlInit_v2, after the hook's nvml_preInit has run. */
+static void (*init_hook)(void);
+
+void nvml_fixture_set_init_hook(void (*hook)(void)) {
+    init_hook = hook;
+}
+
 /* Lets the test see whether a lookup tried nvmlInit_v2 again. */
 int nvml_fixture_init_calls(void) {
     return init_calls;
@@ -24,6 +31,7 @@ int nvml_fixture_init_calls(void) {
 
 nvmlReturn_t nvmlInit_v2(void) {
     int first = init_calls++ == 0;
+    if (init_hook != NULL) init_hook();
     if (getenv("NVML_FIXTURE_INIT_OK") != NULL) return NVML_SUCCESS;
     return first ? NVML_ERROR_DRIVER_NOT_LOADED : NVML_SUCCESS;
 }

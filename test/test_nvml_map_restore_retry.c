@@ -85,6 +85,14 @@ static int prefill_table(const char *cache_path) {
     return 0;
 }
 
+/* The map as nvmlInit_v2 saw it, recorded from inside the fixture's init. */
+static int map_during_init[2] = {-1, -1};
+
+static void record_map_during_init(void) {
+    map_during_init[0] = (int)cuda_to_nvml_map(0);
+    map_during_init[1] = (int)cuda_to_nvml_map(1);
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "retry";
     char cache_path[] = "/tmp/hami-nvml-map-retry.XXXXXX";
@@ -160,6 +168,22 @@ int main(int argc, char **argv) {
         if (init_calls != NULL) {
             check(init_calls() == before, "no nvmlInit after the first success");
         }
+    } else if (strcmp(mode, "no_identity_window") == 0) {
+        /* CUDA built the map first (cuInit's postInit). The first nvmlInit
+         * must not reset it to identity, even for a moment: a charge read
+         * then would land in the wrong NVML slot. */
+        setenv("NVML_FIXTURE_INIT_OK", "1", 1);
+        map_cuda_visible_devices();
+        check_map("after CUDA built the map");
+        void *fixture = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_GLOBAL);
+        void (*set_hook)(void (*)(void)) = fixture == NULL ? NULL :
+            (void (*)(void (*)(void)))dlsym(fixture, "nvml_fixture_set_init_hook");
+        check(set_hook != NULL, "fixture exports nvml_fixture_set_init_hook");
+        if (set_hook != NULL) set_hook(record_map_during_init);
+        check(nvml_index_for_device_uuid(gpu1) == 1, "lookup matches NVML index 1");
+        check(map_during_init[0] == 1 && map_during_init[1] == 0,
+              "the map keeps CUDA_VISIBLE_DEVICES during nvmlInit");
+        check_map("after nvmlInit");
     } else if (strcmp(mode, "count_fails") == 0) {
         /* nvmlInit succeeds but the device count does not: the table stays
          * empty and lookups report not ready, without initializing NVML

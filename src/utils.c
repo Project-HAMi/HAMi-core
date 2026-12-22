@@ -348,6 +348,49 @@ nvmlReturn_t set_task_pid() {
     return NVML_SUCCESS;
 }
 
+/* Set by nvml_preInit when it resets the CUDA->NVML map to identity, cleared
+ * once the map is rebuilt from CUDA_VISIBLE_DEVICES. Process-local: the shared
+ * UUID table cannot tell whether this process's map still needs restoring,
+ * because another process may have filled it, and a failed nvmlInit still
+ * runs preInit, so "preInit ran" is not enough either. */
+int nvml_map_reset_pending = 0;
+
+/* Serializes the two writers of cuda_to_nvml_map_array: the rebuild from
+ * CUDA_VISIBLE_DEVICES and the identity reset in nvml_preInit. Readers stay
+ * lock-free; each writer publishes a whole map, never a mix of the two. */
+static pthread_mutex_t g_map_write_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Set once the map has been built from CUDA_VISIBLE_DEVICES. */
+static int g_map_from_cuda_visible = 0;
+
+/* A fork while another thread held the lock would leave it locked in the
+ * child, which may not be the owner. Registered on first use of the lock. */
+static void map_write_lock_after_fork_child(void) {
+    pthread_mutex_init(&g_map_write_lock, NULL);
+}
+static pthread_once_t g_map_atfork_once = PTHREAD_ONCE_INIT;
+static void map_write_lock_register_atfork(void) {
+    pthread_atfork(NULL, NULL, map_write_lock_after_fork_child);
+}
+static void map_write_lock(void) {
+    pthread_once(&g_map_atfork_once, map_write_lock_register_atfork);
+    pthread_mutex_lock(&g_map_write_lock);
+}
+
+/* Called by nvml_preInit. Resets the map to identity only when it has not
+ * been built from CUDA_VISIBLE_DEVICES yet. Once it has, an identity write
+ * would let a concurrent charge read the wrong NVML slot until the map is
+ * restored, and its release would then read the right one. */
+void reset_cuda_to_nvml_map_for_nvml(void) {
+    map_write_lock();
+    if (!g_map_from_cuda_visible) {
+        for (int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
+            __atomic_store_n(&cuda_to_nvml_map_array[i], i, __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&nvml_map_reset_pending, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_map_write_lock);
+}
+
 int parse_cuda_visible_env() {
     char *s = getenv("CUDA_VISIBLE_DEVICES");
     int count = 0;
@@ -372,9 +415,13 @@ int parse_cuda_visible_env() {
             }
         } 
     }
+    map_write_lock();
     for (int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
         __atomic_store_n(&cuda_to_nvml_map_array[i], map[i], __ATOMIC_RELAXED);
     }
+    g_map_from_cuda_visible = 1;
+    __atomic_store_n(&nvml_map_reset_pending, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_map_write_lock);
     for (int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
         LOG_INFO("device %d -> %d",i,cuda_to_nvml_map(i));
     }
@@ -382,16 +429,8 @@ int parse_cuda_visible_env() {
     return count;
 }
 
-/* Set by nvml_preInit when it resets the CUDA->NVML map to identity, cleared
- * once the map is rebuilt from CUDA_VISIBLE_DEVICES. Process-local: the shared
- * UUID table cannot tell whether this process's map still needs restoring,
- * because another process may have filled it, and a failed nvmlInit still
- * runs preInit, so "preInit ran" is not enough either. */
-int nvml_map_reset_pending = 0;
-
 int map_cuda_visible_devices() {
     parse_cuda_visible_env();
-    __atomic_store_n(&nvml_map_reset_pending, 0, __ATOMIC_RELEASE);
     return 0;
 }
 
