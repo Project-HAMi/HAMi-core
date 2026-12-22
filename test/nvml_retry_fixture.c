@@ -10,6 +10,7 @@
  * succeed. Two GPUs with fixed UUIDs GPU-0000000<i>-0000-0000-0000-000000000000.
  * NVML_FIXTURE_UUID1_FAILS=<n> makes the first n UUID queries of GPU 1 fail.
  * NVML_FIXTURE_INIT_OK makes every nvmlInit_v2 succeed.
+ * NVML_FIXTURE_INIT_FAILS_FIRST=<n> makes its first n calls fail instead.
  * NVML_FIXTURE_COUNT_FAILS makes nvmlDeviceGetCount_v2 fail.
  * NVML_FIXTURE_COUNT_FAILS_FIRST=<n> makes its first n calls fail.
  * NVML_FIXTURE_GPU0_FAILS denies access to GPU 0, as NVML does for a device
@@ -34,6 +35,10 @@ int nvml_fixture_init_calls(void) {
 nvmlReturn_t nvmlInit_v2(void) {
     int first = init_calls++ == 0;
     if (init_hook != NULL) init_hook();
+    const char *fails = getenv("NVML_FIXTURE_INIT_FAILS_FIRST");
+    if (fails != NULL) {
+        return init_calls <= atoi(fails) ? NVML_ERROR_DRIVER_NOT_LOADED : NVML_SUCCESS;
+    }
     if (getenv("NVML_FIXTURE_INIT_OK") != NULL) return NVML_SUCCESS;
     return first ? NVML_ERROR_DRIVER_NOT_LOADED : NVML_SUCCESS;
 }

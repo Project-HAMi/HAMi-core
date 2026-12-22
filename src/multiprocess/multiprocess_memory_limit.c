@@ -498,7 +498,10 @@ int shared_region_device_count(void) {
      * it (the Vulkan layer's single-GPU fallback, for one). */
     if (!uuid_count_usable()) recollect_if_incomplete_locked();
     int count = (int)region_info.shared_region->device_num;
-    if (count == 0 || !uuid_count_usable()) count = -2;  /* unknown / not ready */
+    /* Without local NVML the count cannot be checked at all, so it is never
+     * final; NVML init is retried on a later call. */
+    if (count == 0 || !g_local_nvml_ok || !uuid_count_usable())
+        count = -2;  /* unknown / not ready */
     pthread_mutex_unlock(&g_uuid_table_lock);
     return count;
 }
@@ -519,7 +522,10 @@ int nvml_index_for_device_uuid(const uint8_t raw_uuid[16]) {
         if (n > CUDA_DEVICE_MAX_COUNT) n = CUDA_DEVICE_MAX_COUNT;
         int incomplete = 0;
         result = scan_uuid_slots(raw_uuid, n, &incomplete);
-        if (result < 0 && incomplete) {
+        /* A match from a table this process could not check yet is still
+         * used, but a miss is final only once local NVML is up: an
+         * unverified table may hold a replaced GPU's UUID. */
+        if (result < 0 && (incomplete || !g_local_nvml_ok)) {
             /* The UUID may belong to the GPU whose slot is empty. Reporting a
              * clean miss would let the Vulkan layer cache it as untracked and
              * skip its limit, so re-collect (rate-limited), look once more,

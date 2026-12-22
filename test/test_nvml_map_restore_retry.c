@@ -270,6 +270,24 @@ int main(int argc, char **argv) {
                   "the device count is not ready or 2, never the stale 1");
         }
         check(count == 2, "the device count is 2 once the query recovers");
+    } else if (strcmp(mode, "miss_while_init_fails") == 0) {
+        /* The cache holds a replaced GPU's UUID in slot 1 and this process's
+         * first two nvmlInit calls fail. Nothing in the table is verified
+         * yet, so neither the count nor a miss may be reported as final: the
+         * Vulkan layer would cache the miss as untracked. */
+        if (prefill_slots(cache_path, 2, UUID_GPU0,
+                          "GPU-00000009-0000-0000-0000-000000000000") != 0) return 1;
+        setenv("NVML_FIXTURE_INIT_FAILS_FIRST", "2", 1);
+        check(shared_region_device_count() == -2,
+              "the device count is not ready while nvmlInit fails");
+        check(nvml_index_for_device_uuid(gpu1) == -2,
+              "a miss is not final while nvmlInit fails");
+        int found = -2;
+        for (int i = 0; i < 8 && found != 1; i++) {
+            found = nvml_index_for_device_uuid(gpu1);
+            check(found == 1 || found == -2, "GPU 1 is never a clean miss");
+        }
+        check(found == 1, "GPU 1 matches once nvmlInit succeeds");
     } else if (strcmp(mode, "count_fails") == 0) {
         /* nvmlInit succeeds but the device count does not: the table stays
          * empty and lookups report not ready, without initializing NVML
