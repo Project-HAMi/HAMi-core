@@ -25,6 +25,8 @@ struct allocated_list_entry_struct{
     struct allocated_list_entry_struct *next,*prev;
     /* Next entry in the same address index bucket, oldest first. */
     struct allocated_list_entry_struct *bucket_next;
+    /* Nonzero only while cuMemFree is outside the allocator lock. */
+    uint64_t free_id;
 };
 typedef struct allocated_list_entry_struct allocated_list_entry;
 
@@ -114,13 +116,13 @@ static inline void allocated_list_index_remove(allocated_list *list, allocated_l
     e->bucket_next = NULL;
 }
 
-/* The oldest entry for address, as a walk from the head would find it. */
-static inline allocated_list_entry *allocated_list_find(allocated_list *list, CUdeviceptr address) {
+static inline allocated_list_entry *allocated_list_find_by_free_id(
+    allocated_list *list, CUdeviceptr address, uint64_t free_id) {
     allocated_list_entry *e;
 
     if (list->buckets == NULL) {
         for (e = list->head; e != NULL; e = e->next) {
-            if (e->entry->address == address) {
+            if (e->entry->address == address && e->free_id == free_id) {
                 return e;
             }
         }
@@ -128,11 +130,16 @@ static inline allocated_list_entry *allocated_list_find(allocated_list *list, CU
     }
     for (e = list->buckets[allocated_list_bucket(list->bucket_count, address)];
          e != NULL; e = e->bucket_next) {
-        if (e->entry->address == address) {
+        if (e->entry->address == address && e->free_id == free_id) {
             return e;
         }
     }
     return NULL;
+}
+
+/* The oldest entry for this address that is not already being freed. */
+static inline allocated_list_entry *allocated_list_find(allocated_list *list, CUdeviceptr address) {
+    return allocated_list_find_by_free_id(list, address, 0);
 }
 
 extern allocated_list *device_overallocated;
@@ -185,6 +192,7 @@ extern pthread_mutex_t mutex;
     __list_entry->next=NULL;                                                   \
     __list_entry->prev=NULL;                                                   \
     __list_entry->bucket_next = NULL;                                          \
+    __list_entry->free_id = 0;                                                 \
 }
 
 #define LIST_ADD(list,__entry) { \

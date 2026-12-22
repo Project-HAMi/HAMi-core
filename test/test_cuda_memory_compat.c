@@ -247,6 +247,14 @@ static void test_free(void) {
             if (populated) EXPECT(list.head == list.tail && list.head->entry->address == 123);
         }
     }
+    free_result = CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+    free_calls = 0;
+    EXPECT(cuMemFree_v2(123) == free_result);
+    EXPECT(free_calls == 1 && freed == 123);
+    EXPECT(accounting_calls == 0 && list.length == 1);
+    EXPECT(allocated_list_find(&list, 123) != NULL);
+
+    /* A successful retry must still refund the recorded allocation once. */
     free_result = CUDA_SUCCESS; free_calls = 0;
     EXPECT(cuMemFree_v2(123) == CUDA_SUCCESS);
     EXPECT(free_calls == 1 && freed == 123);
