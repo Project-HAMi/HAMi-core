@@ -32,6 +32,14 @@ typedef int (*hostpid_probe_fn)(void *ctx, hostpid_probe_t *p);
 int find_own_hostpid(hostpid_probe_fn probe, void *ctx, int max_attempts,
                      unsigned int *hostpid, uint64_t *used);
 
+/* Mark a call into a driver's init. During it, dlsym through another
+ * library's handle returns that library's real symbol. */
+void driver_init_enter(void);
+void driver_init_leave(void);
+/* Record the handle of a driver library HAMi hooks (libcuda.so.1 or
+ * libnvidia-ml.so.1); lookups through it keep returning the hooks. */
+void driver_library_opened(void *handle);
+
 //Nvml part utils
 int need_cuda_virtualize();
 int get_process_gpu_memory(pid_t hostpid, int cudadev, uint64_t *used);

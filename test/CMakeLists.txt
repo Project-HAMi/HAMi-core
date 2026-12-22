@@ -12,7 +12,19 @@ set(DLSYM_CALLER_SOURCE
     "${TEST_CPP_SOURCE_DIR}/dlsym_rtld_next_caller.c")
 set(BROKER_NVML_FIXTURE_SOURCE
     "${TEST_CPP_SOURCE_DIR}/broker_nvml_fixture.c")
-list(REMOVE_ITEM TEST_SCRIPTS ${DLSYM_CALLER_SOURCE} ${BROKER_NVML_FIXTURE_SOURCE})
+set(WSL_LOADER_FIXTURE_SOURCE
+    "${TEST_CPP_SOURCE_DIR}/wsl_loader_fixture.c")
+set(WSL_DRIVER_FIXTURE_SOURCE
+    "${TEST_CPP_SOURCE_DIR}/wsl_driver_fixture.c")
+list(REMOVE_ITEM TEST_SCRIPTS ${DLSYM_CALLER_SOURCE} ${BROKER_NVML_FIXTURE_SOURCE}
+    ${WSL_LOADER_FIXTURE_SOURCE} ${WSL_DRIVER_FIXTURE_SOURCE})
+# A WSL2-style libcuda.so.1 loader and the driver it opens (test_wsl_loader_init).
+add_library(wsl_loader_fixture SHARED ${WSL_LOADER_FIXTURE_SOURCE})
+target_link_libraries(wsl_loader_fixture -ldl)
+set_target_properties(wsl_loader_fixture PROPERTIES
+    OUTPUT_NAME "cuda" SOVERSION 1
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/wsl_loader_fixture")
+add_library(wsl_driver_fixture SHARED ${WSL_DRIVER_FIXTURE_SOURCE})
 add_library(dlsym_rtld_next_caller SHARED ${DLSYM_CALLER_SOURCE})
 target_link_libraries(dlsym_rtld_next_caller -ldl)
 add_library(broker_nvml_fixture SHARED ${BROKER_NVML_FIXTURE_SOURCE})
@@ -445,7 +457,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
     elseif (TEST_TARGET_NAME STREQUAL "test_cuda_version_map"
             OR TEST_TARGET_NAME STREQUAL "test_library_loader_null")
         target_link_libraries(${TEST_TARGET_NAME} -lpthread -ldl)
-    elseif (TEST_TARGET_NAME STREQUAL "bench_cuda_symbol_lookup")
+    elseif (TEST_TARGET_NAME STREQUAL "bench_cuda_symbol_lookup"
+            OR TEST_TARGET_NAME STREQUAL "test_wsl_loader_init")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -ldl -lcuda)
     elseif (TEST_TARGET_NAME STREQUAL "test_lazy_hostpid")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -lpthread -ldl
@@ -659,6 +672,12 @@ if (TARGET vgpu)
     set_tests_properties(dlsym_rtld_next_preloaded dlsym_hook_exports PROPERTIES
         ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>"
         TIMEOUT 10)
+    # GPU-free: cuInit through a WSL2-style loader must not re-enter itself.
+    add_test(NAME wsl_loader_init COMMAND test_wsl_loader_init)
+    set_tests_properties(wsl_loader_init PROPERTIES
+        ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:wsl_loader_fixture>;WSL_FIXTURE_DRIVER=$<TARGET_FILE:wsl_driver_fixture>"
+        TIMEOUT 10)
+    add_dependencies(test_wsl_loader_init vgpu wsl_loader_fixture wsl_driver_fixture)
     # Needs a GPU: skips (77) when cuInit fails.
     foreach(LAZY_MODE primary v2 v3 v4 green)
         add_test(NAME lazy_hostpid_${LAZY_MODE} COMMAND test_lazy_hostpid ${LAZY_MODE})

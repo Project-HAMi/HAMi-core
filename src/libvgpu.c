@@ -39,6 +39,40 @@ extern size_t context_size;
 /* This is the symbol search function */
 fp_dlsym real_dlsym = NULL;
 
+/* Set while HAMi calls a driver's init. On WSL2, libcuda.so.1 and
+ * libnvidia-ml.so.1 are loaders: during init they open the real driver and
+ * look its entry points up with dlsym on that handle. Handing them HAMi's
+ * hooks made init call itself until the stack overflowed, so lookups through
+ * another library's handle get the real symbols then. A lookup through
+ * RTLD_DEFAULT or the hooked library's own handle, such as a plugin caching a
+ * function while init runs, still gets the hook, or it would bypass the
+ * limit for good. */
+static __thread int driver_init_depth;
+static void *hooked_driver_handles[2];
+
+void driver_init_enter(void) { driver_init_depth++; }
+void driver_init_leave(void) { driver_init_depth--; }
+
+void driver_library_opened(void *handle) {
+    if (handle == NULL) return;
+    for (size_t i = 0; i < sizeof(hooked_driver_handles) / sizeof(hooked_driver_handles[0]); i++) {
+        void *expected = NULL;
+        if (__atomic_load_n(&hooked_driver_handles[i], __ATOMIC_ACQUIRE) == handle ||
+            __atomic_compare_exchange_n(&hooked_driver_handles[i], &expected, handle, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return;
+    }
+}
+
+/* A lookup a driver's loader makes in the library it opened during init. */
+static int driver_loader_lookup(void *handle) {
+    if (driver_init_depth == 0 || handle == RTLD_DEFAULT || handle == RTLD_NEXT) return 0;
+    for (size_t i = 0; i < sizeof(hooked_driver_handles) / sizeof(hooked_driver_handles[0]); i++) {
+        if (__atomic_load_n(&hooked_driver_handles[i], __ATOMIC_ACQUIRE) == handle) return 0;
+    }
+    return 1;
+}
+
 static void initialize_dlsym(void) {
     if (real_dlsym == NULL) {
         const char* glibc_versions[] = {
@@ -90,6 +124,9 @@ void* libvgpu_dlsym_dispatch(void* handle, const char* symbol) {
     initialize_dlsym();
     if (real_dlsym == NULL) {
         return NULL;
+    }
+    if (driver_loader_lookup(handle)) {
+        return real_dlsym(handle, symbol);
     }
     if (symbol[0] == 'c' && symbol[1] == 'u') {
         //Compatible with cuda 12.8+ fix
@@ -1180,7 +1217,9 @@ CUresult cuInit(unsigned int Flags){
     }
     CUresult res;
     pthread_cleanup_push(driver_admission_cleanup, &lease_fd);
+    driver_init_enter();
     res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuInit,Flags);
+    driver_init_leave();
     pthread_cleanup_pop(1);
     if (res != CUDA_SUCCESS){
         LOG_ERROR("cuInit failed:%d",res);
