@@ -8,7 +8,11 @@
 /* Loaded as libnvidia-ml.so.1 by test_nvml_map_restore_retry. The first
  * nvmlInit_v2 fails, as a driver that is not ready yet would; later calls
  * succeed. Two GPUs with fixed UUIDs GPU-0000000<i>-0000-0000-0000-000000000000.
- * NVML_FIXTURE_UUID1_FAILS=<n> makes the first n UUID queries of GPU 1 fail. */
+ * NVML_FIXTURE_UUID1_FAILS=<n> makes the first n UUID queries of GPU 1 fail.
+ * NVML_FIXTURE_INIT_OK makes every nvmlInit_v2 succeed.
+ * NVML_FIXTURE_GPU0_FAILS denies access to GPU 0, as NVML does for a device
+ * without permission: the v2 lookup fails for index 0, and the legacy v1
+ * lookup skips the device, so v1 index 0 is GPU 1. */
 static int init_calls;
 static int uuid1_calls;
 
@@ -28,7 +32,8 @@ nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count) {
     return NVML_SUCCESS;
 }
 
-nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int index, nvmlDevice_t *device) {
+nvmlReturn_t nvmlDeviceGetHandleByIndex_v2(unsigned int index, nvmlDevice_t *device) {
+    if (index >= 2) return NVML_ERROR_INVALID_ARGUMENT;
     if (index == 0 && getenv("NVML_FIXTURE_GPU0_FAILS") != NULL) {
         return NVML_ERROR_NO_PERMISSION;
     }
@@ -36,8 +41,10 @@ nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int index, nvmlDevice_t *device
     return NVML_SUCCESS;
 }
 
-nvmlReturn_t nvmlDeviceGetHandleByIndex_v2(unsigned int index, nvmlDevice_t *device) {
-    return nvmlDeviceGetHandleByIndex(index, device);
+/* Legacy lookup: counts only accessible devices. */
+nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int index, nvmlDevice_t *device) {
+    if (getenv("NVML_FIXTURE_GPU0_FAILS") != NULL) index++;
+    return nvmlDeviceGetHandleByIndex_v2(index, device);
 }
 
 nvmlReturn_t nvmlDeviceGetUUID(nvmlDevice_t device, char *uuid, unsigned int length) {

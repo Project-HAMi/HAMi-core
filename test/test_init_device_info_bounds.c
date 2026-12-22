@@ -46,8 +46,8 @@ nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *deviceCount) {
     return NVML_SUCCESS;
 }
 
-nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int index,
-                                        nvmlDevice_t *device) {
+nvmlReturn_t nvmlDeviceGetHandleByIndex_v2(unsigned int index,
+                                           nvmlDevice_t *device) {
     g_handle_calls++;
     if (index >= CUDA_DEVICE_MAX_COUNT) {
         g_oob_handle_calls++;
@@ -96,13 +96,13 @@ static void check_case(const shared_region_t *region, unsigned int reported,
     }
     if (g_oob_handle_calls != 0) {
         fprintf(stderr,
-                "case(%u): nvmlDeviceGetHandleByIndex called %u times OOB\n",
+                "case(%u): nvmlDeviceGetHandleByIndex_v2 called %u times OOB\n",
                 reported, g_oob_handle_calls);
         failures++;
     }
     if (g_handle_calls != expected) {
         fprintf(stderr,
-                "case(%u): nvmlDeviceGetHandleByIndex called %u times, "
+                "case(%u): nvmlDeviceGetHandleByIndex_v2 called %u times, "
                 "expected %u\n", reported, g_handle_calls, expected);
         failures++;
     }

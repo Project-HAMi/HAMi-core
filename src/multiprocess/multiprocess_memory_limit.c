@@ -254,7 +254,10 @@ int init_device_info() {
         /* Zeroed: NVML writes only the terminated string, and the whole
          * buffer is copied into the shared cache. */
         char uuid_buf[NVML_DEVICE_UUID_V2_BUFFER_SIZE] = {0};
-        if (nvmlDeviceGetHandleByIndex(i, &dev) == NVML_SUCCESS &&
+        /* The v2 lookup: its index space matches nvmlDeviceGetCount_v2 and
+         * hami_core_nvml_to_cuda. The legacy v1 lookup skips devices without
+         * permission, which would shift every later GPU into the wrong slot. */
+        if (nvmlDeviceGetHandleByIndex_v2(i, &dev) == NVML_SUCCESS &&
             nvmlDeviceGetUUID(dev, uuid_buf, sizeof(uuid_buf)) == NVML_SUCCESS) {
             memcpy(region_info.shared_region->uuids[i], uuid_buf, sizeof(uuid_buf));
         }

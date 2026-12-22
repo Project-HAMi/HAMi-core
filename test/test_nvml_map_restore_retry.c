@@ -140,8 +140,10 @@ int main(int argc, char **argv) {
         }
         check(found == 1, "GPU 1 is matched once its UUID query recovers");
     } else if (strcmp(mode, "gpu0_fails") == 0) {
-        /* GPU 0 can never be queried; GPU 1 must still match, and lookups
-         * after the first successful nvmlInit must not call it again. */
+        /* GPU 0 is not accessible. GPU 1 must still match its own NVML index
+         * (the one hami_core_nvml_to_cuda resolves with the v2 lookup), and
+         * lookups after the first successful nvmlInit must not call it
+         * again. */
         setenv("NVML_FIXTURE_INIT_OK", "1", 1);
         setenv("NVML_FIXTURE_GPU0_FAILS", "1", 1);
         check(nvml_index_for_device_uuid(gpu1) == 1, "GPU 1 matches while GPU 0 fails");
