@@ -395,8 +395,10 @@ static int uuid_table_complete(void) {
 }
 
 /* Index of the first slot holding raw_uuid, or -1. Sets *incomplete when a
- * slot is empty or does not parse, or when the UUID matches a slot this
- * process could not verify. Reads under g_uuid_slot_lock. Caller holds
+ * slot is empty or does not parse, or, once this process's NVML is up, when
+ * this process has not verified it: such a slot may hold another GPU's UUID
+ * (a legacy table) or a GPU that was replaced, so it neither matches nor
+ * rules a match out. Reads under g_uuid_slot_lock. Caller holds
  * g_uuid_table_lock. */
 static int scan_uuid_slots(const uint8_t raw_uuid[16], unsigned int n,
                            int *incomplete) {
@@ -405,20 +407,15 @@ static int scan_uuid_slots(const uint8_t raw_uuid[16], unsigned int n,
     pthread_mutex_lock(&g_uuid_slot_lock);
     for (unsigned int i = 0; i < n; i++) {
         uint8_t bin[16];
-        if (parse_device_uuid_str(region_info.shared_region->uuids[i], bin) != 0) {
+        if (parse_device_uuid_str(region_info.shared_region->uuids[i], bin) != 0 ||
+            (g_local_nvml_ok && !g_slot_verified[i])) {
             /* An empty or unparseable entry means a GPU's query failed,
-             * leaving the table partial. */
+             * leaving the table partial; an unverified one is treated the
+             * same until this process's query fills it. */
             *incomplete = 1;
             continue;
         }
         if (memcmp(bin, raw_uuid, 16) == 0) {
-            if (g_local_nvml_ok && !g_slot_verified[i]) {
-                /* Possibly a legacy slot holding another GPU's UUID. Keep
-                 * looking for a verified match; without one the lookup
-                 * reports "not ready" and re-collects. */
-                *incomplete = 1;
-                continue;
-            }
             result = (int)i;
             break;
         }

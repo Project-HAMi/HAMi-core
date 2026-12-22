@@ -65,10 +65,10 @@ static void check_map(const char *when) {
     check(cuda_to_nvml_map(1) == 0, msg);
 }
 
-/* Fill the table as another process sharing the region would have. With
- * legacy set, write what an older build's v1 lookup stored while GPU 0 had no
- * permission: GPU 1 in slot 0 and slot 1 empty. */
-static int prefill_table_as(const char *cache_path, int legacy) {
+/* Fill the table as another process sharing the region would have: the
+ * device count and the first two slots, NULL leaving a slot empty. */
+static int prefill_slots(const char *cache_path, int device_num,
+                         const char *uuid0, const char *uuid1) {
     int fd = open(cache_path, O_RDWR);
     if (fd < 0) {
         perror("open(shared-region cache)");
@@ -81,15 +81,25 @@ static int prefill_table_as(const char *cache_path, int legacy) {
         perror("mmap(shared-region cache)");
         return -1;
     }
+    const char *uuids[2] = {uuid0, uuid1};
     for (unsigned int i = 0; i < 2; i++) {
         memset(region->uuids[i], 0, sizeof(region->uuids[i]));
-        if (legacy && i == 1) continue;
-        snprintf(region->uuids[i], sizeof(region->uuids[i]),
-                 "GPU-0000000%u-0000-0000-0000-000000000000", legacy ? i + 1 : i);
+        if (uuids[i] != NULL)
+            snprintf(region->uuids[i], sizeof(region->uuids[i]), "%s", uuids[i]);
     }
-    region->device_num = 2;
+    region->device_num = device_num;
     munmap(region, sizeof(shared_region_t));
     return 0;
+}
+
+#define UUID_GPU0 "GPU-00000000-0000-0000-0000-000000000000"
+#define UUID_GPU1 "GPU-00000001-0000-0000-0000-000000000000"
+
+/* With legacy set, write what an older build's v1 lookup stored while GPU 0
+ * had no permission: GPU 1 in slot 0 and slot 1 empty. */
+static int prefill_table_as(const char *cache_path, int legacy) {
+    return legacy ? prefill_slots(cache_path, 2, UUID_GPU1, NULL)
+                  : prefill_slots(cache_path, 2, UUID_GPU0, UUID_GPU1);
 }
 
 static int prefill_table(const char *cache_path) {
@@ -218,6 +228,22 @@ int main(int argc, char **argv) {
                   "GPU 1 is not ready or matches slot 1, never the stale slot 0");
         }
         check(found == 1, "GPU 1 matches slot 1 once its UUID query recovers");
+    } else if (strcmp(mode, "replaced_gpu1") == 0) {
+        /* GPU 1 was replaced: the cache still holds the old GPU's UUID in
+         * slot 1, and the new GPU's first two UUID queries fail. Its lookup
+         * must never be a clean miss, which the Vulkan layer would cache as
+         * untracked. */
+        if (prefill_slots(cache_path, 2, UUID_GPU0,
+                          "GPU-00000009-0000-0000-0000-000000000000") != 0) return 1;
+        setenv("NVML_FIXTURE_INIT_OK", "1", 1);
+        setenv("NVML_FIXTURE_UUID1_FAILS", "2", 1);
+        int found = -2;
+        for (int i = 0; i < 8 && found != 1; i++) {
+            found = nvml_index_for_device_uuid(gpu1);
+            check(found == 1 || found == -2,
+                  "the new GPU 1 is not ready or matches, never a clean miss");
+        }
+        check(found == 1, "the new GPU 1 matches slot 1 once its query recovers");
     } else if (strcmp(mode, "count_fails") == 0) {
         /* nvmlInit succeeds but the device count does not: the table stays
          * empty and lookups report not ready, without initializing NVML
