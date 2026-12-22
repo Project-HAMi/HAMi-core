@@ -31,6 +31,20 @@ static int g_dlsym_handle_calls = 0;
 static int g_fake_cuda_sym = 0;
 static int g_fake_nvml_sym = 0;
 static int g_fake_lib_handle = 0;
+static int g_fake_old_sym = 0;
+static int g_old_spellings_only = 0;
+
+/* Older spellings a driver can have without the newer entry. */
+static int is_old_spelling(const char *symbol) {
+    static const char *const names[] = {
+        "cuMemAdvise", "cuMemPrefetchAsync", "cuCtxCreate_v2",
+        "cuCtxCreate", "cuDeviceTotalMem",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(symbol, names[i]) == 0) return 1;
+    }
+    return 0;
+}
 
 void *__wrap_dlopen(const char *filename, int flags) {
     (void)filename;
@@ -52,6 +66,9 @@ static void *stub_dlsym(void *handle, const char *symbol) {
     if (handle == NULL) {
         g_dlsym_null_handle_calls++;
         return NULL;
+    }
+    if (g_old_spellings_only) {
+        return is_old_spelling(symbol) ? &g_fake_old_sym : NULL;
     }
     if (handle == RTLD_NEXT) {
         g_dlsym_rtld_next_calls++;
@@ -166,6 +183,25 @@ int main(void) {
     load_nvml_libraries();
     check(real_dlsym != NULL,
           "nvml loader finds the real dlsym when real_dlsym is NULL");
+
+    /* 7. A missing entry is not filled with an older spelling that takes
+     * other arguments; compatible older spellings still are. */
+    reset_state();
+    real_dlsym = stub_dlsym;
+    g_fake_dlopen_result = &g_fake_lib_handle;
+    g_old_spellings_only = 1;
+    load_cuda_libraries();
+    g_old_spellings_only = 0;
+    check(cuda_library_entry[OVERRIDE_cuMemAdvise_v2].fn_ptr == NULL,
+          "cuMemAdvise_v2 is not filled with cuMemAdvise");
+    check(cuda_library_entry[OVERRIDE_cuMemPrefetchAsync_v2].fn_ptr == NULL,
+          "cuMemPrefetchAsync_v2 is not filled with cuMemPrefetchAsync");
+    check(cuda_library_entry[OVERRIDE_cuCtxCreate_v4].fn_ptr == NULL,
+          "cuCtxCreate_v4 is not filled with an older cuCtxCreate");
+    check(cuda_library_entry[OVERRIDE_cuCtxCreate_v3].fn_ptr == NULL,
+          "cuCtxCreate_v3 is not filled with cuCtxCreate_v2");
+    check(cuda_library_entry[OVERRIDE_cuDeviceTotalMem_v2].fn_ptr == &g_fake_old_sym,
+          "cuDeviceTotalMem_v2 still falls back to cuDeviceTotalMem");
 
     if (g_failures != 0) {
         fprintf(stderr, "%d library loader assertion(s) failed\n", g_failures);

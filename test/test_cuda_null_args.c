@@ -260,6 +260,14 @@ int main(void) {
     check_eq("cuMemCreate(valid) add_chunk calls", g_add_chunk_calls, 1);
     check_eq("cuMemCreate(valid) vmm_created calls", g_vmm_created_calls, 1);
 
+    /* 8. A missing cuMemAdvise_v2 or cuMemPrefetchAsync_v2 entry reports
+     * NOT_SUPPORTED instead of calling a NULL pointer. */
+    CUmemLocation location = {0};
+    res = cuMemAdvise_v2(0x1000, 4096, CU_MEM_ADVISE_SET_READ_MOSTLY, location);
+    check_eq("cuMemAdvise_v2(missing) status", res, CUDA_ERROR_NOT_SUPPORTED);
+    res = cuMemPrefetchAsync_v2(0x1000, 4096, location, 0, NULL);
+    check_eq("cuMemPrefetchAsync_v2(missing) status", res, CUDA_ERROR_NOT_SUPPORTED);
+
     if (failures != 0) {
         fprintf(stderr, "%d cuda null-args assertion(s) failed\n", failures);
         return 1;
