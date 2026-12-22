@@ -3,6 +3,10 @@
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
 #include "include/multi_func_hook.h"
+#include "include/utils.h"
+
+/* libvgpu.c defines this; the fallback serves builds without it. */
+__attribute__((weak)) void driver_library_opened(void *handle) { (void)handle; }
 
 
 typedef void* (*fp_dlsym)(void*, const char*);
@@ -42,6 +46,8 @@ cuda_entry_t cuda_library_entry[] = {
     {.name = "cuCtxCreate_v4"},
     {.name = "cuGreenCtxCreate"},
     {.name = "cuCtxDestroy_v2"},
+    {.name = "cuCtxAttach"},
+    {.name = "cuCtxDetach"},
     {.name = "cuCtxGetApiVersion"},
     {.name = "cuCtxGetCacheConfig"},
     {.name = "cuCtxGetCurrent"},
@@ -342,6 +348,7 @@ void load_cuda_libraries() {
     if (!table) {
         LOG_WARN("can't find library %s", cuda_filename);
     }
+    driver_library_opened(table);
 
     for (i = 0; i < CUDA_ENTRY_END; i++) {
         LOG_DEBUG("LOADING %s %d", cuda_library_entry[i].name, i);
