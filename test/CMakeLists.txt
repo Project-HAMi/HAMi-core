@@ -672,14 +672,17 @@ add_test(NAME nvml_uuid_table_legacy_slots
     COMMAND test_nvml_map_restore_retry legacy_slots)
 add_test(NAME nvml_uuid_table_legacy_slots_gpu1_fails
     COMMAND test_nvml_map_restore_retry legacy_slots_gpu1_fails)
-add_test(NAME nvml_uuid_table_replaced_gpu1
-    COMMAND test_nvml_map_restore_retry replaced_gpu1)
 add_test(NAME nvml_map_uuid_visible_devices
     COMMAND test_nvml_map_restore_retry uuid_visible_devices)
+add_test(NAME nvml_uuid_table_replaced_gpu1
+    COMMAND test_nvml_map_restore_retry replaced_gpu1)
+add_test(NAME nvml_uuid_table_stale_count
+    COMMAND test_nvml_map_restore_retry stale_count)
 set_tests_properties(nvml_map_restore_retry nvml_map_restore_populated
     nvml_uuid_table_recover nvml_uuid_table_gpu0_fails nvml_uuid_table_count_fails
     nvml_map_no_identity_window nvml_uuid_table_legacy_slots
-    nvml_uuid_table_legacy_slots_gpu1_fails nvml_uuid_table_replaced_gpu1 nvml_map_uuid_visible_devices
+    nvml_uuid_table_legacy_slots_gpu1_fails nvml_map_uuid_visible_devices
+    nvml_uuid_table_replaced_gpu1 nvml_uuid_table_stale_count
     PROPERTIES TIMEOUT 10
     ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:nvml_retry_fixture>")
 

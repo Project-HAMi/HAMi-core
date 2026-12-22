@@ -245,6 +245,10 @@ static pthread_mutex_t g_uuid_slot_lock = PTHREAD_MUTEX_INITIALIZER;
  * with the legacy lookup, which can be another GPU's UUID. Kept across fork:
  * the child sees the same devices at the same indexes. */
 static int g_slot_verified[CUDA_DEVICE_MAX_COUNT];
+/* Set once this process's own count query has published device_num. Until
+ * then, with this process's NVML up, the count may be a stale one from a
+ * cache written on another node. Kept across fork, like the slots. */
+static int g_count_verified;
 
 int init_device_info() {
     unsigned int i,nvmlDevicesCount;
@@ -304,6 +308,7 @@ int init_device_info() {
     /* Publish the full device count. A slot never filled because its GPU
      * failed is reported as "not ready" (transient) by the UUID lookup. */
     region_info.shared_region->device_num = nvmlDevicesCount;
+    __atomic_store_n(&g_count_verified, 1, __ATOMIC_RELEASE);
     LOG_INFO("put_device_info finished %d",nvmlDevicesCount);
     return 0;
 }
@@ -376,9 +381,16 @@ static uint64_t uuid_table_now_ms(void) {
 /* True when the table is published and every slot in it parses -- no GPU left
  * an empty slot behind -- and, once this process's NVML is up, every slot has
  * been verified by this process. Caller holds g_uuid_table_lock. */
+/* True once the device count can be used: always when this process's NVML is
+ * down and it cannot check, otherwise after its own count query. Caller holds
+ * g_uuid_table_lock. */
+static int uuid_count_usable(void) {
+    return !g_local_nvml_ok || __atomic_load_n(&g_count_verified, __ATOMIC_ACQUIRE);
+}
+
 static int uuid_table_complete(void) {
     unsigned int n = (unsigned int)region_info.shared_region->device_num;
-    if (n == 0) return 0;
+    if (n == 0 || !uuid_count_usable()) return 0;
     if (n > CUDA_DEVICE_MAX_COUNT) n = CUDA_DEVICE_MAX_COUNT;
     int complete = 1;
     pthread_mutex_lock(&g_uuid_slot_lock);
@@ -480,8 +492,15 @@ static void ensure_device_uuid_table(void) {
 int shared_region_device_count(void) {
     if (region_info.shared_region == NULL) return -2;
     ensure_device_uuid_table();
-    if (region_info.shared_region->device_num == 0) return -2;  /* unknown / not ready */
-    return (int)region_info.shared_region->device_num;
+    pthread_mutex_lock(&g_uuid_table_lock);
+    /* A count this process has not confirmed may come from a cache written
+     * on another node; report "not ready" rather than let the caller act on
+     * it (the Vulkan layer's single-GPU fallback, for one). */
+    if (!uuid_count_usable()) recollect_if_incomplete_locked();
+    int count = (int)region_info.shared_region->device_num;
+    if (count == 0 || !uuid_count_usable()) count = -2;  /* unknown / not ready */
+    pthread_mutex_unlock(&g_uuid_table_lock);
+    return count;
 }
 
 int nvml_index_for_device_uuid(const uint8_t raw_uuid[16]) {
@@ -492,8 +511,9 @@ int nvml_index_for_device_uuid(const uint8_t raw_uuid[16]) {
      * a slot while it is being read here. */
     pthread_mutex_lock(&g_uuid_table_lock);
     int result = -1;
+    if (!uuid_count_usable()) recollect_if_incomplete_locked();
     unsigned int n = (unsigned int)region_info.shared_region->device_num;
-    if (n == 0) {
+    if (n == 0 || !uuid_count_usable()) {
         result = -2;
     } else {
         if (n > CUDA_DEVICE_MAX_COUNT) n = CUDA_DEVICE_MAX_COUNT;

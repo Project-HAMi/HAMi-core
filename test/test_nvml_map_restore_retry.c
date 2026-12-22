@@ -256,6 +256,20 @@ int main(int argc, char **argv) {
                   "the new GPU 1 is not ready or matches, never a clean miss");
         }
         check(found == 1, "the new GPU 1 matches slot 1 once its query recovers");
+    } else if (strcmp(mode, "stale_count") == 0) {
+        /* The cache was written on a one-GPU node; this node has two, and the
+         * first two device-count queries fail. The stale count must not be
+         * reported, or the Vulkan layer takes its single-GPU fallback. */
+        if (prefill_slots(cache_path, 1, UUID_GPU0, NULL) != 0) return 1;
+        setenv("NVML_FIXTURE_INIT_OK", "1", 1);
+        setenv("NVML_FIXTURE_COUNT_FAILS_FIRST", "2", 1);
+        int count = -2;
+        for (int i = 0; i < 8 && count != 2; i++) {
+            count = shared_region_device_count();
+            check(count == 2 || count == -2,
+                  "the device count is not ready or 2, never the stale 1");
+        }
+        check(count == 2, "the device count is 2 once the query recovers");
     } else if (strcmp(mode, "count_fails") == 0) {
         /* nvmlInit succeeds but the device count does not: the table stays
          * empty and lookups report not ready, without initializing NVML

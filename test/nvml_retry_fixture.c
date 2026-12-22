@@ -11,11 +11,13 @@
  * NVML_FIXTURE_UUID1_FAILS=<n> makes the first n UUID queries of GPU 1 fail.
  * NVML_FIXTURE_INIT_OK makes every nvmlInit_v2 succeed.
  * NVML_FIXTURE_COUNT_FAILS makes nvmlDeviceGetCount_v2 fail.
+ * NVML_FIXTURE_COUNT_FAILS_FIRST=<n> makes its first n calls fail.
  * NVML_FIXTURE_GPU0_FAILS denies access to GPU 0, as NVML does for a device
  * without permission: the v2 lookup fails for index 0, and the legacy v1
  * lookup skips the device, so v1 index 0 is GPU 1. */
 static int init_calls;
 static int uuid1_calls;
+static int count_calls;
 
 /* Called inside nvmlInit_v2, after the hook's nvml_preInit has run. */
 static void (*init_hook)(void);
@@ -38,6 +40,8 @@ nvmlReturn_t nvmlInit_v2(void) {
 
 nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count) {
     if (getenv("NVML_FIXTURE_COUNT_FAILS") != NULL) return NVML_ERROR_UNKNOWN;
+    const char *fails = getenv("NVML_FIXTURE_COUNT_FAILS_FIRST");
+    if (fails != NULL && count_calls++ < atoi(fails)) return NVML_ERROR_UNKNOWN;
     *count = 2;
     return NVML_SUCCESS;
 }
