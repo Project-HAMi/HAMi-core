@@ -1,4 +1,6 @@
+#include <cuda.h>
 #include <stdint.h>
+#include <time.h>
 
 #define CAS(ptr, old, new) __sync_bool_compare_and_swap((ptr), (old), (new))
 
@@ -22,6 +24,6 @@ static const struct timespec g_idle_wait = {
 };
 
 
-void rate_limiter(int64_t grids, int64_t blocks);
+void rate_limiter(int64_t grids, int64_t blocks, CUstream stream);
 void init_utilization_watcher();
 void* utilization_watcher();

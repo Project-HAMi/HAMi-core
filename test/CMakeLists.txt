@@ -12,12 +12,14 @@ set(DLSYM_CALLER_SOURCE
     "${TEST_CPP_SOURCE_DIR}/dlsym_rtld_next_caller.c")
 set(BROKER_NVML_FIXTURE_SOURCE
     "${TEST_CPP_SOURCE_DIR}/broker_nvml_fixture.c")
+set(NVML_RETRY_FIXTURE_SOURCE
+    "${TEST_CPP_SOURCE_DIR}/nvml_retry_fixture.c")
 set(WSL_LOADER_FIXTURE_SOURCE
     "${TEST_CPP_SOURCE_DIR}/wsl_loader_fixture.c")
 set(WSL_DRIVER_FIXTURE_SOURCE
     "${TEST_CPP_SOURCE_DIR}/wsl_driver_fixture.c")
 list(REMOVE_ITEM TEST_SCRIPTS ${DLSYM_CALLER_SOURCE} ${BROKER_NVML_FIXTURE_SOURCE}
-    ${WSL_LOADER_FIXTURE_SOURCE} ${WSL_DRIVER_FIXTURE_SOURCE})
+    ${NVML_RETRY_FIXTURE_SOURCE} ${WSL_LOADER_FIXTURE_SOURCE} ${WSL_DRIVER_FIXTURE_SOURCE})
 # A WSL2-style libcuda.so.1 loader and the driver it opens (test_wsl_loader_init).
 add_library(wsl_loader_fixture SHARED ${WSL_LOADER_FIXTURE_SOURCE})
 target_link_libraries(wsl_loader_fixture -ldl)
@@ -31,6 +33,10 @@ add_library(broker_nvml_fixture SHARED ${BROKER_NVML_FIXTURE_SOURCE})
 set_target_properties(broker_nvml_fixture PROPERTIES
     OUTPUT_NAME "nvidia-ml" SOVERSION 1
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/broker_nvml_fixture")
+add_library(nvml_retry_fixture SHARED ${NVML_RETRY_FIXTURE_SOURCE})
+set_target_properties(nvml_retry_fixture PROPERTIES
+    OUTPUT_NAME "nvidia-ml" SOVERSION 1
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/nvml_retry_fixture")
 foreach(TEST_SCRIPT ${TEST_SCRIPTS}) 
     file(RELATIVE_PATH RELATIVE_TEST_PATH ${TEST_CPP_SOURCE_DIR} ${TEST_SCRIPT})
     # Vulkan layer tests need neither CUDA nor a GPU; they are built below.
@@ -65,7 +71,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_lookup"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_init"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_concurrency"
-            OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_mapping")
+            OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_mapping"
+            OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry")
         # Focused regression tests built against the production sources they
         # exercise; section GC drops unrelated GPU-facing production functions.
         # PID lookup lives in utils.c, init routing in libvgpu.c, and the
@@ -84,6 +91,18 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_utilization_watcher.c
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
             add_dependencies(${TEST_TARGET_NAME} broker_nvml_fixture)
+        elseif (TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry")
+            add_executable(${TEST_TARGET_NAME}
+                ${TEST_SCRIPT}
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_memory_limit.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/utils.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/nvml/hook.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_utilization_watcher.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
+            add_dependencies(${TEST_TARGET_NAME} nvml_retry_fixture)
+            # Re-collect on every lookup so the recover case needs no sleep.
+            target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
+                UUID_RECOLLECT_INTERVAL_MS=0)
         elseif (TEST_TARGET_NAME STREQUAL "test_hostpid_broker_concurrency")
             add_executable(${TEST_TARGET_NAME}
                 ${TEST_SCRIPT}
@@ -116,7 +135,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         elseif (TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
                 OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
                 OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
-                OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds")
+                OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
+                OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry")
             # A file nothing creates, so no override can move the cache path
             # this test inspects.
             target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
@@ -154,7 +174,9 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_cuda_null_args"
             OR TEST_TARGET_NAME STREQUAL "test_cuda_ptsz_wrappers"
             OR TEST_TARGET_NAME STREQUAL "test_mem_create_device"
-            OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch")
+            OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch"
+            OR TEST_TARGET_NAME STREQUAL "test_host_alloc_over_limit"
+            OR TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup")
         add_executable(${TEST_TARGET_NAME}
             ${TEST_SCRIPT}
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/memory.c
@@ -165,7 +187,9 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/stream.c)
         elseif (TEST_TARGET_NAME STREQUAL "test_cuda_memory_compat"
                 OR TEST_TARGET_NAME STREQUAL "test_mem_create_device"
-                OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch")
+                OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch"
+                OR TEST_TARGET_NAME STREQUAL "test_host_alloc_over_limit"
+                OR TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup")
             target_sources(${TEST_TARGET_NAME} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/allocator/allocator.c)
         endif()
@@ -177,6 +201,10 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         # pull in unrelated driver/accounting dependencies.
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections")
+        if (TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup")
+            set_property(TARGET ${TEST_TARGET_NAME} APPEND_STRING PROPERTY
+                LINK_FLAGS " -Wl,--wrap=malloc,--wrap=free")
+        endif()
     elseif (TEST_TARGET_NAME STREQUAL "test_graph_capture_lifecycle"
             OR TEST_TARGET_NAME STREQUAL "test_graph_pool_lifetimes"
             OR TEST_TARGET_NAME STREQUAL "test_graph_submission_accounting"
@@ -388,6 +416,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         # stubs the driver and shared region, so it needs no GPU.
         add_executable(${TEST_TARGET_NAME}
             ${TEST_SCRIPT}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src/allocator/allocator.c
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
         target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
             _GNU_SOURCE)
@@ -439,6 +468,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_cuda_null_args"
             OR TEST_TARGET_NAME STREQUAL "test_mem_create_device"
             OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch"
+            OR TEST_TARGET_NAME STREQUAL "test_host_alloc_over_limit"
+            OR TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup"
             OR TEST_TARGET_NAME STREQUAL "test_device_total_mem"
             OR TEST_TARGET_NAME STREQUAL "test_primary_context_charge"
             OR TEST_TARGET_NAME STREQUAL "test_created_context_charge"
@@ -455,6 +486,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_meminfo_null_out"
             OR TEST_TARGET_NAME STREQUAL "test_module_accounting"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_mapping"
+            OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry"
             OR TEST_TARGET_NAME STREQUAL "test_driver_admission_cancel")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -lpthread -ldl)
     elseif (TEST_TARGET_NAME STREQUAL "test_cuda_version_map"
@@ -636,6 +668,41 @@ set_tests_properties(hostpid_broker_mapping_cold hostpid_broker_mapping_warm
     PROPERTIES TIMEOUT 10
     ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:broker_nvml_fixture>")
 
+# A failed first nvmlInit must not leave the CUDA->NVML map at identity, and a
+# GPU whose UUID query recovers late must still be matched.
+add_test(NAME nvml_map_restore_retry COMMAND test_nvml_map_restore_retry retry)
+add_test(NAME nvml_map_restore_populated
+    COMMAND test_nvml_map_restore_retry populated)
+add_test(NAME nvml_uuid_table_recover COMMAND test_nvml_map_restore_retry recover)
+add_test(NAME nvml_uuid_table_gpu0_fails
+    COMMAND test_nvml_map_restore_retry gpu0_fails)
+add_test(NAME nvml_uuid_table_count_fails
+    COMMAND test_nvml_map_restore_retry count_fails)
+add_test(NAME nvml_map_no_identity_window
+    COMMAND test_nvml_map_restore_retry no_identity_window)
+add_test(NAME nvml_uuid_table_legacy_slots
+    COMMAND test_nvml_map_restore_retry legacy_slots)
+add_test(NAME nvml_uuid_table_legacy_slots_gpu1_fails
+    COMMAND test_nvml_map_restore_retry legacy_slots_gpu1_fails)
+add_test(NAME nvml_map_uuid_visible_devices
+    COMMAND test_nvml_map_restore_retry uuid_visible_devices)
+add_test(NAME nvml_uuid_table_replaced_gpu1
+    COMMAND test_nvml_map_restore_retry replaced_gpu1)
+add_test(NAME nvml_uuid_table_stale_count
+    COMMAND test_nvml_map_restore_retry stale_count)
+add_test(NAME nvml_uuid_table_miss_while_init_fails
+    COMMAND test_nvml_map_restore_retry miss_while_init_fails)
+add_test(NAME nvml_uuid_table_verified_slot_overwritten
+    COMMAND test_nvml_map_restore_retry verified_slot_overwritten)
+set_tests_properties(nvml_map_restore_retry nvml_map_restore_populated
+    nvml_uuid_table_recover nvml_uuid_table_gpu0_fails nvml_uuid_table_count_fails
+    nvml_map_no_identity_window nvml_uuid_table_legacy_slots
+    nvml_uuid_table_legacy_slots_gpu1_fails nvml_map_uuid_visible_devices
+    nvml_uuid_table_replaced_gpu1 nvml_uuid_table_stale_count
+    nvml_uuid_table_miss_while_init_fails nvml_uuid_table_verified_slot_overwritten
+    PROPERTIES TIMEOUT 10
+    ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:nvml_retry_fixture>")
+
 add_test(NAME hostpid_broker
     COMMAND test_hostpid_broker)
 set_tests_properties(hostpid_broker PROPERTIES TIMEOUT 20)
@@ -764,6 +831,12 @@ set_tests_properties(mem_create_device PROPERTIES TIMEOUT 10)
 
 add_test(NAME mem_alloc_pitch COMMAND test_mem_alloc_pitch)
 set_tests_properties(mem_alloc_pitch PROPERTIES TIMEOUT 10)
+
+add_test(NAME host_alloc_over_limit COMMAND test_host_alloc_over_limit)
+set_tests_properties(host_alloc_over_limit PROPERTIES TIMEOUT 10)
+
+add_test(NAME async_alloc_cleanup COMMAND test_async_alloc_cleanup)
+set_tests_properties(async_alloc_cleanup PROPERTIES TIMEOUT 10)
 
 add_test(NAME module_accounting COMMAND test_module_accounting)
 set_tests_properties(module_accounting PROPERTIES TIMEOUT 10)

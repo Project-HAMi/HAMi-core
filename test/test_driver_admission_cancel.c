@@ -70,6 +70,8 @@ cuuint64_t graph_context_id(CUcontext ctx) { (void)ctx; return 0; }
 void module_primary_context_released(CUdevice dev, int reset) {
     (void)dev; (void)reset;
 }
+void module_teardown_begin(void) {}
+void module_teardown_end(void) {}
 void module_context_destroyed(CUcontext ctx, cuuint64_t id) {
     (void)ctx; (void)id;
 }

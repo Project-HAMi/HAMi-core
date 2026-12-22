@@ -84,6 +84,8 @@ void module_load_unlock(void) {}
 void module_context_placed(CUcontext ctx, cuuint64_t id, CUdevice dev, void *records) {
     (void)ctx; (void)id; (void)dev; (void)records;
 }
+void module_teardown_begin(void) {}
+void module_teardown_end(void) {}
 void array_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; }
 void array_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)reset; }
 void array_context_destroyed(CUcontext ctx, cuuint64_t id) { (void)ctx; (void)id; }

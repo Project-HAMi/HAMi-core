@@ -28,17 +28,6 @@ static int hami_vk_trace_enabled_local(void) {
     }                                                                           \
 } while (0)
 
-/* Minimal NVML shim — only the symbols we need, resolved from the NVML
- * library already linked into libvgpu.so. Keeping this file independent of
- * the full NVML header avoids coupling with HAMi-core's NVML-override shim. */
-typedef void *nvmlDevice_t;
-typedef int   nvmlReturn_t;
-#define NVML_SUCCESS 0
-extern nvmlReturn_t nvmlInit_v2(void);
-extern nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count);
-extern nvmlReturn_t nvmlDeviceGetHandleByIndex_v2(unsigned int idx, nvmlDevice_t *dev);
-extern nvmlReturn_t nvmlDeviceGetUUID(nvmlDevice_t dev, char *uuid, unsigned int length);
-
 #define HAMI_VK_UUID_CACHE_SIZE 32
 
 /* Keyed by the physical device's UUID, not its VkPhysicalDevice handle: the
@@ -54,64 +43,14 @@ static uuid_cache_entry_t g_cache[HAMI_VK_UUID_CACHE_SIZE];
 static int g_cache_fill = 0;
 static pthread_mutex_t g_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static pthread_mutex_t g_nvml_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_nvml_initialized = 0;
-
-/* A fork() while a thread holds g_cache_lock or g_nvml_lock leaves the child
- * with a permanently locked mutex. The child also inherits g_nvml_initialized,
- * but NVML's own state does not survive the fork, so the child must initialize
- * again. Reset both mutexes and the init flag in the child, matching the
- * atfork handling in hami_core_export.c for g_core_lock. */
+/* A fork() while a thread holds g_cache_lock leaves the child with a
+ * permanently locked mutex. Reset it in the child, matching the atfork
+ * handling in hami_core_export.c for g_core_lock. */
 static void physdev_after_fork_child(void) {
     pthread_mutex_init(&g_cache_lock, NULL);
-    pthread_mutex_init(&g_nvml_lock, NULL);
-    __atomic_store_n(&g_nvml_initialized, 0, __ATOMIC_RELEASE);
 }
 static void physdev_register_atfork(void) {
     pthread_atfork(NULL, NULL, physdev_after_fork_child);
-}
-
-/* Initializes NVML at most once across threads. resolve() runs without the
- * cache lock, so the init state needs its own serialization; otherwise two
- * cache misses could each call nvmlInit_v2 and race on g_nvml_initialized.
- * Returns 0 on success, -1 when NVML is not ready yet. */
-static int ensure_nvml(void) {
-    if (__atomic_load_n(&g_nvml_initialized, __ATOMIC_ACQUIRE)) return 0;
-    int rv = 0;
-    pthread_mutex_lock(&g_nvml_lock);
-    if (!g_nvml_initialized) {
-        nvmlReturn_t r = nvmlInit_v2();
-        HAMI_TRACE("nvmlInit_v2 -> %d", (int)r);
-        if (r != NVML_SUCCESS) rv = -1;
-        else __atomic_store_n(&g_nvml_initialized, 1, __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&g_nvml_lock);
-    return rv;
-}
-
-static int parse_nvml_uuid(const char *s, uint8_t out[16]) {
-    /* NVML typically formats as "GPU-590c05ea-a735-d6ce-75cb-c6b06baecf21"
-     * (32 hex chars + 4 hyphens after "GPU-" prefix). Skip the prefix and
-     * any hyphens, read 16 bytes as hex pairs. */
-    if (strncmp(s, "GPU-", 4) == 0) s += 4;
-    for (int i = 0; i < 16; i++) {
-        while (*s == '-') s++;
-        if (!s[0] || !s[1]) return -1;
-        unsigned int v;
-        if (sscanf(s, "%2x", &v) != 1) return -1;
-        out[i] = (uint8_t)v;
-        s += 2;
-    }
-    return 0;
-}
-
-static void hami_log_uuid(const char *tag, const uint8_t u[16]) {
-    if (!hami_vk_trace_enabled_local()) return;
-    fprintf(stderr, "HAMI_VK_TRACE: %s = "
-                    "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
-            tag, u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
-            u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
-    fflush(stderr);
 }
 
 static int is_zero_uuid(const uint8_t u[16]) {
@@ -119,69 +58,6 @@ static int is_zero_uuid(const uint8_t u[16]) {
         if (u[i] != 0) return 0;
     }
     return 1;
-}
-
-static int nvml_index_for_uuid(const uint8_t vk_uuid[16]) {
-    if (ensure_nvml() != 0) return HAMI_VK_TRANSIENT;
-    unsigned int count = 0;
-    nvmlReturn_t rc = nvmlDeviceGetCount_v2(&count);
-    HAMI_TRACE("nvmlDeviceGetCount_v2 -> rc=%d count=%u", (int)rc, count);
-    if (rc != NVML_SUCCESS) return HAMI_VK_TRANSIENT;
-    hami_log_uuid("vk_uuid (target)", vk_uuid);
-
-    /* Fallback: if Vulkan returned a zero deviceUUID (observed on certain
-     * NVIDIA driver+container configurations where the VK_KHR_external_memory
-     * ID extension does not populate the UUID into pNext'd struct) AND only
-     * one NVML device is visible to this container — which is the standard
-     * HAMi operating model where the device-plugin assigns one GPU per
-     * container — we can safely map to NVML index 0. Multi-GPU containers
-     * fall through to strict UUID matching to avoid mis-binding. */
-    if (is_zero_uuid(vk_uuid) && count == 1) {
-        HAMI_TRACE("nvml_index_for_uuid: vk_uuid all-zero + NVML count==1 "
-                   "-> single-GPU fallback idx=0");
-        return 0;
-    }
-    if (is_zero_uuid(vk_uuid)) {
-        /* No reliable mapping with several GPUs. Reporting "no match"
-         * would be cached and let allocations bypass the limit. */
-        HAMI_TRACE("nvml_index_for_uuid: vk_uuid all-zero + NVML count=%u -> transient", count);
-        return HAMI_VK_TRANSIENT;
-    }
-
-    int transient = 0;
-    for (unsigned int i = 0; i < count; i++) {
-        nvmlDevice_t dev = NULL;
-        nvmlReturn_t rh = nvmlDeviceGetHandleByIndex_v2(i, &dev);
-        if (rh != NVML_SUCCESS) {
-            HAMI_TRACE("nvmlDeviceGetHandleByIndex_v2[%u] -> rc=%d (skip)", i, (int)rh);
-            transient = 1;
-            continue;
-        }
-        char uuid_str[96] = {0};
-        nvmlReturn_t ru = nvmlDeviceGetUUID(dev, uuid_str, sizeof(uuid_str));
-        if (ru != NVML_SUCCESS) {
-            HAMI_TRACE("nvmlDeviceGetUUID[%u] -> rc=%d (skip)", i, (int)ru);
-            transient = 1;
-            continue;
-        }
-        HAMI_TRACE("nvml[%u] uuid_str='%s'", i, uuid_str);
-        uint8_t uuid_bin[16];
-        if (parse_nvml_uuid(uuid_str, uuid_bin) != 0) {
-            /* An unparseable UUID is a transient read, not a clean miss:
-             * caching a no-match here would let this device bypass the
-             * limit for the rest of the process. */
-            HAMI_TRACE("nvml[%u] parse_nvml_uuid FAILED (transient)", i);
-            transient = 1;
-            continue;
-        }
-        hami_log_uuid("nvml uuid_bin", uuid_bin);
-        if (memcmp(uuid_bin, vk_uuid, 16) == 0) {
-            HAMI_TRACE("nvml[%u] UUID MATCH -> return idx=%d", i, (int)i);
-            return (int)i;
-        }
-    }
-    HAMI_TRACE("nvml_index_for_uuid: NO MATCH (transient=%d)", transient);
-    return transient ? HAMI_VK_TRANSIENT : HAMI_VK_NO_MATCH;
 }
 
 #define HAMI_VK_VENDOR_NVIDIA 0x10DEu
@@ -246,17 +122,27 @@ static int cache_find(const uint8_t uuid[16], int *idx) {
     return 0;
 }
 
-/* Resolves an NVIDIA physical device's UUID to its CUDA ordinal. */
+/* Resolves an NVIDIA physical device's UUID to its CUDA ordinal through
+ * HAMi-core, which owns the single NVML view of the devices. */
 static int resolve_nvidia(const uint8_t vk_uuid[16]) {
-    int nvml = nvml_index_for_uuid(vk_uuid);
-    if (nvml < 0) return nvml;
-    /* HAMi-core's limits and usage are indexed by CUDA ordinal. The two
-     * orders differ when CUDA_VISIBLE_DEVICES reorders or hides GPUs. */
-    int cuda = hami_core_nvml_to_cuda((unsigned int)nvml);
-    HAMI_TRACE("physdev_index nvml=%d -> cuda=%d", nvml, cuda);
+    int cuda;
+    if (is_zero_uuid(vk_uuid)) {
+        /* Some NVIDIA driver+container configurations report a zero
+         * deviceUUID. With exactly one GPU visible — the standard HAMi model
+         * of one device per container — map to it; otherwise there is no
+         * reliable mapping and the device stays transient so allocations do
+         * not bypass the limit. */
+        int n = hami_core_device_count();
+        if (n == -1) return HAMI_VK_NO_MATCH;   /* no CUDA device: a clean miss */
+        if (n != 1) return HAMI_VK_TRANSIENT;   /* not ready, or several GPUs */
+        cuda = hami_core_nvml_to_cuda(0);
+    } else {
+        cuda = hami_core_cuda_index_for_uuid(vk_uuid);
+    }
+    HAMI_TRACE("physdev_index resolve -> cuda=%d", cuda);
     if (cuda >= 0) return cuda;
-    /* -1: a GPU hidden from CUDA in this process, which HAMi-core keeps no
-     * limit for; -2: not initialized or NVML failed, retry later. */
+    /* -1: a GPU HAMi-core keeps no limit for (hidden from CUDA / no match);
+     * -2: not initialized or a driver query failed, retry later. */
     return cuda == -1 ? HAMI_VK_NO_MATCH : HAMI_VK_TRANSIENT;
 }
 

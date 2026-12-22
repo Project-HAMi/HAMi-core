@@ -168,14 +168,18 @@ extern pthread_mutex_t mutex;
     list->length--;                         \
 }   
 
-#define INIT_ALLOCATED_LIST_ENTRY(__list_entry, __address, __size, __dev) {             \
+#define INIT_ALLOCATED_LIST_ENTRY(__list_entry, __address, __size, __dev) {    \
     __list_entry = malloc(sizeof(allocated_list_entry));                       \
     if (__list_entry == NULL) QUIT_WITH_ERROR("malloc failed");                \
     __list_entry->entry = malloc(sizeof(allocated_device_memory));             \
-    if (__list_entry->entry == NULL) QUIT_WITH_ERROR("malloc failed");         \
+    if (__list_entry->entry == NULL) {                                         \
+        free(__list_entry);                                                    \
+        __list_entry = NULL;                                                   \
+        QUIT_WITH_ERROR("malloc failed");                                      \
+    }                                                                          \
     __list_entry->entry->address=__address;                                    \
     __list_entry->entry->length=__size;                                        \
-    __list_entry->entry->dev = __dev;                                            \
+    __list_entry->entry->dev = __dev;                                          \
     __list_entry->entry->ctx = NULL;                                           \
     __list_entry->entry->ctx_id = 0;                                           \
     __list_entry->next=NULL;                                                   \
@@ -271,6 +275,21 @@ void module_library_unloaded(const void *library);
 CUresult module_kernel_first_use(const void *kernel, CUstream stream,
                                  CUresult (*call)(void *), void *arg);
 void module_context_created(CUcontext ctx, CUdevice dev);
+/* Charge (delta > 0) or refund (delta < 0) device memory that a context
+ * limit holds; context teardown refunds what is left. force charges even
+ * over quota, for memory the driver already holds and cannot give back. */
+CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
+                                     CUdevice dev, int64_t delta, int force);
+/* Make sure a context has a limit entry before its limit changes, so its
+ * charge always has an owner; -1 if it cannot be allocated. */
+int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
+/* Refund a context's whole limit charge after a change that could not be
+ * measured: its limits are then uncharged, as without limit accounting. */
+/* Bracket a context teardown, so a limit measurement that overlaps one is
+ * treated as unmeasured instead of counting the freed memory as its own. */
+void module_teardown_begin(void);
+void module_teardown_end(void);
+uint64_t module_teardown_snapshot(void);
 void module_context_destroyed(CUcontext ctx, cuuint64_t id);
 void module_primary_context(CUdevice dev, CUcontext ctx);
 void module_primary_context_released(CUdevice dev, int reset);
@@ -343,9 +362,15 @@ typedef struct vmm_map_entry vmm_map_entry;
 int vmm_map_begin(CUmemGenericAllocationHandle handle, vmm_map_entry **out);
 void vmm_map_end(vmm_map_entry *m, CUdeviceptr ptr, int mapped);
 void vmm_unmapped(CUdeviceptr ptr, size_t size);
+CUresult resolve_stream_device(CUstream stream, CUdevice *dev);
 int allocate_async_raw(CUdeviceptr *dptr, size_t size, CUstream hStream);
 int allocate_from_pool_async_raw(CUdeviceptr *dptr, size_t size, CUmemoryPool pool, CUstream hStream);
 int free_raw_async(CUdeviceptr dptr, CUstream hStream);
+typedef struct mem_pool_device_entry mem_pool_device_entry;
+mem_pool_device_entry *mem_pool_prepare_device(CUdevice dev);
+mem_pool_device_entry *mem_pool_prepare_host(void);
+void mem_pool_commit_device(mem_pool_device_entry *entry, CUmemoryPool pool);
+void mem_pool_forget(CUmemoryPool pool);
 
 // Checks memory type
 int check_memory_type(CUdeviceptr address);

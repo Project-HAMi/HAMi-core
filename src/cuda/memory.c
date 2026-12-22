@@ -6,10 +6,9 @@
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
 #include "include/memory_limit.h"
+#include "multiprocess/multiprocess_utilization_watcher.h"
 
 extern int pidfound;
-
-extern void rate_limiter(int64_t grids, int64_t blocks);
 
 int check_oom() {
 //    return 0;
@@ -529,18 +528,13 @@ CUresult cuMemAlloc_v2(CUdeviceptr* dptr, size_t bytesize) {
     return CUDA_SUCCESS;
 }
 
+/* Pinned host memory (cuMemAllocHost, cuMemHostAlloc, cuMemHostRegister)
+ * lives in host RAM and is not charged to the device memory limit, so these
+ * calls are not refused when the device is over it. */
 CUresult cuMemAllocHost_v2(void** hptr, size_t bytesize) {
     LOG_DEBUG("cuMemAllocHost_v2 hptr=%p bytesize=%ld",hptr,bytesize);
     ENSURE_RUNNING();
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemAllocHost_v2, hptr, bytesize);
-    if (res != CUDA_SUCCESS) {
-        return res;
-    }
-    if (check_oom()) {
-        CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemFreeHost, *hptr);
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    }
-    return res;
+    return CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemAllocHost_v2, hptr, bytesize);
 }
 
 CUresult cuMemAllocManaged(CUdeviceptr* dptr, size_t bytesize, unsigned int flags) {
@@ -670,16 +664,7 @@ CUresult cuMemFreeHost(void* hptr) {
 CUresult cuMemHostAlloc(void** hptr, size_t bytesize, unsigned int flags) {
     LOG_DEBUG("cuMemHostAlloc hptr=%p bytesize=%lu",hptr,bytesize);
     ENSURE_RUNNING();
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemHostAlloc, hptr, bytesize, flags);
-    if (res != CUDA_SUCCESS) {
-        return res;
-    }
-    if (check_oom()) {
-        CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemFreeHost, *hptr);
-        *hptr = NULL;
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    }
-    return res;
+    return CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemHostAlloc, hptr, bytesize, flags);
 }
 
 
@@ -689,13 +674,6 @@ CUresult cuMemHostRegister_v2(void* hptr, size_t bytesize, unsigned int flags) {
     ENSURE_RUNNING();
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemHostRegister_v2, hptr, bytesize, flags);
     LOG_DEBUG("cuMemHostRegister_v2 returned :%d(%p:%ld)",res,hptr,bytesize);
-    if (res != CUDA_SUCCESS) {
-        return res;
-    }
-    if (check_oom()) {
-        CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemHostUnregister, hptr);
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    }
     return res;
 }
 
@@ -1065,7 +1043,7 @@ CUresult cuLaunchKernel ( CUfunction f, unsigned int  gridDimX, unsigned int  gr
     pre_launch_kernel();
     if (kernel_charged(hStream)){
         rate_limiter((int64_t)gridDimX * gridDimY * gridDimZ,
-                   (int64_t)blockDimX * blockDimY * blockDimZ);
+                   (int64_t)blockDimX * blockDimY * blockDimZ, hStream);
     }
     launch_kernel_args_t args = {f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
                                  blockDimZ, sharedMemBytes, hStream, kernelParams, extra};
@@ -1083,7 +1061,7 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **ker
     pre_launch_kernel();
     if (kernel_charged(config->hStream)){
         rate_limiter((int64_t)config->gridDimX * config->gridDimY * config->gridDimZ,
-                   (int64_t)config->blockDimX * config->blockDimY * config->blockDimZ);
+                   (int64_t)config->blockDimX * config->blockDimY * config->blockDimZ, config->hStream);
     }
     launch_kernel_ex_args_t args = {config, f, kernelParams, extra};
     return module_kernel_first_use(f, config->hStream, launch_kernel_ex_native, &args);
@@ -1094,7 +1072,7 @@ CUresult cuLaunchCooperativeKernel ( CUfunction f, unsigned int  gridDimX, unsig
     pre_launch_kernel();
     if (kernel_charged(hStream)){
         rate_limiter((int64_t)gridDimX * gridDimY * gridDimZ,
-                   (int64_t)blockDimX * blockDimY * blockDimZ);
+                   (int64_t)blockDimX * blockDimY * blockDimZ, hStream);
     }
     launch_kernel_args_t args = {f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
                                  blockDimZ, sharedMemBytes, hStream, kernelParams, NULL};
@@ -1398,12 +1376,38 @@ CUresult cuMemPoolGetAccess(CUmemAccess_flags *flags, CUmemoryPool memPool, CUme
 
 CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *poolProps) {
     LOG_DEBUG("cuMemPoolCreate");
-    return CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemPoolCreate,pool,poolProps);
+    mem_pool_device_entry *entry = NULL;
+    if (pool != NULL && poolProps != NULL) {
+        if (poolProps->location.type == CU_MEM_LOCATION_TYPE_DEVICE &&
+            poolProps->location.id >= 0 &&
+            poolProps->location.id < CUDA_DEVICE_MAX_COUNT) {
+            entry = mem_pool_prepare_device(poolProps->location.id);
+            if (entry == NULL) {
+                return CUDA_ERROR_OUT_OF_MEMORY;
+            }
+#if CUDA_VERSION >= 12020
+        } else if (poolProps->location.type == CU_MEM_LOCATION_TYPE_HOST ||
+                   poolProps->location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA ||
+                   poolProps->location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT) {
+            entry = mem_pool_prepare_host();
+            if (entry == NULL) {
+                return CUDA_ERROR_OUT_OF_MEMORY;
+            }
+#endif
+        }
+    }
+    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolCreate, pool, poolProps);
+    mem_pool_commit_device(entry, (res == CUDA_SUCCESS && pool != NULL) ? *pool : NULL);
+    return res;
 }
 
 CUresult cuMemPoolDestroy(CUmemoryPool pool) {
     LOG_DEBUG("cuMemPoolDestroy");
-    return CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemPoolDestroy,pool);
+    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolDestroy, pool);
+    if (res == CUDA_SUCCESS) {
+        mem_pool_forget(pool);
+    }
+    return res;
 }
 
 CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize, CUmemoryPool pool, CUstream hStream) {

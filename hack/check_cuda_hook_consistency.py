@@ -27,6 +27,9 @@ OPTIONAL_WRAPPER_SYMBOLS.add("cuGraphMemFreeNodeGetParams")
 # Only called internally to read conditional bodies (driver 13.2+).
 OPTIONAL_DLSYM_SYMBOLS.add("cuGraphNodeGetParams")
 OPTIONAL_WRAPPER_SYMBOLS.add("cuGraphNodeGetParams")
+# Only called internally to identify CUDA 13+ managed/host memory pools.
+OPTIONAL_DLSYM_SYMBOLS.update({"cuMemGetDefaultMemPool", "cuMemGetMemPool"})
+OPTIONAL_WRAPPER_SYMBOLS.update({"cuMemGetDefaultMemPool", "cuMemGetMemPool"})
 
 
 

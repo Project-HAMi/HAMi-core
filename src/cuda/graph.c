@@ -5,10 +5,10 @@
 
 #include "include/libcuda_hook.h"
 #include "include/memory_limit.h"
+#include "multiprocess/multiprocess_utilization_watcher.h"
 #include "allocator/allocator.h"
 
 extern int pidfound;
-extern void rate_limiter(int64_t grids, int64_t blocks);
 
 static void conditional_forget(CUgraph graph, CUgraphNode node);
 
@@ -735,13 +735,13 @@ static CUresult submit_graph(cuda_sym_t submit, CUgraphExec exec, CUstream strea
     graph_exec_state *state;
     CUstream accounting_stream = per_thread && stream == NULL ? CU_STREAM_PER_THREAD : stream;
     if (!upload) {
-        /* Same admission as cuLaunchKernel, charged for the whole graph at once. rate_limiter
-         * uses the current device, so a graph on several devices is charged to that one only. */
+        /* Charge the whole graph to the launch stream's device, even for
+         * graphs with nodes on several devices. */
         ENSURE_RUNNING();
         pre_launch_kernel();
         if (pidfound == 1) {
             int64_t threads = launch_cost_get(exec);
-            if (threads > 0) rate_limiter(threads, 1);
+            if (threads > 0) rate_limiter(threads, 1, accounting_stream);
         }
     }
     module_graph_enter();

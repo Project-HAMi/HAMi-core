@@ -66,6 +66,11 @@ static void leave_ctx_memory_op_cleanup(void *unused) {
     memory_op_leave();
 }
 
+/* arg is NULL, or points to a flag that says whether the teardown began. */
+static void end_teardown_cleanup(void *arg) {
+    if (arg == NULL || *(int *)arg) module_teardown_end();
+}
+
 /* A context from cuCtxCreate holds device memory like the primary context,
  * so it is charged context_size until the driver frees it: on cuCtxDestroy,
  * or on the cuCtxDetach that drops its last reference. */
@@ -148,9 +153,12 @@ static void charge_unsized_created_contexts(void) {
     pthread_mutex_unlock(&created_context_mutex);
 }
 
-/* With eager loading, a new context receives every library already loaded,
- * so no library load may run between reserving its records and charging
- * them (module_context_reserve). */
+/* With eager loading a library load places the library in every live
+ * context and splits its charge among them, so contexts are created and
+ * destroyed only between loads: a new context's reserved records then match
+ * the libraries it receives (module_context_reserve), and a load never
+ * measures a context that was dropped from its split. Taken before any
+ * other context lock. */
 static int lock_module_loads(void) {
     if (!module_eager_loading()) return 0;
     module_load_lock();
@@ -402,10 +410,20 @@ CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
         lease_fd = driver_admission_acquire(HOSTPID_DRIVER_ADMISSION_RELEASE);
     }
     pthread_cleanup_push(driver_admission_cleanup, &lease_fd);
+    int loads_locked = lock_module_loads();
+    pthread_cleanup_push(unlock_module_loads_cleanup, &loads_locked);
     lock_primary_context(dev, &locks);
     pthread_cleanup_push(unlock_primary_context, &locks);
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    // Retains and releases through this hook change the count under the
+    // device lock, so a count above one here means another reference stays
+    // and the driver frees nothing. Only a release that may free the context
+    // is marked as a teardown, which makes limit changes that overlap it go
+    // unmeasured.
+    int tearing_down = primary_context_release_is_final(dev);
+    if (tearing_down) module_teardown_begin();
+    pthread_cleanup_push(end_teardown_cleanup, &tearing_down);
     graph_primary_context_prepare_release(dev);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuDevicePrimaryCtxRelease_v2,dev);
     driver_admission_release(&lease_fd);
@@ -433,6 +451,8 @@ CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
     return res;
 }
 
@@ -453,10 +473,14 @@ static CUresult reset_primary_context(CUdevice dev, primary_reset_fn legacy) {
         lease_fd = driver_admission_acquire(HOSTPID_DRIVER_ADMISSION_RELEASE);
     }
     pthread_cleanup_push(driver_admission_cleanup, &lease_fd);
+    int loads_locked = lock_module_loads();
+    pthread_cleanup_push(unlock_module_loads_cleanup, &loads_locked);
     lock_primary_context(dev, &locks);
     pthread_cleanup_push(unlock_primary_context, &locks);
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    module_teardown_begin();
+    pthread_cleanup_push(end_teardown_cleanup, NULL);
     graph_primary_context_prepare_release(dev);
     if (legacy != NULL) {
         res = legacy(dev);
@@ -472,6 +496,8 @@ static CUresult reset_primary_context(CUdevice dev, primary_reset_fn legacy) {
         array_primary_context_released(dev, 1);
         chunk_primary_context_released(dev, 1);
     }
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
@@ -604,8 +630,12 @@ CUresult cuGreenCtxDestroy(CUgreenCtx green) {
     CUresult res;
     CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxFromGreenCtx, &ctx, green);
     cuuint64_t id = graph_context_id(ctx);
+    int loads_locked = lock_module_loads();
+    pthread_cleanup_push(unlock_module_loads_cleanup, &loads_locked);
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    module_teardown_begin();
+    pthread_cleanup_push(end_teardown_cleanup, NULL);
     graph_context_prepare_destroy(ctx, id);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGreenCtxDestroy, green);
     if (res == CUDA_SUCCESS && ctx != NULL) {
@@ -613,6 +643,8 @@ CUresult cuGreenCtxDestroy(CUgreenCtx green) {
         module_context_destroyed(ctx, id);
         array_context_destroyed(ctx, id);
     }
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     return res;
 }
@@ -661,13 +693,17 @@ CUresult cuCtxCreate_v4(CUcontext* pctx, CUctxCreateParams* ctxCreateParams, uns
 
 /** Destroy a context and retire graph charges for its recorded generation. */
 CUresult cuCtxDestroy_v2 ( CUcontext ctx ){
-    pthread_mutex_t *legacy = legacy_context_lock();
     CUresult res;
+    int loads_locked = lock_module_loads();
+    pthread_cleanup_push(unlock_module_loads_cleanup, &loads_locked);
+    pthread_mutex_t *legacy = legacy_context_lock();
     pthread_cleanup_push(unlock_legacy_context_cleanup, legacy);
     cuuint64_t id = graph_context_id(ctx);
     LOG_DEBUG("into cuCtxDestroy_v2 ctx=%p",ctx);
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
+    module_teardown_begin();
+    pthread_cleanup_push(end_teardown_cleanup, NULL);
     graph_context_prepare_destroy(ctx, id);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxDestroy_v2, ctx);
     if (res == CUDA_SUCCESS) {
@@ -677,6 +713,8 @@ CUresult cuCtxDestroy_v2 ( CUcontext ctx ){
         chunk_context_destroyed(ctx, id);
         uncharge_created_context(ctx, id);
     }
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     return res;
@@ -748,11 +786,6 @@ CUresult cuCtxSetCurrent ( CUcontext ctx ){
     return res;
 }
 
-CUresult cuCtxSetLimit ( CUlimit limit, size_t value ){
-    LOG_DEBUG("cuCtxSetLimit");
-    return CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxSetLimit,limit,value);
-}
-
 CUresult cuCtxSetSharedMemConfig ( CUsharedconfig config ){
     LOG_DEBUG("cuCtxSetSharedMemConfig");
     return CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxSetSharedMemConfig,config);
@@ -790,8 +823,10 @@ CUresult cuCtxAttach(CUcontext *pctx, unsigned int flags) {
 /** Detach from a context. Dropping the last reference destroys it like
  * cuCtxDestroy, so the same cleanup runs and its charge is refunded. */
 CUresult cuCtxDetach(CUcontext ctx) {
-    pthread_mutex_t *legacy = legacy_context_lock();
     CUresult res;
+    int loads_locked = lock_module_loads();
+    pthread_cleanup_push(unlock_module_loads_cleanup, &loads_locked);
+    pthread_mutex_t *legacy = legacy_context_lock();
     pthread_cleanup_push(unlock_legacy_context_cleanup, legacy);
     cuuint64_t id = graph_context_id(ctx);
     LOG_DEBUG("into cuCtxDetach ctx=%p", ctx);
@@ -813,6 +848,7 @@ CUresult cuCtxDetach(CUcontext ctx) {
             created_context_add_ref(ctx, id, -1);
         }
     }
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);

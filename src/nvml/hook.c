@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include <dlfcn.h>
 #include "include/libnvml_hook.h"
+#include "include/real_dlsym.h"
 #include "include/nvml-subset.h"
 #include "include/utils.h"
 #include "multiprocess/multiprocess_memory_limit.h"
@@ -265,6 +266,7 @@ pthread_once_t init_virtual_map_post_flag = PTHREAD_ONCE_INIT;
 typedef void* (*fp_dlsym)(void*, const char*);
 extern fp_dlsym real_dlsym;
 extern int cuda_to_nvml_map_array[CUDA_DEVICE_MAX_COUNT];
+void reset_cuda_to_nvml_map_for_nvml(void);   /* src/utils.c */
 
 nvmlReturn_t nvmlDeviceGetIndex(nvmlDevice_t device, unsigned int *index) {
     return NVML_OVERRIDE_CALL(nvml_library_entry, nvmlDeviceGetIndex, device, index);
@@ -276,17 +278,10 @@ void load_nvml_libraries() {
     char driver_filename[FILENAME_MAX];
 
     if (real_dlsym == NULL) {
-        real_dlsym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+        real_dlsym = hami_find_real_dlsym();
         if (real_dlsym == NULL) {
-            void *libc_handle = dlopen("libc.so.6", RTLD_LAZY);
-            if (libc_handle) {
-                real_dlsym = dlsym(libc_handle, "dlsym");
-                dlclose(libc_handle);
-            }
-            if (real_dlsym == NULL) {
-                LOG_ERROR("real dlsym not found");
-                return;
-            }
+            LOG_ERROR("real dlsym not found");
+            return;
         }
     }
     snprintf(driver_filename, FILENAME_MAX - 1, "%s", "libnvidia-ml.so.1");
@@ -314,9 +309,9 @@ void load_nvml_libraries() {
 void nvml_preInit() {
     ensure_initialized();
     load_nvml_libraries();
-    for (int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
-        cuda_to_nvml_map_array[i] = i;
-    }   
+    /* Identity until CUDA builds the map from CUDA_VISIBLE_DEVICES; a map
+     * CUDA already built is left alone. */
+    reset_cuda_to_nvml_map_for_nvml();
 }
 
 void nvml_postInit() {

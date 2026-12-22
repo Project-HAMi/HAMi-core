@@ -57,6 +57,16 @@ uint64_t hami_core_get_memory_limit(int dev);
  * failed. */
 int hami_core_nvml_to_cuda(unsigned int nvml_index);
 
+/* Maps a raw 16-byte GPU UUID (as Vulkan's VkPhysicalDeviceIDProperties
+ * deviceUUID reports it) to this process's CUDA ordinal, through HAMi-core's
+ * NVML device table. Returns -1 when no device matches or it is hidden from
+ * CUDA, and -2 when the answer is not known yet. */
+int hami_core_cuda_index_for_uuid(const uint8_t uuid[16]);
+
+/* Number of NVML devices HAMi-core sees, or -2 when not known yet. The
+ * Vulkan layer uses it for its single-GPU zero-UUID fallback. */
+int hami_core_device_count(void);
+
 #ifdef __cplusplus
 }
 #endif
