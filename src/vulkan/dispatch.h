@@ -29,6 +29,9 @@ typedef struct hami_instance_dispatch {
 
 typedef struct hami_device_dispatch {
     VkDevice handle;
+    /* hami_dispatch_key(handle), read at registration: a device the next
+     * layer has already destroyed must not be read to match a queue. */
+    void *key;
     VkPhysicalDevice physical;
     /* The physical devices the logical device spans: just `physical`, or the
      * members of VkDeviceGroupDeviceCreateInfo. Allocations are charged on

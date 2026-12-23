@@ -96,6 +96,8 @@ static void *dev_b[1] = {(void *)0xb0}, *queue_b[1] = {(void *)0xb0};
 static void *dev_c[1] = {(void *)0xc0}, *queue_c[1] = {(void *)0xc0};
 static void *dev_d[1] = {(void *)0xd0}, *queue_d[1] = {(void *)0xd0};
 static void *dev_e[1] = {(void *)0xe0}, *queue_e[1] = {(void *)0xe0};
+static void *dev_f[1] = {(void *)0xf1}, *queue_f[1] = {(void *)0xf1};
+static void *dev_g[1] = {(void *)0xf2};
 static void *queue_unknown[1] = {(void *)0xf0};
 
 static void reset(uint32_t delay_us) {
@@ -122,6 +124,8 @@ int main(void) {
     add_device(dev_c, NULL, 0);
     add_device(dev_d, "vkQueueSubmit2", -1);
     add_device(dev_e, "vkQueueSubmit2KHR", 0);
+    add_device(dev_f, "vkQueueSubmit2", 3);
+    add_device(dev_g, "vkQueueSubmit2", 4);
 
     VkSubmitInfo info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
     VkSubmitInfo2 info2 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
@@ -170,6 +174,13 @@ int main(void) {
     hami_vkQueueSubmit((VkQueue)queue_a, 0, NULL, fence);
     CHECK(g_delay_calls == 0 && g_next_calls == 1 && g_sleeps == 0,
           "a submit with no work, only a fence, is not delayed");
+
+    /* vkDestroyDevice frees the device in the next layer before the layer
+     * unregisters it; its memory may hold anything by then. */
+    dev_g[0] = queue_f[0];
+    reset(0);
+    hami_vkQueueSubmit((VkQueue)queue_f, 1, &info, fence);
+    CHECK(g_delay_dev == 3, "a queue is matched without reading another device's handle");
 
     reset(0);
     CHECK(hami_vkQueueSubmit((VkQueue)queue_unknown, 1, &info, fence) == VK_ERROR_DEVICE_LOST &&

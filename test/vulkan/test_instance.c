@@ -76,7 +76,8 @@ static int churn_table;
 static fake_handle_t inst_churn = {&churn_table};
 static int fork_table;
 static fake_handle_t inst_fork = {&fork_table};
-#define DEV_CHURN ((VkDevice)0x4321)
+static fake_handle_t dev_churn = {&churn_table};
+#define DEV_CHURN ((VkDevice)&dev_churn)
 
 static atomic_int g_churn_stop = 0;
 static atomic_int g_churn_cycles = 0;

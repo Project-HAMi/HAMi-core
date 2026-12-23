@@ -150,6 +150,7 @@ hami_device_dispatch_t *hami_device_register(VkDevice dev, VkPhysicalDevice phys
     hami_device_dispatch_t *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
     d->handle = dev;
+    d->key = hami_dispatch_key(dev);
     d->physical = phys;
     d->group_count = 1;
     d->group[0] = phys;
@@ -195,7 +196,7 @@ int hami_device_snapshot_for_queue(VkQueue queue, hami_device_dispatch_t *out) {
     if (!key) return -1;
     dispatch_lock();
     for (hami_device_dispatch_t *p = g_dev_head; p; p = p->next) {
-        if (hami_dispatch_key(p->handle) == key) {
+        if (p->key == key) {
             *out = *p;
             out->next = NULL;
             found = 0;
