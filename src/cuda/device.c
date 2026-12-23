@@ -13,6 +13,9 @@ CUresult CUDAAPI cuDeviceGetAttribute ( int* pi, CUdevice_attribute attrib, CUde
 
 CUresult cuDeviceGet(CUdevice *device,int ordinal){
     LOG_DEBUG("into cuDeviceGet ordinal=%d\n",ordinal);
+    /* Without libcuda (no-CUDA mode) there is no entry to call. */
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGet) == NULL)
+        return CUDA_ERROR_NOT_INITIALIZED;
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuDeviceGet,device,ordinal);
     return res;
 }
