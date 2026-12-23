@@ -132,7 +132,9 @@ static void format_cuda_uuid(const CUuuid *u, char out[48]) {
  * the first invalid entry, as CUDA does), or NVML order when unset. An empty
  * value hides every device, as it does for CUDA. UUID and MIG entries are not
  * resolved without the driver: the device stays untracked (-1), as it was
- * before this path existed, instead of having its allocations refused. */
+ * before this path existed, instead of having its allocations refused.
+ * HAMi-core keeps slots for CUDA_DEVICE_MAX_COUNT devices, so an index past
+ * them also ends the list, as it does for cuda_to_nvml_map(). */
 static int nocuda_nvml_to_cuda(unsigned int nvml_index) {
     unsigned int nvml_count = 0;
     if (nvmlDeviceGetCount_v2(&nvml_count) != NVML_SUCCESS) return -2;
@@ -144,7 +146,7 @@ static int nocuda_nvml_to_cuda(unsigned int nvml_index) {
         char *end;
         long v = strtol(p, &end, 10);
         if (end == p || (*end != ',' && *end != '\0') ||
-            v < 0 || (unsigned long)v >= nvml_count) {
+            v < 0 || (unsigned long)v >= nvml_count || v >= CUDA_DEVICE_MAX_COUNT) {
             break;
         }
         if ((unsigned int)v == nvml_index) return cuda;
