@@ -372,8 +372,40 @@ static int new_allocated_list_entry(allocated_list_entry **out,
 static CUcontext chunk_primary_ctx[CUDA_DEVICE_MAX_COUNT];
 static cuuint64_t chunk_primary_ctx_id[CUDA_DEVICE_MAX_COUNT];
 
+/* Green contexts run in their device's primary context. Memory allocated in
+ * one stays until that primary context is torn down, not until the green
+ * context is destroyed, so it is owned by the primary context. */
+typedef struct chunk_green_context {
+    CUcontext ctx;
+    cuuint64_t id;
+    CUdevice dev;
+    struct chunk_green_context *next;
+} chunk_green_context_t;
+static chunk_green_context_t *chunk_green_contexts;
+static pthread_mutex_t chunk_green_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* The device of a live green context, or -1 for any other context. */
+static CUdevice chunk_green_device(CUcontext ctx, cuuint64_t id) {
+    CUdevice dev = -1;
+
+    if (__atomic_load_n(&chunk_green_contexts, __ATOMIC_ACQUIRE) == NULL) {
+        return -1;
+    }
+    pthread_mutex_lock(&chunk_green_mutex);
+    for (chunk_green_context_t *g = chunk_green_contexts; g != NULL; g = g->next) {
+        if (g->ctx == ctx && g->id == id) {
+            dev = g->dev;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&chunk_green_mutex);
+    return dev;
+}
+
 /* The current context and its generation, read before taking mutex. */
 static void current_chunk_owner(CUcontext *ctx, cuuint64_t *id) {
+    CUdevice green_dev;
+
     *ctx = NULL;
     *id = 0;
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetCurrent) == NULL ||
@@ -383,6 +415,50 @@ static void current_chunk_owner(CUcontext *ctx, cuuint64_t *id) {
         return;
     }
     *id = graph_context_id(*ctx);
+    green_dev = chunk_green_device(*ctx, *id);
+    if (green_dev >= 0 && green_dev < CUDA_DEVICE_MAX_COUNT) {
+        pthread_mutex_lock(&mutex);
+        *ctx = chunk_primary_ctx[green_dev];
+        *id = chunk_primary_ctx_id[green_dev];
+        pthread_mutex_unlock(&mutex);
+    }
+}
+
+/* Records a new green context. Returns -1 if it cannot be recorded. */
+int chunk_green_context(CUcontext ctx, cuuint64_t id, CUdevice dev) {
+    chunk_green_context_t *g;
+
+    if (ctx == NULL || dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        return -1;
+    }
+    g = malloc(sizeof(*g));
+    if (g == NULL) {
+        return -1;
+    }
+    g->ctx = ctx;
+    g->id = id;
+    g->dev = dev;
+    pthread_mutex_lock(&chunk_green_mutex);
+    g->next = chunk_green_contexts;
+    __atomic_store_n(&chunk_green_contexts, g, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&chunk_green_mutex);
+    return 0;
+}
+
+/* Forgets a destroyed green context, so a reused handle is not mapped. */
+void chunk_green_context_destroyed(CUcontext ctx, cuuint64_t id) {
+    chunk_green_context_t **link, *gone = NULL;
+
+    pthread_mutex_lock(&chunk_green_mutex);
+    for (link = &chunk_green_contexts; *link != NULL; link = &(*link)->next) {
+        if ((*link)->ctx == ctx && (*link)->id == id) {
+            gone = *link;
+            __atomic_store_n(link, gone->next, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&chunk_green_mutex);
+    free(gone);
 }
 
 int add_chunk(CUdeviceptr *address, size_t size) {

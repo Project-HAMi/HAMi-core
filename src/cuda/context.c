@@ -374,8 +374,8 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
         size_primary_context_lazily(dev);
         charge_unsized_created_contexts();
     }
-    /* A retain refused before the driver ran created no context to charge. */
-    if (!reserve_failed) {
+    /* Only a retain that succeeded holds a context to charge. */
+    if (res == CUDA_SUCCESS && dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT) {
         if (ctx_activate[dev] == 0) {
             add_gpu_device_memory_usage(getpid(),dev,context_size,0); 
         }
@@ -618,10 +618,134 @@ CUresult cuCtxCreate_v3 ( CUcontext* pctx, CUexecAffinityParam* paramsArray, int
 
 
 #if CUDA_VERSION >= 12040
+/* A green context holds a reference on its device's primary context, and
+ * the memory allocated in it lives until that primary context is torn down.
+ * The driver takes the reference internally, where the primary-context
+ * hooks never see it. So each green context also holds one taken through
+ * cuDevicePrimaryCtxRetain: the primary context it brings up is charged,
+ * and the release when the green context is destroyed refunds that context
+ * and its memory once the context really goes away. */
+typedef struct green_context {
+    CUgreenCtx green;
+    CUdevice dev;
+    CUcontext ctx;
+    cuuint64_t id;
+    struct green_context *next;
+} green_context_t;
+static green_context_t *green_contexts;
+static pthread_mutex_t green_context_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Unlinks a green context's record. NULL if this hook did not create it. */
+static green_context_t *take_green_context(CUgreenCtx green) {
+    green_context_t **link, *entry = NULL;
+
+    pthread_mutex_lock(&green_context_mutex);
+    for (link = &green_contexts; *link != NULL; link = &(*link)->next) {
+        if ((*link)->green == green) {
+            entry = *link;
+            *link = entry->next;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&green_context_mutex);
+    return entry;
+}
+
+static void put_green_context(green_context_t *entry) {
+    pthread_mutex_lock(&green_context_mutex);
+    entry->next = green_contexts;
+    green_contexts = entry;
+    pthread_mutex_unlock(&green_context_mutex);
+}
+
+static void free_green_entry_cleanup(void *arg) {
+    green_context_t **entry = arg;
+    free(*entry);
+    *entry = NULL;
+}
+
+/* Drops a green context's primary reference. Once the green handle is gone
+ * nothing else could release it, and it would keep the primary context and
+ * its charges alive, so cancellation waits until the driver has released it. */
+static void release_green_primary(CUdevice dev) {
+    allocator_no_cancel_enter();
+    CUresult res = cuDevicePrimaryCtxRelease_v2(dev);
+    allocator_no_cancel_leave();
+    if (res != CUDA_SUCCESS) {
+        LOG_WARN("cuGreenCtx: releasing the primary context of device %d failed: %d", dev, res);
+    }
+}
+
+typedef struct {
+    green_context_t *entry;
+    int destroyed;
+} green_destroy_t;
+
+/* Ends a green destroy, also when it is cancelled. A destroyed green context
+ * drops its primary reference; the last one tears the primary context down
+ * and refunds it and its memory. A green context the driver did not destroy
+ * gets its record back. */
+static void finish_green_destroy(void *arg) {
+    green_destroy_t *pending = arg;
+    green_context_t *entry = pending->entry;
+
+    if (entry == NULL) return;
+    pending->entry = NULL;
+    if (!pending->destroyed) {
+        put_green_context(entry);
+        return;
+    }
+    chunk_green_context_destroyed(entry->ctx, entry->id);
+    release_green_primary(entry->dev);
+    free(entry);
+}
+
+/** Create a green context that holds a charged primary-context reference. */
 CUresult cuGreenCtxCreate(CUgreenCtx *phCtx, CUdevResourceDesc desc, CUdevice dev, unsigned int flags) {
     LOG_DEBUG("into cuGreenCtxCreate dev=%d flags=%u", dev, flags);
     ensure_hostpid();
-    return CUDA_OVERRIDE_CALL(cuda_library_entry, cuGreenCtxCreate, phCtx, desc, dev, flags);
+    /* No primary context to account for: the driver rejects the ordinal. */
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuGreenCtxCreate, phCtx, desc, dev, flags);
+    }
+    green_context_t *entry = malloc(sizeof(*entry));
+    /* Without a record the primary reference could never be released. */
+    if (entry == NULL) return CUDA_ERROR_OUT_OF_MEMORY;
+    CUcontext primary;
+    CUresult res;
+    pthread_cleanup_push(free_green_entry_cleanup, &entry);
+    res = cuDevicePrimaryCtxRetain(&primary, dev);
+    if (res == CUDA_SUCCESS) {
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGreenCtxCreate, phCtx, desc, dev, flags);
+        if (res != CUDA_SUCCESS) {
+            release_green_primary(dev);
+        }
+    }
+    if (res == CUDA_SUCCESS) {
+        entry->green = *phCtx;
+        entry->dev = dev;
+        entry->ctx = NULL;
+        entry->id = 0;
+        if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxFromGreenCtx, &entry->ctx, *phCtx) != CUDA_SUCCESS ||
+            entry->ctx == NULL) {
+            entry->ctx = NULL;
+        } else {
+            entry->id = graph_context_id(entry->ctx);
+        }
+        /* Memory allocated in a green context nobody can map to its primary
+         * context would never be refunded by the teardown, so refuse it. */
+        if (entry->ctx == NULL || chunk_green_context(entry->ctx, entry->id, dev) != 0) {
+            CUDA_OVERRIDE_CALL(cuda_library_entry, cuGreenCtxDestroy, *phCtx);
+            release_green_primary(dev);
+            *phCtx = NULL;
+            res = CUDA_ERROR_OUT_OF_MEMORY;
+        } else {
+            put_green_context(entry);
+            entry = NULL;
+        }
+    }
+    pthread_cleanup_pop(1);
+    return res;
 }
 
 /** Retire completion tracking after a green context is destroyed. */
@@ -630,6 +754,10 @@ CUresult cuGreenCtxDestroy(CUgreenCtx green) {
     CUresult res;
     CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxFromGreenCtx, &ctx, green);
     cuuint64_t id = graph_context_id(ctx);
+    /* The record leaves the registry before the driver frees the handle, so
+     * a create that gets the same handle back cannot have its record taken. */
+    green_destroy_t pending = {take_green_context(green), 0};
+    pthread_cleanup_push(finish_green_destroy, &pending);
     int loads_locked = lock_module_loads();
     pthread_cleanup_push(unlock_module_loads_cleanup, &loads_locked);
     memory_op_enter();
@@ -638,11 +766,13 @@ CUresult cuGreenCtxDestroy(CUgreenCtx green) {
     pthread_cleanup_push(end_teardown_cleanup, NULL);
     graph_context_prepare_destroy(ctx, id);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGreenCtxDestroy, green);
+    pending.destroyed = res == CUDA_SUCCESS;
     if (res == CUDA_SUCCESS && ctx != NULL) {
         graph_context_destroyed(ctx, id);
         module_context_destroyed(ctx, id);
         array_context_destroyed(ctx, id);
     }
+    pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);

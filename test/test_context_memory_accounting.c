@@ -14,6 +14,7 @@
 #define MIB (1024ULL * 1024)
 
 void allocator_init(void);
+int add_chunk(CUdeviceptr *address, size_t size);
 
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
 
@@ -198,6 +199,34 @@ static void test_reused_address_refunds_its_own_size(void) {
     EXPECT(charged == 0);
 }
 
+/* Memory allocated in a green context belongs to its device's primary
+ * context: destroying the green context keeps it, the primary context's
+ * final release refunds it. */
+static void test_green_context_memory(void) {
+    CUdeviceptr live;
+    use_context(0x80, 9);
+    chunk_primary_context(0, (CUcontext)0x80);
+    EXPECT(chunk_green_context((CUcontext)0x81, 10, 0) == 0);
+    use_context(0x81, 10);
+    alloc(32 * MIB);
+    live = alloc(8 * MIB);
+    EXPECT(charged == 40 * MIB);
+    chunk_context_destroyed((CUcontext)0x81, 10);
+    chunk_green_context_destroyed((CUcontext)0x81, 10);
+    EXPECT(charged == 40 * MIB);
+    EXPECT(free_raw(live) == CUDA_SUCCESS);
+    EXPECT(charged == 32 * MIB);
+    chunk_primary_context_released(0, 0);
+    EXPECT(charged == 0);
+    EXPECT(device_overallocated->length == 0);
+
+    /* Once forgotten, a reused handle is an ordinary context again. */
+    use_context(0x81, 10);
+    alloc(4 * MIB);
+    chunk_context_destroyed((CUcontext)0x81, 10);
+    EXPECT(charged == 0);
+}
+
 int main(void) {
     log_utils_init();
     allocator_init();
@@ -209,6 +238,7 @@ int main(void) {
     test_only_context_owned_chunks();
     test_primary_reset_and_release();
     test_reused_address_refunds_its_own_size();
+    test_green_context_memory();
 
     if (failures != 0) {
         return 1;
