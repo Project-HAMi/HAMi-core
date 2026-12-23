@@ -734,7 +734,7 @@ set_tests_properties(nvml_map_restore_retry nvml_map_restore_populated
 
 # Without libcuda.so.1 (a graphics-only container) HAMi-core initializes and
 # maps devices through NVML alone and never calls the CUDA driver.
-foreach(NOCUDA_MODE init reorder identity stop uuid)
+foreach(NOCUDA_MODE init reorder identity stop uuid empty)
     add_test(NAME core_nocuda_${NOCUDA_MODE} COMMAND test_core_nocuda ${NOCUDA_MODE})
     set_tests_properties(core_nocuda_${NOCUDA_MODE} PROPERTIES
         TIMEOUT 10

@@ -129,15 +129,18 @@ static void format_cuda_uuid(const CUuuid *u, char out[48]) {
 }
 
 /* CUDA ordinal without the driver: CUDA_VISIBLE_DEVICES order (stopping at
- * the first invalid entry), or NVML order when unset. UUID entries give -2. */
+ * the first invalid entry, as CUDA does), or NVML order when unset. An empty
+ * value hides every device, as it does for CUDA. UUID and MIG entries are not
+ * resolved without the driver: the device stays untracked (-1), as it was
+ * before this path existed, instead of having its allocations refused. */
 static int nocuda_nvml_to_cuda(unsigned int nvml_index) {
     unsigned int nvml_count = 0;
     if (nvmlDeviceGetCount_v2(&nvml_count) != NVML_SUCCESS) return -2;
     if (nvml_index >= nvml_count) return -1;
     const char *p = getenv("CUDA_VISIBLE_DEVICES");
-    if (p == NULL || *p == '\0') return (int)nvml_index;
+    if (p == NULL) return (int)nvml_index;
     for (int cuda = 0; *p != '\0' && cuda < CUDA_DEVICE_MAX_COUNT; cuda++) {
-        if (strncmp(p, "GPU-", 4) == 0 || strncmp(p, "MIG-", 4) == 0) return -2;
+        if (strncmp(p, "GPU-", 4) == 0 || strncmp(p, "MIG-", 4) == 0) return -1;
         char *end;
         long v = strtol(p, &end, 10);
         if (end == p || (*end != ',' && *end != '\0') ||
