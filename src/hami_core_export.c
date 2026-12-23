@@ -139,7 +139,13 @@ static void vk_probe_after_fork_child(void) {
     g_vk_postinit_locked = 0;
 }
 
+/* NVML lists host PIDs: our own PID is one only in the initial PID namespace. */
 static int own_pid_listed(const nvmlProcessInfo_v1_t *list, unsigned int n) {
+    char ns[32];
+    ssize_t len = readlink("/proc/self/ns/pid", ns, sizeof(ns) - 1);
+    if (len <= 0) return 0;
+    ns[len] = '\0';
+    if (strcmp(ns, "pid:[4026531836]") != 0) return 0;  /* PROC_PID_INIT_INO */
     for (unsigned int i = 0; i < n; i++) {
         if (list[i].pid == (unsigned int)getpid()) return 1;
     }

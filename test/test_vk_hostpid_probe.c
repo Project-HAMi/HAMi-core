@@ -72,6 +72,13 @@ int set_host_pid(int hostpid) {
 }
 static int g_watcher_starts;
 void init_utilization_watcher(void) { g_watcher_starts++; }
+static const char *g_pid_ns;
+ssize_t readlink(const char *path, char *buf, size_t size) {
+    size_t n = strlen(g_pid_ns);
+    if (strcmp(path, "/proc/self/ns/pid") != 0 || n > size) return -1;
+    memcpy(buf, g_pid_ns, n);
+    return (ssize_t)n;
+}
 uint32_t vk_submit_delay_us(int device_id) { return (uint32_t)device_id; }
 
 static int failures;
@@ -91,6 +98,7 @@ static void reset(void) {
     g_lock_result = 1;
     g_host_pid = g_set_calls = g_watcher_starts = 0;
     g_uuid_asked[0] = 0;
+    g_pid_ns = "pid:[4026531836]";
 }
 
 static void probe(int dev, int created) {
@@ -145,6 +153,17 @@ int main(void) {
     g_after[1] = 4242;
     probe(0, 1);
     check(g_host_pid == (int)self && g_set_calls == 1, "our own PID wins over a process that starts meanwhile");
+
+    /* In a PID namespace our PID can match an unrelated host process. */
+    reset();
+    g_pid_ns = "pid:[4026532123]";
+    g_n_before = 1;
+    g_before[0] = self;
+    g_n_after = 2;
+    g_after[0] = self;
+    g_after[1] = 4242;
+    probe(0, 1);
+    check(g_host_pid == 4242, "in a PID namespace our own PID is not taken from NVML");
 
     reset();
     g_n_after = 2;
@@ -205,6 +224,13 @@ int main(void) {
     g_before[0] = 4242;
     hami_core_vk_device_resolved(0);
     check(g_set_calls == 0 && pidfound == 0, "a device resolved late takes no other PID");
+
+    reset();
+    g_pid_ns = "pid:[4026532123]";
+    g_n_before = 1;
+    g_before[0] = self;
+    hami_core_vk_device_resolved(0);
+    check(g_set_calls == 0 && pidfound == 0, "a device resolved late in a PID namespace takes no PID");
 
     reset();
     pidfound = 1;
