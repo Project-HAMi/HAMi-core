@@ -432,7 +432,8 @@ void init_utilization_watcher() {
     unsigned int device_count;
     static pthread_once_t atfork_once = PTHREAD_ONCE_INIT;
     pthread_once(&atfork_once, watcher_register_atfork);
-    if (__atomic_exchange_n(&watcher_started, 1, __ATOMIC_ACQ_REL)) {
+    if (__atomic_load_n(&watcher_started, __ATOMIC_ACQUIRE) ||
+        __atomic_exchange_n(&watcher_started, 1, __ATOMIC_ACQ_REL)) {
         return;
     }
     if (nvmlDeviceGetCount(&device_count) != NVML_SUCCESS) {

@@ -250,6 +250,7 @@ HAMI_EXPORT void hami_core_vk_device_resolved(int dev) {
 }
 
 HAMI_EXPORT uint32_t hami_core_vk_submit_delay_us(int dev) {
+    init_utilization_watcher();  /* retries a failed start; returns at once when running */
     return vk_submit_delay_us(dev);
 }
 

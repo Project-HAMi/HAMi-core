@@ -74,6 +74,7 @@ int set_host_pid(int hostpid) {
 }
 static int g_watcher_starts;
 void init_utilization_watcher(void) { g_watcher_starts++; }
+uint32_t vk_submit_delay_us(int device_id) { return (uint32_t)device_id; }
 
 static int failures;
 
@@ -211,6 +212,10 @@ int main(void) {
     pidfound = 1;
     hami_core_vk_device_resolved(0);
     check(g_queries == 0 && g_watcher_starts == 1, "a known host PID is kept for a device resolved late");
+
+    reset();
+    check(hami_core_vk_submit_delay_us(3) == 3 && g_watcher_starts == 1,
+          "a submit asks for the watcher, so a failed start is retried");
 
     /* A second probe waits until the first one ends. */
     reset();
