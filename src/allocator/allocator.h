@@ -17,6 +17,7 @@ struct allocated_device_memory_struct{
      * teardown does not free it (VMM handles, stream-ordered memory). */
     CUcontext ctx;
     cuuint64_t ctx_id;
+    CUmemoryPool pool;
 };
 typedef struct allocated_device_memory_struct allocated_device_memory;
 
@@ -189,6 +190,7 @@ extern pthread_mutex_t mutex;
     __list_entry->entry->dev = __dev;                                          \
     __list_entry->entry->ctx = NULL;                                           \
     __list_entry->entry->ctx_id = 0;                                           \
+    __list_entry->entry->pool = NULL;                                          \
     __list_entry->next=NULL;                                                   \
     __list_entry->prev=NULL;                                                   \
     __list_entry->bucket_next = NULL;                                          \
@@ -379,6 +381,7 @@ mem_pool_device_entry *mem_pool_prepare_device(CUdevice dev);
 mem_pool_device_entry *mem_pool_prepare_host(void);
 void mem_pool_commit_device(mem_pool_device_entry *entry, CUmemoryPool pool);
 void mem_pool_forget(CUmemoryPool pool);
+void async_pool_limit_forget(CUmemoryPool pool);
 
 // Checks memory type
 int check_memory_type(CUdeviceptr address);
