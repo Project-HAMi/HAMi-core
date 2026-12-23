@@ -197,7 +197,31 @@ static CUresult driver_node_get_params(CUgraphNode node, CUgraphNodeParams *para
     return CUDA_SUCCESS;
 }
 #endif
+static int block_free, free_entered;
+static CUresult free_result;
+
+/** Delay the native free's return after the driver has released the address. */
+static CUresult driver_free_output(CUdeviceptr ptr) {
+    REQUIRE(ptr != 0);
+    pthread_mutex_lock(&submit_gate);
+    free_entered = 1;
+    pthread_cond_broadcast(&submit_cond);
+    while (block_free) pthread_cond_wait(&submit_cond, &submit_gate);
+    pthread_mutex_unlock(&submit_gate);
+    return free_result;
+}
+
+static CUresult driver_free_output_async(CUdeviceptr ptr, CUstream stream) {
+    REQUIRE(stream == (CUstream)10);
+    return driver_free_output(ptr);
+}
+
 static void setup_graph_queries(void) {
+    static allocated_list sync_allocations, async_allocations;
+    device_overallocated = &sync_allocations;
+    device_allocasync = &async_allocations;
+    cuda_library_entry[OVERRIDE_cuMemFree_v2].fn_ptr = driver_free_output;
+    cuda_library_entry[OVERRIDE_cuMemFreeAsync].fn_ptr = driver_free_output_async;
     cuda_library_entry[OVERRIDE_cuGraphGetNodes].fn_ptr = driver_graph_nodes;
     cuda_library_entry[OVERRIDE_cuGraphNodeGetType].fn_ptr = driver_node_type;
     cuda_library_entry[OVERRIDE_cuGraphMemFreeNodeGetParams].fn_ptr = driver_free_params;

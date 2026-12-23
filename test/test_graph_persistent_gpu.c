@@ -1,16 +1,21 @@
 // Copyright 2026 The HAMi Authors.
 #include <cuda.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
+#include "include/libcuda_hook.h"
 #include "multiprocess/multiprocess_memory_limit.h"
 
 #define MIB (1ull << 20)
@@ -29,7 +34,7 @@ static void remove_test_cache(void) {
 }
 
 /** Prove the native driver can admit both graph allocations without HAMi. */
-static int native_graph_headroom(void) {
+static int native_graph_headroom(size_t mib) {
     CUcontext context = NULL; CUstream stream = NULL;
     CUgraph graph = NULL; CUgraphExec exec = NULL;
     CUresult result = CUDA_SUCCESS;
@@ -44,7 +49,7 @@ static int native_graph_headroom(void) {
         CUDA_MEM_ALLOC_NODE_PARAMS params = {0}; CUgraphNode node;
         params.poolProps.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
         params.poolProps.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        params.poolProps.location.id = 0; params.bytesize = 512 * MIB;
+        params.poolProps.location.id = 0; params.bytesize = mib * MIB;
         result = cuGraphAddMemAllocNode(&node, graph, NULL, 0, &params);
     }
     if (result == CUDA_SUCCESS) result = cuGraphInstantiateWithFlags(&exec, graph, 0);
@@ -60,7 +65,7 @@ static int native_graph_headroom(void) {
 }
 
 /** Relaunch with an isolated preload and cache after checking GPU availability. */
-static int launch_preloaded(char **argv) {
+static int launch_preloaded(char **argv, size_t mib) {
     int count = 0, pools = 0;
     if (cuInit(0) != CUDA_SUCCESS || cuDeviceGetCount(&count) != CUDA_SUCCESS || count == 0) {
         puts("SKIP: no usable NVIDIA GPU");
@@ -71,7 +76,7 @@ static int launch_preloaded(char **argv) {
         puts("SKIP: graph memory is unsupported");
         return 77;
     }
-    if (!native_graph_headroom()) {
+    if (!native_graph_headroom(mib)) {
         puts("SKIP: native driver cannot admit the graph allocations");
         return 77;
     }
@@ -228,12 +233,145 @@ static int check_context_free(CUstream origin_stream) {
     return 0;
 }
 
+static struct {
+    CUcontext ctx;
+    CUstream stream;
+    CUdeviceptr ptr;
+    CUgraphExec exec;
+    int async, launch_first, late_free, paused;
+    atomic_int freed_last;
+    CUresult freed, launched;
+    pthread_barrier_t start;
+    sem_t progress, resume;
+    CUresult (*free_sync)(CUdeviceptr);
+    CUresult (*free_async)(CUdeviceptr, CUstream);
+    CUresult (*launch)(CUgraphExec, CUstream);
+    CUresult (*sync)(CUstream);
+} replay;
+
+/** Give the peer a chance to finish while allowing a serialized driver call to proceed. */
+static void pause_for_peer(void) {
+    replay.paused = 1;
+    pthread_barrier_wait(&replay.start);
+    struct timespec until;
+    if (clock_gettime(CLOCK_REALTIME, &until) != 0) exit(EXIT_FAILURE);
+    until.tv_sec++;
+    while (sem_timedwait(&replay.progress, &until) != 0) {
+        if (errno == ETIMEDOUT) break;
+        if (errno != EINTR) exit(EXIT_FAILURE);
+    }
+}
+
+/** Pause before an automatic replay's free or after the driver has released the old output. */
+static CUresult paused_free(CUdeviceptr ptr, CUstream stream) {
+    if (!replay.launch_first && !replay.late_free) pause_for_peer();
+    replay.freed_last = 1;
+    CUresult rc = replay.async ? replay.free_async(ptr, stream) : replay.free_sync(ptr);
+    if (rc == CUDA_SUCCESS && replay.async) rc = replay.sync(stream);
+    if (replay.late_free) pause_for_peer();
+    return rc;
+}
+
+static CUresult paused_free_sync(CUdeviceptr ptr) {
+    return paused_free(ptr, NULL);
+}
+
+/** Delay submission after admission or hold the native result until the late free is accounted. */
+static CUresult paused_launch(CUgraphExec exec, CUstream stream) {
+    if (replay.launch_first) pause_for_peer();
+    replay.freed_last = 0;
+    CUresult rc = replay.launch(exec, stream);
+    if (rc == CUDA_SUCCESS) rc = replay.sync(stream);
+    if (replay.late_free) {
+        sem_post(&replay.progress);
+        while (sem_wait(&replay.resume) != 0) {
+            if (errno != EINTR) exit(EXIT_FAILURE);
+        }
+    }
+    return rc;
+}
+
+/** Invoke the public CUDA entry point so HAMi handles both admission and completion. */
+static void run_operation(int launch) {
+    if (launch) {
+        replay.launched = cuGraphLaunch(replay.exec, replay.stream);
+    } else {
+        replay.freed = replay.async ? cuMemFreeAsync(replay.ptr, replay.stream) : cuMemFree_v2(replay.ptr);
+    }
+}
+
+/** Start the competing call only when the first thread reaches the driver boundary. */
+static void *run_peer(void *unused) {
+    (void)unused;
+    if (cuCtxSetCurrent(replay.ctx) != CUDA_SUCCESS) exit(EXIT_FAILURE);
+    pthread_barrier_wait(&replay.start);
+    if (!replay.paused) return NULL;
+    run_operation(!replay.launch_first);
+    if (!replay.late_free) sem_post(&replay.progress);
+    return NULL;
+}
+
+/** Interpose only the Debug library's driver calls for one free and one replay on the same stream. */
+static int race_output(const char *mode, CUcontext ctx, CUstream stream, CUgraphExec exec, CUdeviceptr ptr) {
+    cuda_entry_t *api = dlsym(RTLD_DEFAULT, "cuda_library_entry");
+    if (api == NULL) {
+        fputs("Replay tests require a Debug build of libvgpu\n", stderr);
+        return 1;
+    }
+    replay.ctx = ctx;
+    replay.stream = stream;
+    replay.ptr = ptr;
+    replay.exec = exec;
+    replay.async = strstr(mode, "-async") != NULL;
+    replay.launch_first = strstr(mode, "launch-first") != NULL;
+    replay.late_free = strstr(mode, "late-free") != NULL;
+    replay.free_sync = api[OVERRIDE_cuMemFree_v2].fn_ptr;
+    replay.free_async = api[OVERRIDE_cuMemFreeAsync].fn_ptr;
+    replay.launch = api[OVERRIDE_cuGraphLaunch].fn_ptr;
+    replay.sync = api[OVERRIDE_cuStreamSynchronize].fn_ptr;
+    if (!replay.free_sync || !replay.free_async || !replay.launch || !replay.sync) return 1;
+    if (pthread_barrier_init(&replay.start, NULL, 2) || sem_init(&replay.progress, 0, 0) ||
+        sem_init(&replay.resume, 0, 0)) return 1;
+    pthread_t peer;
+    if (pthread_create(&peer, NULL, run_peer, NULL)) return 1;
+    api[OVERRIDE_cuMemFree_v2].fn_ptr = paused_free_sync;
+    api[OVERRIDE_cuMemFreeAsync].fn_ptr = paused_free;
+    api[OVERRIDE_cuGraphLaunch].fn_ptr = paused_launch;
+    run_operation(replay.launch_first);
+    if (!replay.paused) pthread_barrier_wait(&replay.start);
+    sem_post(&replay.resume);
+    if (pthread_join(peer, NULL)) return 1;
+    api[OVERRIDE_cuMemFree_v2].fn_ptr = replay.free_sync;
+    api[OVERRIDE_cuMemFreeAsync].fn_ptr = replay.free_async;
+    api[OVERRIDE_cuGraphLaunch].fn_ptr = replay.launch;
+    sem_destroy(&replay.resume);
+    sem_destroy(&replay.progress);
+    pthread_barrier_destroy(&replay.start);
+    if (!replay.paused) {
+        fprintf(stderr, "FAIL: %s did not reach the driver pause\n", mode);
+        return 1;
+    }
+    CHECK(replay.freed);
+    int may_reject = replay.freed_last && replay.launch_first && !strstr(mode, "auto-");
+    if (!may_reject || replay.launched != CUDA_ERROR_INVALID_VALUE) CHECK(replay.launched);
+    printf("mode=%s replay=%d retry=%d\n", mode, replay.launched, (int)replay.freed_last);
+    CHECK(cuStreamSynchronize(stream));
+    CHECK(cuDeviceGraphMemTrim(0));
+    if (replay.freed_last) CHECK(cuGraphLaunch(exec, stream));
+    CHECK(cuMemsetD8Async(ptr, 7, 4096, stream));
+    CHECK(cuStreamSynchronize(stream));
+    CHECK(cuDeviceGraphMemTrim(0));
+    return 0;
+}
+
 /** Exercise persistent quota admission and retry against a real CUDA driver. */
 int main(int argc, char **argv) {
     if (argc < 2) return 1;
-    if (argc == 2) return launch_preloaded(argv);
+    int race = strncmp(argv[1], "replay-", 7) == 0;
+    size_t mib = race ? 600 : 512;
+    if (argc == 2) return launch_preloaded(argv, mib);
     atexit(remove_test_cache);
-    int mode = strcmp(argv[1], "launch") == 0 ? 0 : strcmp(argv[1], "upload") == 0 ? 1 : 2;
+    int mode = (race || strcmp(argv[1], "launch") == 0) ? 0 : strcmp(argv[1], "upload") == 0 ? 1 : 2;
     CHECK(cuInit(0));
     uint64_t usage, limit;
     if (read_accounting(&usage, &limit) != 0) return 1;
@@ -241,8 +379,7 @@ int main(int argc, char **argv) {
     CHECK(cuDevicePrimaryCtxRetain(&ctx, 0)); CHECK(cuCtxSetCurrent(ctx));
     CHECK(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
     if (read_accounting(&usage, &limit) != 0) return 1;
-    /* A stale 800-MiB retired root plus 300 MiB must exceed the allowance.
-     * Other modes must reject two 512-MiB outputs or a stale 600 + 300 MiB. */
+    uint64_t baseline = usage;
     uint64_t allowance = (strcmp(argv[1], "retired-root") == 0 ? 1024ull : 768ull) * MIB;
     if (usage > UINT64_MAX - allowance || set_test_limit(usage + allowance) != 0) return 1;
     if (strcmp(argv[1], "retired-root") == 0 || strcmp(argv[1], "context-free") == 0) {
@@ -251,7 +388,7 @@ int main(int argc, char **argv) {
         return result;
     }
     CUgraph graphs[2]; CUgraphExec execs[2] = {NULL, NULL}; CUdeviceptr ptrs[2];
-    for (int i = 0; i < 2; i++) CHECK(create_allocation(&graphs[i], &ptrs[i], 512, 0));
+    for (int i = 0; i < 2; i++) CHECK(create_allocation(&graphs[i], &ptrs[i], mib, 0));
     CUresult second;
     if (mode == 2) {
         CUDA_GRAPH_INSTANTIATE_PARAMS params = {0};
@@ -259,16 +396,19 @@ int main(int argc, char **argv) {
         CHECK(cuGraphInstantiateWithParams(&execs[0], graphs[0], &params));
         second = cuGraphInstantiateWithParams(&execs[1], graphs[1], &params);
     } else {
-        for (int i = 0; i < 2; i++) CHECK(cuGraphInstantiateWithFlags(&execs[i], graphs[i], 0));
+        cuuint64_t flags = race && strstr(argv[1], "auto-") ? CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH : 0;
+        CHECK(cuGraphInstantiateWithFlags(&execs[0], graphs[0], flags));
+        CHECK(cuGraphInstantiateWithFlags(&execs[1], graphs[1], 0));
         CUresult (*submit)(CUgraphExec, CUstream) = mode ? cuGraphUpload : cuGraphLaunch;
         CHECK(submit(execs[0], stream)); CHECK(cuStreamSynchronize(stream));
+        if (race && race_output(argv[1], ctx, stream, execs[0], ptrs[0])) return 1;
         second = submit(execs[1], stream);
     }
     CHECK(cuStreamSynchronize(stream));
     if (read_accounting(&usage, &limit) != 0) return 1;
     printf("mode=%s second=%d usage=%" PRIu64 " limit=%" PRIu64 "\n",
         argv[1], second, usage, limit);
-    if (second != CUDA_ERROR_OUT_OF_MEMORY || usage > limit ||
+    if (second != CUDA_ERROR_OUT_OF_MEMORY || usage > limit || (race && usage < baseline + mib * MIB) ||
         (mode == 2 && execs[1] != NULL)) return 1;
     if (mode != 0) {
         CHECK(cuGraphLaunch(execs[0], stream));
@@ -283,6 +423,7 @@ int main(int argc, char **argv) {
         CHECK(cuGraphDestroy(graphs[i]));
     }
     CHECK(cuDeviceGraphMemTrim(0)); CHECK(cuStreamDestroy_v2(stream));
+    if (race && (read_accounting(&usage, &limit) != 0 || usage != baseline)) return 1;
     puts("PASS: rejected second output and admitted it after the first was freed");
     return 0;
 }
