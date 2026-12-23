@@ -2,7 +2,8 @@
  * Copyright 2026 Project-HAMi Authors.
  *
  * GPU-free regression test for cuMemAllocPitch_v2() size-overflow guards,
- * NULL output-pointer forwarding, and aligned-pitch accounting.
+ * NULL output-pointer forwarding, and aligned-pitch accounting, and for
+ * charging cuMemAlloc and cuMemAllocPitch allocations their whole pages.
  *
  * Pre-allocation size estimation must not wrap unsigned size_t arithmetic
  * when rounding WidthInBytes up to ElementSizeBytes or multiplying by Height,
@@ -149,6 +150,15 @@ static CUresult stub_cuMemAllocPitch_v2(CUdeviceptr *dptr, size_t *pPitch,
     return CUDA_SUCCESS;
 }
 
+static int g_driver_alloc_calls;
+
+static CUresult stub_cuMemAlloc_v2(CUdeviceptr *dptr, size_t size) {
+    (void)size;
+    g_driver_alloc_calls++;
+    *dptr = ++g_next_ptr;
+    return CUDA_SUCCESS;
+}
+
 static CUresult stub_cuMemFree_v2(CUdeviceptr dptr) {
     g_driver_free_calls++;
     g_last_freed = dptr;
@@ -168,6 +178,7 @@ static void reset_state(void) {
     g_driver_pitch_result = CUDA_SUCCESS;
     g_driver_free_result = CUDA_SUCCESS;
     g_driver_pitch_out = 512;
+    g_driver_alloc_calls = 0;
 }
 
 static void test_guess_pitch_overflow(void) {
@@ -376,6 +387,66 @@ static void test_valid_alignment_and_rollbacks(void) {
     check_u64("missing free entry keeps charge", g_usage[0], 112 * KIB);
 }
 
+/* An allocation over 1 MiB takes whole 2 MiB pages, and is charged for them. */
+static void expect_alloc_charge(size_t size, size_t charge) {
+    CUdeviceptr dptr = 0;
+    CUresult res;
+    char what[64];
+
+    reset_state();
+    g_limit[0] = 64 * MIB;
+    res = cuMemAlloc_v2(&dptr, size);
+    snprintf(what, sizeof(what), "cuMemAlloc(%zu) status", size);
+    check_eq(what, res, CUDA_SUCCESS);
+    snprintf(what, sizeof(what), "cuMemAlloc(%zu) charge", size);
+    check_u64(what, g_usage[0], charge);
+    if (res == CUDA_SUCCESS) {
+        check_eq("page charge free status", cuMemFree_v2(dptr), CUDA_SUCCESS);
+        check_u64("page charge refunded", g_usage[0], 0);
+    }
+}
+
+static void test_page_rounding(void) {
+    CUdeviceptr dptr = 0;
+    size_t pitch = 0;
+    CUresult res;
+
+    /* Sizes the driver was measured to take on a T4. */
+    expect_alloc_charge(4 * KIB, 4 * KIB);
+    expect_alloc_charge(1 * MIB, 1 * MIB);
+    expect_alloc_charge(1 * MIB + 1, 2 * MIB);
+    expect_alloc_charge(2 * MIB, 2 * MIB);
+    expect_alloc_charge(2 * MIB + 4 * KIB, 4 * MIB);
+    expect_alloc_charge(4 * MIB + 1, 6 * MIB);
+
+    /* 2 MiB + 4 KiB takes 4 MiB, so it does not fit in a 3 MiB limit. */
+    reset_state();
+    g_limit[0] = 3 * MIB;
+    res = cuMemAlloc_v2(&dptr, 2 * MIB + 4 * KIB);
+    check_eq("rounded over limit status", res, CUDA_ERROR_OUT_OF_MEMORY);
+    check_eq("rounded over limit driver calls", g_driver_alloc_calls, 0);
+    check_u64("rounded over limit usage", g_usage[0], 0);
+
+    /* A pitched allocation is rounded too: 1024 B x 2100 rows takes 4 MiB. */
+    reset_state();
+    g_limit[0] = 64 * MIB;
+    g_driver_pitch_out = 1024;
+    res = cuMemAllocPitch_v2(&dptr, &pitch, 1000, 2100, 4);
+    check_eq("rounded pitch status", res, CUDA_SUCCESS);
+    check_u64("rounded pitch charge", g_usage[0], 4 * MIB);
+    if (res == CUDA_SUCCESS) {
+        check_eq("rounded pitch free", cuMemFree_v2(dptr), CUDA_SUCCESS);
+        check_u64("rounded pitch refunded", g_usage[0], 0);
+    }
+    reset_state();
+    g_limit[0] = 3 * MIB;
+    g_driver_pitch_out = 1024;
+    res = cuMemAllocPitch_v2(&dptr, &pitch, 1000, 2100, 4);
+    check_eq("rounded pitch over limit status", res, CUDA_ERROR_OUT_OF_MEMORY);
+    check_eq("rounded pitch over limit driver calls", g_driver_pitch_calls, 0);
+    check_u64("rounded pitch over limit usage", g_usage[0], 0);
+}
+
 int main(void) {
     allocated_list list = {0};
 
@@ -384,6 +455,7 @@ int main(void) {
     cuda_library_entry[OVERRIDE_cuMemAllocPitch_v2].fn_ptr =
         stub_cuMemAllocPitch_v2;
     cuda_library_entry[OVERRIDE_cuMemFree_v2].fn_ptr = stub_cuMemFree_v2;
+    cuda_library_entry[OVERRIDE_cuMemAlloc_v2].fn_ptr = stub_cuMemAlloc_v2;
 
     test_guess_pitch_overflow();
     test_bytesize_multiply_overflow();
@@ -391,6 +463,7 @@ int main(void) {
     test_zero_dimensions_forwarded();
     test_no_context_preserves_error();
     test_valid_alignment_and_rollbacks();
+    test_page_rounding();
 
     device_overallocated = NULL;
     if (failures != 0) {

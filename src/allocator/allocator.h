@@ -41,6 +41,22 @@ struct allocated_list_struct{
 };
 typedef struct allocated_list_struct allocated_list;
 
+/*
+ * The driver packs device allocations of up to 1 MiB together, but gives a
+ * larger one whole 2 MiB pages of its own: 1 MiB + 1 byte takes 2 MiB and
+ * 4 MiB + 1 byte takes 6 MiB. device_alloc_charge is what such an
+ * allocation takes, so that is what counts against the limit.
+ */
+#define DEVICE_PAGE_SIZE ((size_t)2 << 20)
+#define DEVICE_PAGE_MIN_ALLOC ((size_t)1 << 20)
+
+static inline size_t device_alloc_charge(size_t size) {
+    if (size <= DEVICE_PAGE_MIN_ALLOC || size > SIZE_MAX - (DEVICE_PAGE_SIZE - 1)) {
+        return size;
+    }
+    return (size + DEVICE_PAGE_SIZE - 1) & ~(DEVICE_PAGE_SIZE - 1);
+}
+
 #define ALLOCATED_LIST_MIN_BUCKETS 64
 
 static inline size_t allocated_list_bucket(size_t bucket_count, CUdeviceptr address) {

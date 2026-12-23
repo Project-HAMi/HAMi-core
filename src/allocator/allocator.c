@@ -391,6 +391,7 @@ int add_chunk(CUdeviceptr *address, size_t size) {
     allocated_list_entry *e;
     CUcontext owner;
     cuuint64_t owner_id;
+    size_t charge = device_alloc_charge(size);
 
     if (cuCtxGetDevice(&dev) != CUDA_SUCCESS) {
         /* No current context on this thread (for example a worker thread that
@@ -405,7 +406,7 @@ int add_chunk(CUdeviceptr *address, size_t size) {
      * both pass oom_check before either commits usage. CUDA alloc stays
      * outside the lock. */
     memory_op_enter();
-    if (reserve_device_memory(dev, size) != 0) {
+    if (reserve_device_memory(dev, charge) != 0) {
         memory_op_leave();
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
@@ -414,7 +415,7 @@ int add_chunk(CUdeviceptr *address, size_t size) {
     res = cuMemoryAllocate(address, size, NULL);
     if (res != CUDA_SUCCESS) {
         LOG_ERROR("cuMemoryAllocate failed res=%d", res);
-        release_device_memory(dev, size);
+        release_device_memory(dev, charge);
         memory_op_leave();
         return res;
     }
@@ -422,10 +423,10 @@ int add_chunk(CUdeviceptr *address, size_t size) {
     /* Local list tracking only — usage already reserved */
     current_chunk_owner(&owner, &owner_id);
     pthread_mutex_lock(&mutex);
-    if (new_allocated_list_entry(&e, 0, size, dev) != 0) {
+    if (new_allocated_list_entry(&e, 0, charge, dev) != 0) {
         pthread_mutex_unlock(&mutex);
         cuMemoryFree(*address);
-        release_device_memory(dev, size);
+        release_device_memory(dev, charge);
         memory_op_leave();
         return -1;
     }
