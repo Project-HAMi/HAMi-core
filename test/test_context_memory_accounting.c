@@ -22,6 +22,7 @@ static cuuint64_t current_ctx_id;
 static CUdeviceptr next_address = 0x100000;
 static size_t charged;
 static int driver_frees;
+static int reuse_during_free;
 static int failures;
 
 #define EXPECT(expr) do { \
@@ -82,8 +83,15 @@ CUresult cuMemoryAllocate(CUdeviceptr *dptr, size_t bytesize, void *data) {
 }
 
 CUresult cuMemoryFree(CUdeviceptr dptr) {
-    (void)dptr;
     driver_frees++;
+    if (reuse_during_free) {
+        /* Simulate teardown and address reuse while the driver is running. */
+        EXPECT(charged == 64 * MIB);
+        chunk_context_destroyed(current_ctx, current_ctx_id);
+        EXPECT(charged == 0);
+        EXPECT(add_chunk_only(dptr, 8 * MIB, 0) == 0);
+        charged += 8 * MIB;
+    }
     return CUDA_SUCCESS;
 }
 
@@ -209,6 +217,15 @@ int main(void) {
     test_only_context_owned_chunks();
     test_primary_reset_and_release();
     test_reused_address_refunds_its_own_size();
+
+    use_context(0x80, 9);
+    CUdeviceptr ptr = alloc(64 * MIB);
+    reuse_during_free = 1;
+    EXPECT(free_raw(ptr) == CUDA_SUCCESS);
+    reuse_during_free = 0;
+    EXPECT(charged == 8 * MIB && device_overallocated->length == 1);
+    EXPECT(free_raw(ptr) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
 
     if (failures != 0) {
         return 1;

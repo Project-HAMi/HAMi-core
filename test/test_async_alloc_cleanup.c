@@ -436,8 +436,20 @@ static void test_pool_async_stream_device_and_no_context(allocated_list *list) {
     check_u64("pool async cross-dev gpu0 usage", g_usage[0], 90 * MIB);
     check_u64("pool async cross-dev gpu1 usage", g_usage[1], 50 * MIB);
     if (res == CUDA_SUCCESS) {
+        g_free_result = CUDA_ERROR_INVALID_CONTEXT;
+        res = cuMemFreeAsync(ptr, NULL);
+        check_eq("rejected free status", res, CUDA_ERROR_INVALID_CONTEXT);
+        check_eq("rejected free driver calls", g_free_calls, 1);
+        check_eq("rejected free remains tracked", allocated_list_find(list, ptr) != NULL, 1);
+        check_u64("rejected free pool limit", list->limit, 50 * MIB);
+        check_u64("rejected free gpu1 usage", g_usage[1], 50 * MIB);
+
+        g_free_result = CUDA_SUCCESS;
         res = cuMemFreeAsync(ptr, g_stream1);
         check_eq("pool async cross-dev free status", res, CUDA_SUCCESS);
+        check_eq("retried free driver calls", g_free_calls, 2);
+        check_u64("retried free pool limit", list->limit, 0);
+        check_u64("retried free list length", list->length, 0);
         check_u64("pool async cross-dev gpu1 usage after free", g_usage[1], 0);
     }
 

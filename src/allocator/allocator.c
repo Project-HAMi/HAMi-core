@@ -558,43 +558,35 @@ int check_memory_type(CUdeviceptr address) {
 }
 
 int remove_chunk(allocated_list *a_list, CUdeviceptr dptr) {
-    size_t t_size;
-    CUdevice t_dev;
+    static uint64_t next_free_id;  /* Protected by mutex. Zero means unclaimed. */
+    uint64_t free_id = 0;
 
     memory_op_enter();
     pthread_mutex_lock(&mutex);
-    if (a_list->length == 0) {
-        pthread_mutex_unlock(&mutex);
-        /* Nothing tracked here, so the pointer was not allocated through this
-         * list. Forward the free to the real driver rather than returning -1
-         * (see the not-found path below). */
-        int ret = cuMemoryFree(dptr);
-        memory_op_leave();
-        return ret;
-    }
-
     allocated_list_entry *val = allocated_list_find(a_list, dptr);
     if (val != NULL) {
-        t_size = val->entry->length;
-        t_dev = val->entry->dev;
-        LIST_REMOVE(a_list, val);
-        rm_gpu_device_memory_usage(getpid(), t_dev, t_size, 2);
-
-        pthread_mutex_unlock(&mutex);
-
-        /* GPU free outside lock */
-        cuMemoryFree(dptr);
-        memory_op_leave();
-        return 0;
+        free_id = ++next_free_id;
+        if (free_id == 0) free_id = ++next_free_id;
+        val->free_id = free_id;
     }
-
     pthread_mutex_unlock(&mutex);
-    /* Not tracked in this list (e.g. a stream-ordered allocation reaching the
-     * synchronous free path): forward the free to the real driver instead of
-     * returning -1, which leaves the allocation live and surfaces to the caller
-     * as an unrecognized CUresult. Mirrors the not-found path in
-     * remove_chunk_async. */
-    int ret = cuMemoryFree(dptr);
+
+    /* Keep the charge until CUDA succeeds. During the unlocked driver call
+     * context teardown can retire this entry and CUDA can reuse its address. */
+    CUresult ret = cuMemoryFree(dptr);
+    if (free_id != 0) {
+        pthread_mutex_lock(&mutex);
+        val = allocated_list_find_by_free_id(a_list, dptr, free_id);
+        if (val != NULL && ret == CUDA_SUCCESS) {
+            CUdevice dev = val->entry->dev;
+            size_t size = val->entry->length;
+            LIST_REMOVE(a_list, val);
+            rm_gpu_device_memory_usage(getpid(), dev, size, 2);
+        } else if (val != NULL) {
+            val->free_id = 0;
+        }
+        pthread_mutex_unlock(&mutex);
+    }
     memory_op_leave();
     return ret;
 }
@@ -769,7 +761,10 @@ int remove_chunk_async(
          * misattribute the release and leave the usage charged, which
          * later surfaces as a spurious OOM. */
         t_dev = val->entry->dev;
-        CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemFreeAsync,dptr,hStream);
+        CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFreeAsync, dptr, hStream);
+        if (res != CUDA_SUCCESS) {
+            return res;
+        }
         LIST_REMOVE(a_list,val);
         a_list->limit-=t_size;
         rm_gpu_device_memory_usage(getpid(), t_dev, t_size, 2);
