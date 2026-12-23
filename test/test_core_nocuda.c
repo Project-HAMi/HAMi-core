@@ -87,6 +87,7 @@ int main(int argc, char **argv) {
     else if (strcmp(mode, "stop") == 0) visible = "1,7,0";
     else if (strcmp(mode, "negative") == 0) visible = "1,-1,0";
     else if (strcmp(mode, "empty") == 0) visible = "";
+    else if (strcmp(mode, "wide") == 0) visible = "16,0";
     else if (strcmp(mode, "uuid") == 0)
         visible = "GPU-00000001-0000-0000-0000-000000000000";
 
@@ -100,6 +101,7 @@ int main(int argc, char **argv) {
     unlink(cache_path);
     if (setenv(MULTIPROCESS_SHARED_REGION_CACHE_ENV, cache_path, 1) != 0 ||
         setenv("LIBCUDA_LOG_LEVEL", "0", 0) != 0 ||
+        (strcmp(mode, "wide") == 0 && setenv("NVML_FIXTURE_COUNT", "17", 1) != 0) ||
         (visible != NULL && setenv("CUDA_VISIBLE_DEVICES", visible, 1) != 0)) {
         perror("setenv");
         return 1;
@@ -136,6 +138,12 @@ int main(int argc, char **argv) {
     } else if (strcmp(mode, "empty") == 0) {
         check(hami_core_nvml_to_cuda(0) == -1, "an empty list hides NVML 0");
         check(hami_core_nvml_to_cuda(1) == -1, "an empty list hides NVML 1");
+    } else if (strcmp(mode, "wide") == 0) {
+        /* 17 GPUs: NVML 16 has no HAMi-core slot, so the list ends there for
+         * the lookup as it does for the accounting map. */
+        check(hami_core_nvml_to_cuda(16) == -1, "NVML 16 has no slot");
+        check(hami_core_nvml_to_cuda(0) == -1, "NVML 0 after index 16 is untracked");
+        check(cuda_to_nvml_map(1) == 1, "the accounting map also ends at index 16");
     } else {
         fprintf(stderr, "unknown mode %s\n", mode);
         return 1;
