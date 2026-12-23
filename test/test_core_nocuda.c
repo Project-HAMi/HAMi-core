@@ -85,6 +85,7 @@ int main(int argc, char **argv) {
     const char *visible = NULL;
     if (strcmp(mode, "reorder") == 0) visible = "1,0";
     else if (strcmp(mode, "stop") == 0) visible = "1,7,0";
+    else if (strcmp(mode, "negative") == 0) visible = "1,-1,0";
     else if (strcmp(mode, "empty") == 0) visible = "";
     else if (strcmp(mode, "uuid") == 0)
         visible = "GPU-00000001-0000-0000-0000-000000000000";
@@ -128,6 +129,10 @@ int main(int argc, char **argv) {
         check(hami_core_nvml_to_cuda(1) == -1, "a UUID entry leaves the device untracked");
         check(hami_core_nvml_to_cuda(0) == -1, "a UUID entry leaves every device untracked");
         check(cuda_to_nvml_map(0) == 0, "a UUID list keeps the identity map");
+    } else if (strcmp(mode, "negative") == 0) {
+        check(hami_core_nvml_to_cuda(1) == 0, "NVML 1 before the negative entry is CUDA 0");
+        check(hami_core_nvml_to_cuda(0) == -1, "NVML 0 after the negative entry is hidden");
+        check(cuda_to_nvml_map(0) == 1, "CUDA 0 charges NVML 1, the GPU the lookup returned");
     } else if (strcmp(mode, "empty") == 0) {
         check(hami_core_nvml_to_cuda(0) == -1, "an empty list hides NVML 0");
         check(hami_core_nvml_to_cuda(1) == -1, "an empty list hides NVML 1");

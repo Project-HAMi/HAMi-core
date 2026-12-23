@@ -425,13 +425,11 @@ int parse_cuda_visible_env() {
             }
         }
         if (!numeric) {
-            /* Keep identity rather than send every device to NVML index 0,
-             * which atoi made of each UUID: identity is also what the map
-             * held before it was restored from CUDA_VISIBLE_DEVICES. */
-            LOG_WARN("CUDA_VISIBLE_DEVICES has a non-index entry; keeping the identity map");
-            for (int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
-                map[i] = i;
-            }
+            /* Keep the entries before the first one that is not a plain
+             * index: CUDA stops at an invalid entry, so those are the devices
+             * it numbers. The slots after them keep identity rather than
+             * send every device to NVML index 0, which atoi made of a UUID. */
+            LOG_WARN("CUDA_VISIBLE_DEVICES has a non-index entry; mapping only the entries before it");
         }
     }
     map_write_lock();
