@@ -144,6 +144,12 @@ int main(int argc, char **argv) {
         check(hami_core_nvml_to_cuda(16) == -1, "NVML 16 has no slot");
         check(hami_core_nvml_to_cuda(0) == 1, "NVML 0 after index 16 is CUDA 1");
         check(cuda_to_nvml_map(1) == 0, "CUDA 1 charges NVML 0");
+        check(cuda_to_nvml_map(0) == 16, "CUDA 0 keeps NVML 16, which has no slot");
+        check(nvml_to_cuda_map(0) == 1, "the reverse map sends NVML 0 to CUDA 1");
+        check(add_gpu_device_memory_usage(getpid(), 0, 4096, 2) == -1,
+              "CUDA 0 is not charged to another GPU's slot");
+        check(add_gpu_device_memory_usage(getpid(), 1, 4096, 2) == 0, "CUDA 1 is charged");
+        check(get_gpu_memory_usage(0) == 4096, "NVML 0 holds only CUDA 1's charge");
     } else {
         fprintf(stderr, "unknown mode %s\n", mode);
         return 1;

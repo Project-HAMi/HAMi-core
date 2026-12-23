@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -415,14 +416,14 @@ int parse_cuda_visible_env() {
                 long tmp = strtol(entry, &end, 10);
                 /* An entry that is not a plain index (a GPU UUID, a MIG
                  * device) cannot be mapped here. */
-                if (end == entry || (*end != ',' && *end != '\0') || tmp < 0) {
+                if (end == entry || (*end != ',' && *end != '\0') ||
+                    tmp < 0 || tmp > INT_MAX) {
                     numeric = 0;
                     break;
                 }
-                /* A GPU past the slots HAMi-core keeps is still numbered by
-                 * CUDA: its slot keeps identity, and the entries after it
-                 * are mapped. */
-                if (tmp < CUDA_DEVICE_MAX_COUNT) map[count] = (int)tmp;
+                /* An index of CUDA_DEVICE_MAX_COUNT or more has no slot and
+                 * stays as it is, so it is never charged to another GPU. */
+                map[count] = (int)tmp;
                 count++;
             }
         }
