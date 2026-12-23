@@ -139,11 +139,11 @@ int main(int argc, char **argv) {
         check(hami_core_nvml_to_cuda(0) == -1, "an empty list hides NVML 0");
         check(hami_core_nvml_to_cuda(1) == -1, "an empty list hides NVML 1");
     } else if (strcmp(mode, "wide") == 0) {
-        /* 17 GPUs: NVML 16 has no HAMi-core slot, so the list ends there for
-         * the lookup as it does for the accounting map. */
+        /* 17 GPUs: NVML 16 has no HAMi-core slot, and NVML 0 after it is
+         * still CUDA 1. */
         check(hami_core_nvml_to_cuda(16) == -1, "NVML 16 has no slot");
-        check(hami_core_nvml_to_cuda(0) == -1, "NVML 0 after index 16 is untracked");
-        check(cuda_to_nvml_map(1) == 1, "the accounting map also ends at index 16");
+        check(hami_core_nvml_to_cuda(0) == 1, "NVML 0 after index 16 is CUDA 1");
+        check(cuda_to_nvml_map(1) == 0, "CUDA 1 charges NVML 0");
     } else {
         fprintf(stderr, "unknown mode %s\n", mode);
         return 1;

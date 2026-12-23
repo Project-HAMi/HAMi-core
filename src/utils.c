@@ -415,12 +415,14 @@ int parse_cuda_visible_env() {
                 long tmp = strtol(entry, &end, 10);
                 /* An entry that is not a plain index (a GPU UUID, a MIG
                  * device) cannot be mapped here. */
-                if (end == entry || (*end != ',' && *end != '\0') ||
-                    tmp < 0 || tmp >= CUDA_DEVICE_MAX_COUNT) {
+                if (end == entry || (*end != ',' && *end != '\0') || tmp < 0) {
                     numeric = 0;
                     break;
                 }
-                map[count] = (int)tmp;
+                /* A GPU past the slots HAMi-core keeps is still numbered by
+                 * CUDA: its slot keeps identity, and the entries after it
+                 * are mapped. */
+                if (tmp < CUDA_DEVICE_MAX_COUNT) map[count] = (int)tmp;
                 count++;
             }
         }

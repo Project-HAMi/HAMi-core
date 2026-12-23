@@ -133,12 +133,12 @@ static void format_cuda_uuid(const CUuuid *u, char out[48]) {
  * value hides every device, as it does for CUDA. UUID and MIG entries are not
  * resolved without the driver: the device stays untracked (-1), as it was
  * before this path existed, instead of having its allocations refused.
- * HAMi-core keeps slots for CUDA_DEVICE_MAX_COUNT devices, so an index past
- * them also ends the list, as it does for cuda_to_nvml_map(). */
+ * HAMi-core keeps slots for CUDA_DEVICE_MAX_COUNT devices: a GPU past them
+ * stays untracked, and the entries after it still count. */
 static int nocuda_nvml_to_cuda(unsigned int nvml_index) {
     unsigned int nvml_count = 0;
     if (nvmlDeviceGetCount_v2(&nvml_count) != NVML_SUCCESS) return -2;
-    if (nvml_index >= nvml_count) return -1;
+    if (nvml_index >= nvml_count || nvml_index >= CUDA_DEVICE_MAX_COUNT) return -1;
     const char *p = getenv("CUDA_VISIBLE_DEVICES");
     if (p == NULL) return (int)nvml_index;
     for (int cuda = 0; *p != '\0' && cuda < CUDA_DEVICE_MAX_COUNT; cuda++) {
@@ -146,7 +146,7 @@ static int nocuda_nvml_to_cuda(unsigned int nvml_index) {
         char *end;
         long v = strtol(p, &end, 10);
         if (end == p || (*end != ',' && *end != '\0') ||
-            v < 0 || (unsigned long)v >= nvml_count || v >= CUDA_DEVICE_MAX_COUNT) {
+            v < 0 || (unsigned long)v >= nvml_count) {
             break;
         }
         if ((unsigned int)v == nvml_index) return cuda;
