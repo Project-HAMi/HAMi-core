@@ -139,6 +139,15 @@ int main(void) {
     check(g_host_pid == (int)self && pidfound == 1, "already listed (CUDA first): our own PID");
 
     reset();
+    g_n_before = 1;
+    g_before[0] = self;
+    g_n_after = 2;
+    g_after[0] = self;
+    g_after[1] = 4242;
+    probe(0, 1);
+    check(g_host_pid == (int)self && g_set_calls == 1, "our own PID wins over a process that starts meanwhile");
+
+    reset();
     g_n_after = 2;
     g_after[0] = 7;
     g_after[1] = 8;

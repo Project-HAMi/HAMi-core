@@ -144,6 +144,16 @@ static void vk_probe_after_fork_child(void) {
     g_vk_postinit_locked = 0;
 }
 
+/* NVML reports the PID in this process's own namespace on newer drivers,
+ * and with no PID namespace it is the same number: when our own PID is
+ * listed, it is ours. */
+static int own_pid_listed(const nvmlProcessInfo_v1_t *list, unsigned int n) {
+    for (unsigned int i = 0; i < n; i++) {
+        if (list[i].pid == (unsigned int)getpid()) return 1;
+    }
+    return 0;
+}
+
 static int vk_nvml_device(int dev, nvmlDevice_t *out) {
     CUdevice cu;
     CUuuid uuid;
@@ -200,20 +210,13 @@ HAMI_EXPORT void hami_core_vk_create_device_end(int dev, int created) {
                 n_new++;
             }
         }
-        /* A process that used CUDA first (Isaac Sim starts PhysX before its
-         * renderer) is listed before vkCreateDevice, so nothing new appears.
-         * NVML then reports the PID in this process's own namespace on newer
-         * drivers, and with no PID namespace it is the same number: accept
-         * our own PID when it is listed. */
-        if (n_new == 0) {
-            for (unsigned int i = 0; i < n_after; i++) {
-                if (after[i].pid == (unsigned int)getpid()) {
-                    found = after[i].pid;
-                    n_new = 1;
-                    LOG_INFO("host pid from vkCreateDevice: already listed, using own pid %u", found);
-                    break;
-                }
-            }
+        /* Our own PID, when listed, wins over a new one: a process that used
+         * CUDA first (Isaac Sim starts PhysX before its renderer) is listed
+         * before vkCreateDevice, and another process may appear in between. */
+        if (own_pid_listed(after, n_after)) {
+            found = (unsigned int)getpid();
+            n_new = 1;
+            LOG_INFO("host pid from vkCreateDevice: own pid %u is listed", found);
         }
         if (n_new == 1 && set_host_pid((int)found) == 0) {
             LOG_INFO("hostPid=%u from vkCreateDevice", found);
