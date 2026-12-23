@@ -232,6 +232,23 @@ HAMI_EXPORT void hami_core_vk_create_device_end(int dev, int created) {
     if (created) init_utilization_watcher();
 }
 
+HAMI_EXPORT void hami_core_vk_device_resolved(int dev) {
+    if (hami_core_init() != 0 || dev < 0) return;
+    ensure_post_init();
+    pthread_mutex_lock(&g_vk_probe_lock);
+    nvmlDevice_t nd;
+    nvmlProcessInfo_v1_t list[SHARED_REGION_MAX_PROCESS_NUM];
+    unsigned int n = SHARED_REGION_MAX_PROCESS_NUM;
+    if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) != 1 && vk_nvml_device(dev, &nd) == 0 &&
+        nvmlDeviceGetComputeRunningProcesses(nd, &n, list) == NVML_SUCCESS &&
+        own_pid_listed(list, n) && set_host_pid((int)getpid()) == 0) {
+        LOG_INFO("hostPid=%d from a device resolved late", getpid());
+        __atomic_store_n(&pidfound, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_vk_probe_lock);
+    init_utilization_watcher();
+}
+
 HAMI_EXPORT uint32_t hami_core_vk_submit_delay_us(int dev) {
     return vk_submit_delay_us(dev);
 }

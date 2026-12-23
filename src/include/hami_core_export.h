@@ -80,6 +80,11 @@ void hami_core_vk_create_device_end(int dev, int created);
  * pod stays near CUDA_DEVICE_SM_LIMIT. 0 when the device has no SM limit. */
 uint32_t hami_core_vk_submit_delay_us(int dev);
 
+/* For a device whose GPU was resolved only after vkCreateDevice, to CUDA
+ * ordinal `dev`: the process is listed by then, so only our own PID can be
+ * taken as the host PID. Starts the utilization watcher. */
+void hami_core_vk_device_resolved(int dev);
+
 #ifdef __cplusplus
 }
 #endif

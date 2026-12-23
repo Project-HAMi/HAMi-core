@@ -192,6 +192,26 @@ int main(void) {
     check(g_queries == 0 && g_postinit_locks == 0, "a known host PID is not probed again");
     check(g_watcher_starts == 1, "the watcher still starts with a known host PID");
 
+    /* A device resolved after vkCreateDevice: only our own PID is taken. */
+    reset();
+    g_n_before = 2;
+    g_before[0] = 4242;
+    g_before[1] = self;
+    hami_core_vk_device_resolved(0);
+    check(g_host_pid == (int)self && pidfound == 1, "a device resolved late takes our own listed PID");
+    check(g_watcher_starts == 1, "a device resolved late starts the watcher");
+
+    reset();
+    g_n_before = 1;
+    g_before[0] = 4242;
+    hami_core_vk_device_resolved(0);
+    check(g_set_calls == 0 && pidfound == 0, "a device resolved late takes no other PID");
+
+    reset();
+    pidfound = 1;
+    hami_core_vk_device_resolved(0);
+    check(g_queries == 0 && g_watcher_starts == 1, "a known host PID is kept for a device resolved late");
+
     /* A second probe waits until the first one ends. */
     reset();
     pidfound = 1;

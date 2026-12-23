@@ -14,6 +14,7 @@
 #include <vulkan/vulkan.h>
 
 #include "../../src/vulkan/dispatch.h"
+#include "../../src/vulkan/physdev_index.h"
 
 #define CHECK(cond, msg)                          \
     do {                                          \
@@ -34,6 +35,22 @@ uint32_t hami_core_vk_submit_delay_us(int dev) {
     g_delay_calls++;
     g_delay_dev = dev;
     return g_delay_us;
+}
+
+/* The layer's GPU lookup, asked again for a device created before its GPU
+ * could be resolved, and HAMi-core's call for such a device. */
+static int g_resolve_result = HAMI_VK_TRANSIENT;
+static int g_resolve_calls;
+int hami_vk_physdev_index(VkPhysicalDevice p) {
+    (void)p;
+    g_resolve_calls++;
+    return g_resolve_result;
+}
+static int g_resolved_calls;
+static int g_resolved_dev = -1;
+void hami_core_vk_device_resolved(int dev) {
+    g_resolved_calls++;
+    g_resolved_dev = dev;
 }
 
 /* The hook's wait is recorded, not slept, so no check depends on the
@@ -98,6 +115,7 @@ static void *dev_d[1] = {(void *)0xd0}, *queue_d[1] = {(void *)0xd0};
 static void *dev_e[1] = {(void *)0xe0}, *queue_e[1] = {(void *)0xe0};
 static void *dev_f[1] = {(void *)0xf1}, *queue_f[1] = {(void *)0xf1};
 static void *dev_g[1] = {(void *)0xf2};
+static void *dev_h[1] = {(void *)0xf3}, *queue_h[1] = {(void *)0xf3};
 static void *queue_unknown[1] = {(void *)0xf0};
 
 static void reset(uint32_t delay_us) {
@@ -126,6 +144,7 @@ int main(void) {
     add_device(dev_e, "vkQueueSubmit2KHR", 0);
     add_device(dev_f, "vkQueueSubmit2", 3);
     add_device(dev_g, "vkQueueSubmit2", 4);
+    add_device(dev_h, "vkQueueSubmit2", HAMI_VK_TRANSIENT);
 
     VkSubmitInfo info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
     VkSubmitInfo2 info2 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
@@ -174,6 +193,21 @@ int main(void) {
     hami_vkQueueSubmit((VkQueue)queue_a, 0, NULL, fence);
     CHECK(g_delay_calls == 0 && g_next_calls == 1 && g_sleeps == 0,
           "a submit with no work, only a fence, is not delayed");
+
+    reset(30000);
+    hami_vkQueueSubmit((VkQueue)queue_h, 1, &info, fence);
+    CHECK(g_resolve_calls == 1 && g_delay_calls == 0 && g_sleeps == 0 && g_next_calls == 1 &&
+              g_resolved_calls == 0,
+          "a GPU not resolved yet is looked up again, and the submit is not delayed");
+    g_resolve_result = 2;
+    reset(30000);
+    hami_vkQueueSubmit2((VkQueue)queue_h, 1, &info2, fence);
+    CHECK(g_delay_dev == 2 && g_slept_before_next == 30000, "once resolved, the submit waits for its GPU");
+    CHECK(g_resolved_calls == 1 && g_resolved_dev == 2, "HAMi-core is told of the resolved GPU");
+    reset(30000);
+    hami_vkQueueSubmit((VkQueue)queue_h, 1, &info, fence);
+    CHECK(g_resolve_calls == 2 && g_resolved_calls == 1 && g_delay_dev == 2,
+          "a resolved GPU is not looked up again");
 
     /* vkDestroyDevice frees the device in the next layer before the layer
      * unregisters it; its memory may hold anything by then. */

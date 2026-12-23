@@ -48,8 +48,9 @@ typedef struct hami_device_dispatch {
     PFN_vkGetMemoryFdKHR GetMemoryFdKHR;  /* NULL unless VK_KHR_external_memory_fd is enabled */
     PFN_vkQueueSubmit QueueSubmit;
     PFN_vkQueueSubmit2 QueueSubmit2;      /* NULL unless Vulkan 1.3 or VK_KHR_synchronization2 */
-    /* CUDA ordinal of `physical` for the SM limit, or -1 when HAMi does not
-     * track that GPU. Set before the device is handed to the application. */
+    /* CUDA ordinal of `physical` for the SM limit, -1 when HAMi does not
+     * track that GPU, or HAMI_VK_TRANSIENT until it can be resolved. Set
+     * before the device is handed to the application. */
     int cuda_dev;
     struct hami_device_dispatch *next;
 } hami_device_dispatch_t;
@@ -79,6 +80,10 @@ void hami_device_unregister(VkDevice dev);
  * the registry lock; a queue shares its device's loader dispatch key.
  * Returns 0 when found, -1 otherwise. */
 int hami_device_snapshot_for_queue(VkQueue queue, hami_device_dispatch_t *out);
+
+/* Replaces a HAMI_VK_TRANSIENT cuda_dev of `dev` with `cuda_dev`. Returns 1
+ * when this call replaced it, 0 otherwise, so only one caller acts on it. */
+int hami_device_resolve_cuda_dev(VkDevice dev, int cuda_dev);
 
 #ifdef HAMI_VK_DISPATCH_TESTING
 /* Test hook compiled only into unit tests. */

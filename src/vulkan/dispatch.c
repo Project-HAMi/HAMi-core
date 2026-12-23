@@ -1,4 +1,5 @@
 #include "vulkan/dispatch.h"
+#include "vulkan/physdev_index.h"
 
 #include <sched.h>
 #include <stdint.h>
@@ -205,6 +206,22 @@ int hami_device_snapshot_for_queue(VkQueue queue, hami_device_dispatch_t *out) {
     }
     dispatch_unlock();
     return found;
+}
+
+int hami_device_resolve_cuda_dev(VkDevice dev, int cuda_dev) {
+    int replaced = 0;
+    dispatch_lock();
+    for (hami_device_dispatch_t *p = g_dev_head; p; p = p->next) {
+        if (p->handle == dev) {
+            if (p->cuda_dev == HAMI_VK_TRANSIENT) {
+                p->cuda_dev = cuda_dev;
+                replaced = 1;
+            }
+            break;
+        }
+    }
+    dispatch_unlock();
+    return replaced;
 }
 
 void hami_device_unregister(VkDevice dev) {
