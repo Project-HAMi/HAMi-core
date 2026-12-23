@@ -118,6 +118,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             add_executable(${TEST_TARGET_NAME}
                 ${TEST_SCRIPT}
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/hami_core_export.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/hostpid_broker.c
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_memory_limit.c
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
         elseif (TEST_TARGET_NAME STREQUAL "test_hostpid_broker_init")

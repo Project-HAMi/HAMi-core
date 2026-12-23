@@ -5,9 +5,11 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#include "include/hostpid_broker.h"
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
 #include "include/log_utils.h"
@@ -152,6 +154,18 @@ static int own_pid_listed(const nvmlProcessInfo_v1_t *list, unsigned int n) {
     return 0;
 }
 
+/* As on the CUDA path, an enabled broker names the host PID. */
+static int host_pid_from_broker(void) {
+    pid_t hostpid = 0;
+    if (!hostpid_broker_enabled(getenv("LIBVGPU_HOSTPID_BROKER")) ||
+        hostpid_broker_query_trusted(HOSTPID_BROKER_SOCKET_PATH, &hostpid) != 0 ||
+        set_host_pid(hostpid) != 0)
+        return 0;
+    LOG_INFO("hostPid=%d from broker", hostpid);
+    __atomic_store_n(&pidfound, 1, __ATOMIC_RELEASE);
+    return 1;
+}
+
 static int vk_nvml_device(int dev, nvmlDevice_t *out) {
     CUdevice cu;
     CUuuid uuid;
@@ -169,7 +183,7 @@ HAMI_EXPORT void hami_core_vk_create_device_begin(int dev) {
     t_vk_probe_locked = 1;
     g_vk_probing = 0;
     if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) == 1) return;  /* unlocked in _end */
-    if (vk_nvml_device(dev, &g_vk_probe_dev) != 0) return;
+    if (host_pid_from_broker() || vk_nvml_device(dev, &g_vk_probe_dev) != 0) return;
     /* Without the node-wide lock another PID could be taken, so skip as the CUDA path does. */
     g_vk_postinit_locked = lock_postinit();
     if (!g_vk_postinit_locked) {
@@ -234,7 +248,7 @@ HAMI_EXPORT void hami_core_vk_device_resolved(int dev) {
     nvmlDevice_t nd;
     nvmlProcessInfo_v1_t list[SHARED_REGION_MAX_PROCESS_NUM];
     unsigned int n = SHARED_REGION_MAX_PROCESS_NUM;
-    if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) != 1 && vk_nvml_device(dev, &nd) == 0 &&
+    if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) != 1 && !host_pid_from_broker() && vk_nvml_device(dev, &nd) == 0 &&
         nvmlDeviceGetComputeRunningProcesses(nd, &n, list) == NVML_SUCCESS &&
         own_pid_listed(list, n) && set_host_pid((int)getpid()) == 0) {
         LOG_INFO("hostPid=%d from a device resolved late", getpid());

@@ -72,6 +72,17 @@ int set_host_pid(int hostpid) {
 }
 static int g_watcher_starts;
 void init_utilization_watcher(void) { g_watcher_starts++; }
+static int g_broker_on, g_broker_pid, g_broker_asks;
+int hostpid_broker_enabled(const char *value) {
+    (void)value;
+    return g_broker_on;
+}
+int hostpid_broker_query_trusted(const char *socket_path, pid_t *host_pid) {
+    (void)socket_path;
+    g_broker_asks++;
+    *host_pid = g_broker_pid;
+    return g_broker_pid > 0 ? 0 : -1;
+}
 static const char *g_pid_ns;
 ssize_t readlink(const char *path, char *buf, size_t size) {
     size_t n = strlen(g_pid_ns);
@@ -99,6 +110,7 @@ static void reset(void) {
     g_host_pid = g_set_calls = g_watcher_starts = 0;
     g_uuid_asked[0] = 0;
     g_pid_ns = "pid:[4026531836]";
+    g_broker_on = g_broker_pid = g_broker_asks = 0;
 }
 
 static void probe(int dev, int created) {
@@ -231,6 +243,28 @@ int main(void) {
     g_before[0] = self;
     hami_core_vk_device_resolved(0);
     check(g_set_calls == 0 && pidfound == 0, "a device resolved late in a PID namespace takes no PID");
+
+    reset();
+    g_pid_ns = "pid:[4026532123]";
+    g_broker_on = 1;
+    g_broker_pid = 5150;
+    hami_core_vk_device_resolved(0);
+    check(g_host_pid == 5150 && pidfound == 1, "a device resolved late asks the broker");
+
+    reset();
+    g_broker_on = 1;
+    g_broker_pid = 5150;
+    g_n_after = 1;
+    g_after[0] = 4242;
+    probe(0, 1);
+    check(g_host_pid == 5150 && g_queries == 0 && g_postinit_locks == 0, "an enabled broker replaces the probe");
+
+    reset();
+    g_broker_on = 1;
+    g_n_after = 1;
+    g_after[0] = 4242;
+    probe(0, 1);
+    check(g_broker_asks == 1 && g_host_pid == 4242, "the probe runs when the broker cannot answer");
 
     reset();
     pidfound = 1;
