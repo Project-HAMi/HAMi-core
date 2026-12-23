@@ -112,10 +112,13 @@ static VKAPI_ATTR void VKAPI_CALL next_destroy(VkInstance i, const VkAllocationC
     g_destroy_calls++;
 }
 
+/* Which name the next layer answers for vkQueueSubmit2, or NULL. */
+static const char *g_submit2_name;
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL next_gipa(VkInstance i, const char *name) {
     (void)i;
     if (strcmp(name, "vkCreateInstance") == 0) return (PFN_vkVoidFunction)next_create;
     if (strcmp(name, "vkDestroyInstance") == 0) return (PFN_vkVoidFunction)next_destroy;
+    if (g_submit2_name && strcmp(name, g_submit2_name) == 0) return (PFN_vkVoidFunction)next_destroy;
     return NULL;
 }
 
@@ -208,6 +211,19 @@ int main(void) {
     CHECK(g_seen_count == 2, "one extension is added");
     CHECK(g_seen_last && strcmp(g_seen_last, "VK_KHR_get_physical_device_properties2") == 0,
           "VK_KHR_get_physical_device_properties2 is added");
+    /* Device commands looked up through the instance are hooked too. */
+    CHECK(vkGetInstanceProcAddr(out, "vkQueueSubmit") == (PFN_vkVoidFunction)hami_vkQueueSubmit,
+          "vkQueueSubmit through the instance is hooked");
+    CHECK(vkGetInstanceProcAddr(out, "vkQueueSubmit2") == NULL &&
+              vkGetInstanceProcAddr(out, "vkQueueSubmit2KHR") == NULL,
+          "vkQueueSubmit2 stays unavailable when the next layer lacks it");
+    g_submit2_name = "vkQueueSubmit2";
+    CHECK(vkGetInstanceProcAddr(out, "vkQueueSubmit2") == (PFN_vkVoidFunction)hami_vkQueueSubmit2,
+          "vkQueueSubmit2 through the instance is hooked");
+    g_submit2_name = "vkQueueSubmit2KHR";
+    CHECK(vkGetInstanceProcAddr(out, "vkQueueSubmit2KHR") == (PFN_vkVoidFunction)hami_vkQueueSubmit2,
+          "vkQueueSubmit2KHR through the instance is hooked");
+    g_submit2_name = NULL;
     PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(out, "vkDestroyInstance");
     CHECK(destroy != NULL, "layer resolves vkDestroyInstance");
     destroy(out, NULL);

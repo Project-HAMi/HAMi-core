@@ -496,6 +496,8 @@ hami_vkEnumerateDeviceLayerProperties(VkPhysicalDevice physicalDevice,
     }                                                                              \
 } while (0)
 
+static PFN_vkVoidFunction next_instance_proc(VkInstance instance, const char *pName);
+
 PFN_vkVoidFunction VKAPI_CALL
 hami_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
     if (!pName) {
@@ -517,6 +519,11 @@ hami_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
     HAMI_HOOK(AllocateMemory);
     HAMI_HOOK(FreeMemory);
     HAMI_HOOK(QueueSubmit);
+    /* vkQueueSubmit2 only when the next layer has it, as in
+     * vkGetDeviceProcAddr; otherwise the command must stay unavailable. */
+    if (strcmp(pName, "vkQueueSubmit2") == 0 || strcmp(pName, "vkQueueSubmit2KHR") == 0) {
+        return next_instance_proc(instance, pName) ? (PFN_vkVoidFunction)hami_vkQueueSubmit2 : NULL;
+    }
     /* Spec-required global entry points that the loader queries with
      * instance=NULL during layer initialization. Returning NULL here
      * caused libcarb.graphics-vulkan to SegFault while assembling the
@@ -525,7 +532,11 @@ hami_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
     HAMI_HOOK(EnumerateInstanceLayerProperties);
     HAMI_HOOK(EnumerateDeviceExtensionProperties);
     HAMI_HOOK(EnumerateDeviceLayerProperties);
+    return next_instance_proc(instance, pName);
+}
 
+/* What the next layer returns for pName on instance. */
+static PFN_vkVoidFunction next_instance_proc(VkInstance instance, const char *pName) {
     hami_instance_dispatch_t d;
     if (hami_instance_snapshot(instance, &d) == 0) {
         return d.next_gipa ? d.next_gipa(instance, pName) : NULL;
