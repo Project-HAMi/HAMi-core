@@ -144,9 +144,9 @@ static int nocuda_nvml_to_cuda(unsigned int nvml_index) {
     for (int cuda = 0; *p != '\0' && cuda < CUDA_DEVICE_MAX_COUNT; cuda++) {
         if (strncmp(p, "GPU-", 4) == 0 || strncmp(p, "MIG-", 4) == 0) return -1;
         char *end;
-        long v = strtol(p, &end, 10);
+        int64_t v = strtol(p, &end, 10);
         if (end == p || (*end != ',' && *end != '\0') ||
-            v < 0 || (unsigned long)v >= nvml_count) {
+            v < 0 || v >= nvml_count) {
             break;
         }
         if ((unsigned int)v == nvml_index) return cuda;
