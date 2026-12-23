@@ -1086,14 +1086,14 @@ void postInit(){
  * initialize the driver (compiler children, tools) do not queue on the lock. */
 static void hostpidInit(void) {
     ensure_post_init();
-    int broker_enabled = hostpid_broker_enabled(
-        getenv("LIBVGPU_HOSTPID_BROKER"));
-    /* Found by the Vulkan probe: probing again would fail. The broker still sizes the context. */
+    /* Found by the Vulkan probe: probing again would fail. Not sized from the
+     * process's NVML usage, which includes its Vulkan memory. */
     if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) == 1) {
-        if (broker_enabled) (void)set_task_pid_from_broker();
         init_utilization_watcher();
         return;
     }
+    int broker_enabled = hostpid_broker_enabled(
+        getenv("LIBVGPU_HOSTPID_BROKER"));
     nvmlReturn_t res;
     if (broker_enabled) {
         res = set_task_pid_from_broker();

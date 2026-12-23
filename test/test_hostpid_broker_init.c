@@ -272,18 +272,11 @@ int main(void) {
     ensure_hostpid();
     expect("allocator map utilization watcher ", 1);
 
-    // The broker is still asked, so the primary context is sized later.
+    // Nor the broker: its PID would size the context from usage that includes Vulkan memory.
     reset("1");
     pidfound = 1;
     ensure_hostpid();
-    expect(broker, 1);
-
-    // A broker that cannot answer does not undo the Vulkan result.
-    reset("1");
-    pidfound = 1;
-    broker_result = NVML_ERROR_UNKNOWN;
-    ensure_hostpid();
-    expect(broker, 1);
+    expect("allocator map utilization watcher ", 1);
 
     reset("1");
     ensure_hostpid();
