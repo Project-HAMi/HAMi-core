@@ -628,8 +628,23 @@ static const struct cuda_procedure *lookup_procedure(const char *name) {
     return procedure_slot(name, strlen(name));
 }
 
+CUresult _cuGetProcAddress(const char *, void **, int, cuuint64_t);
+CUresult _cuGetProcAddress_v2(const char *, void **, int, cuuint64_t, CUdriverProcAddressQueryResult *);
+
 static int resolve_indexed_procedure(const char *symbol, void **pfn, int version, cuuint64_t flags,
                                      CUdriverProcAddressQueryResult *status, int v2, CUresult *result) {
+    /* A self-lookup requests the four-argument ABI before CUDA 12 and the
+     * five-argument ABI from CUDA 12, regardless of which resolver was called. */
+    if (strcmp(symbol, "cuGetProcAddress") == 0) {
+        *result = v2
+            ? CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress_v2, symbol, pfn, version, flags, status)
+            : CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress, symbol, pfn, version, flags);
+        if (*result == CUDA_SUCCESS && *pfn != NULL &&
+            (!v2 || status == NULL || *status == CU_GET_PROC_ADDRESS_SUCCESS)) {
+            *pfn = version < 12000 ? (void *)_cuGetProcAddress : (void *)_cuGetProcAddress_v2;
+        }
+        return 1;
+    }
     const struct cuda_procedure *procedure = lookup_procedure(symbol);
     uint64_t candidates = procedure->streams | procedure->per_thread_streams;
     for (; candidates; candidates &= candidates - 1) {
@@ -713,13 +728,6 @@ CUresult cuGetProcAddress ( const char* symbol, void** pfn, int  cudaVersion, cu
     CUresult result;
     if (resolve_graph_proc(symbol, pfn, cudaVersion, flags, NULL, 0, &result)) return result;
     if (resolve_indexed_procedure(symbol, pfn, cudaVersion, flags, NULL, 0, &result)) return result;
-    if (strcmp(symbol,"cuGetProcAddress")==0) {
-        CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuGetProcAddress,symbol,pfn,cudaVersion,flags); 
-        if (res==CUDA_SUCCESS) {
-            *pfn=_cuGetProcAddress;
-        }
-        return res;
-    }
     if (*pfn==NULL){
         CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuGetProcAddress,symbol,pfn,cudaVersion,flags);
         return res;
