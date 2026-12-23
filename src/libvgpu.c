@@ -1145,7 +1145,8 @@ static void hostpidInit(void) {
         }
     }
 
-    if (res != NVML_SUCCESS) {
+    /* The Vulkan probe may have set it while this waited for the lock. */
+    if (res != NVML_SUCCESS && __atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) != 1) {
         LOG_WARN("SET_TASK_PID FAILED - using container PID for accounting");
         pidfound = 0;
     } else {
