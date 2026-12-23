@@ -125,6 +125,18 @@ static void *probe_thread(void *arg) {
     return NULL;
 }
 
+/* Cancelled inside a probe: the cancel waits for _end. */
+static int g_cancel_go;
+static void *cancelled_thread(void *arg) {
+    struct timespec poll = {.tv_sec = 0, .tv_nsec = 1000 * 1000};
+    hami_core_vk_create_device_begin(0);
+    __atomic_store_n((int *)arg, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_cancel_go, __ATOMIC_ACQUIRE)) nanosleep(&poll, NULL);
+    hami_core_vk_create_device_end(0, 1);
+    for (;;) nanosleep(&poll, NULL);
+    return NULL;
+}
+
 /* Holds a probe open until *arg is set. */
 static int g_hold_entered;
 static void *hold_thread(void *arg) {
@@ -288,6 +300,21 @@ int main(void) {
     hami_core_vk_create_device_end(0, 1);
     pthread_join(t, NULL);
     check(entered == 1, "the second probe runs after the first ends");
+
+    reset();
+    int in_probe = 0;
+    pthread_t victim;
+    void *ret = NULL;
+    pthread_create(&victim, NULL, cancelled_thread, &in_probe);
+    while (!__atomic_load_n(&in_probe, __ATOMIC_ACQUIRE)) nanosleep(&wait, NULL);
+    pthread_cancel(victim);
+    __atomic_store_n(&g_cancel_go, 1, __ATOMIC_RELEASE);
+    pthread_join(victim, &ret);
+    alarm(2);
+    probe(0, 1);
+    alarm(0);
+    check(ret == PTHREAD_CANCELED && g_postinit_locks == 2 && g_postinit_unlocks == 2,
+          "a thread cancelled in vkCreateDevice releases the probe");
 
     /* A child forked while another thread probes can still probe. */
     reset();

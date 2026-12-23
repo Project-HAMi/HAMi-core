@@ -125,8 +125,8 @@ void ensure_post_init(void);
 /* Host PID of a Vulkan-only process: the PID NVML newly lists across vkCreateDevice. */
 static void format_cuda_uuid(const CUuuid *u, char out[48]);
 static pthread_mutex_t g_vk_probe_lock = PTHREAD_MUTEX_INITIALIZER;
-/* Set while this thread holds g_vk_probe_lock. */
-static __thread int t_vk_probe_locked;
+/* Set while this thread holds g_vk_probe_lock, with cancellation off until _end. */
+static __thread int t_vk_probe_locked, t_vk_cancel_state;
 static nvmlProcessInfo_v1_t g_vk_before[SHARED_REGION_MAX_PROCESS_NUM];
 static unsigned int g_vk_n_before;
 static nvmlDevice_t g_vk_probe_dev;
@@ -179,6 +179,7 @@ static int vk_nvml_device(int dev, nvmlDevice_t *out) {
 HAMI_EXPORT void hami_core_vk_create_device_begin(int dev) {
     if (hami_core_init() != 0 || dev < 0) return;
     ensure_post_init();
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &t_vk_cancel_state);
     pthread_mutex_lock(&g_vk_probe_lock);
     t_vk_probe_locked = 1;
     g_vk_probing = 0;
@@ -238,12 +239,15 @@ HAMI_EXPORT void hami_core_vk_create_device_end(int dev, int created) {
         g_vk_probing = 0;
     }
     pthread_mutex_unlock(&g_vk_probe_lock);
+    pthread_setcancelstate(t_vk_cancel_state, NULL);
     if (created) init_utilization_watcher();
 }
 
 HAMI_EXPORT void hami_core_vk_device_resolved(int dev) {
     if (hami_core_init() != 0 || dev < 0) return;
     ensure_post_init();
+    int cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
     pthread_mutex_lock(&g_vk_probe_lock);
     nvmlDevice_t nd;
     nvmlProcessInfo_v1_t list[SHARED_REGION_MAX_PROCESS_NUM];
@@ -255,6 +259,7 @@ HAMI_EXPORT void hami_core_vk_device_resolved(int dev) {
         __atomic_store_n(&pidfound, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_vk_probe_lock);
+    pthread_setcancelstate(cancel_state, NULL);
     init_utilization_watcher();
 }
 
