@@ -473,6 +473,10 @@ int need_cuda_virtualize() {
     if ((s == NULL) || (strlen(s)==0)){
         return 0;
     }
+    /* No CUDA driver: trust CUDA_VISIBLE_DEVICES, as a failed query does. */
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetCount) == NULL) {
+        return 1;
+    }
     int fromenv = getenvcount();
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuDeviceGetCount,&count1);
     if (res != CUDA_SUCCESS) {
