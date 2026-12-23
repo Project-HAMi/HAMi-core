@@ -2858,11 +2858,36 @@ static CUresult async_pool_device(CUmemoryPool pool, CUstream stream,
         }
 #endif
     }
-    *is_device = 1;
-    if (cuCtxGetDevice(dev) == CUDA_SUCCESS) {
+    /* An explicit pool can belong to neither the current nor the stream device.
+     * Query its location only outside capture, where pool attributes are legal. */
+#if CUDA_VERSION >= 13020
+    if (pool != NULL && CUDA_FIND_ENTRY(cuda_library_entry, cuMemPoolGetAttribute) != NULL) {
+        CUstreamCaptureStatus cap;
+        cuuint64_t id;
+        CUgraph graph;
+        CUresult res = graph_capture_info(stream, &cap, &id, &graph);
+        if (res != CUDA_SUCCESS) return res;
+        if (cap != CU_STREAM_CAPTURE_STATUS_NONE) return CUDA_ERROR_NOT_SUPPORTED;
+
+        CUmemLocationType type;
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolGetAttribute, pool,
+                                 CU_MEMPOOL_ATTR_LOCATION_TYPE, &type);
+        if (res != CUDA_SUCCESS) return res;
+        if (type == CU_MEM_LOCATION_TYPE_HOST || type == CU_MEM_LOCATION_TYPE_HOST_NUMA ||
+            type == CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT) {
+            *is_device = 0;
+            return CUDA_SUCCESS;
+        }
+        if (type != CU_MEM_LOCATION_TYPE_DEVICE) return CUDA_ERROR_NOT_SUPPORTED;
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolGetAttribute, pool,
+                                 CU_MEMPOOL_ATTR_LOCATION_ID, dev);
+        if (res != CUDA_SUCCESS) return res;
+        if (*dev < 0 || *dev >= CUDA_DEVICE_MAX_COUNT) return CUDA_ERROR_INVALID_DEVICE;
+        *is_device = 1;
         return CUDA_SUCCESS;
     }
-    return resolve_stream_device(stream, dev);
+#endif
+    return pool == NULL ? CUDA_ERROR_INVALID_VALUE : CUDA_ERROR_NOT_SUPPORTED;
 }
 
 /** Reserve captured allocation quota before native caller-pool allocation. */
