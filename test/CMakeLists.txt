@@ -184,7 +184,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_mem_create_device"
             OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch"
             OR TEST_TARGET_NAME STREQUAL "test_host_alloc_over_limit"
-            OR TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup")
+            OR TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup"
+            OR TEST_TARGET_NAME STREQUAL "test_async_pool_limits")
         add_executable(${TEST_TARGET_NAME}
             ${TEST_SCRIPT}
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/memory.c
@@ -198,7 +199,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 OR TEST_TARGET_NAME STREQUAL "test_mem_create_device"
                 OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch"
                 OR TEST_TARGET_NAME STREQUAL "test_host_alloc_over_limit"
-                OR TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup")
+                OR TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup"
+                OR TEST_TARGET_NAME STREQUAL "test_async_pool_limits")
             target_sources(${TEST_TARGET_NAME} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/allocator/allocator.c)
         endif()
@@ -210,7 +212,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         # pull in unrelated driver/accounting dependencies.
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections")
-        if (TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup")
+        if (TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup"
+                OR TEST_TARGET_NAME STREQUAL "test_async_pool_limits")
             set_property(TARGET ${TEST_TARGET_NAME} APPEND_STRING PROPERTY
                 LINK_FLAGS " -Wl,--wrap=malloc,--wrap=free")
         endif()
@@ -487,6 +490,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch"
             OR TEST_TARGET_NAME STREQUAL "test_host_alloc_over_limit"
             OR TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup"
+            OR TEST_TARGET_NAME STREQUAL "test_async_pool_limits"
             OR TEST_TARGET_NAME STREQUAL "test_device_get_count_error"
             OR TEST_TARGET_NAME STREQUAL "test_device_total_mem"
             OR TEST_TARGET_NAME STREQUAL "test_primary_context_charge"
@@ -876,6 +880,9 @@ set_tests_properties(host_alloc_over_limit PROPERTIES TIMEOUT 10)
 
 add_test(NAME async_alloc_cleanup COMMAND test_async_alloc_cleanup)
 set_tests_properties(async_alloc_cleanup PROPERTIES TIMEOUT 10)
+
+add_test(NAME async_pool_limits COMMAND test_async_pool_limits)
+set_tests_properties(async_pool_limits PROPERTIES TIMEOUT 10)
 
 add_test(NAME module_accounting COMMAND test_module_accounting)
 set_tests_properties(module_accounting PROPERTIES TIMEOUT 10)

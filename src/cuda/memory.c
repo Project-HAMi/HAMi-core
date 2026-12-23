@@ -1438,6 +1438,7 @@ CUresult cuMemPoolDestroy(CUmemoryPool pool) {
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolDestroy, pool);
     if (res == CUDA_SUCCESS) {
         mem_pool_forget(pool);
+        async_pool_limit_forget(pool);
     }
     return res;
 }

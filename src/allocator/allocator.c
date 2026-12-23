@@ -824,10 +824,13 @@ int free_raw(CUdeviceptr dptr) {
     return remove_chunk(device_overallocated, dptr);
 }
 
+static void async_pool_limit_release(CUdevice dev, CUmemoryPool pool, size_t size);
+
 int remove_chunk_async(
     allocated_list *a_list, CUdeviceptr dptr, CUstream hStream) {
     size_t t_size;
     CUdevice t_dev;
+    CUmemoryPool t_pool;
     allocated_list_entry *val = allocated_list_find(a_list, dptr);
     if (val != NULL) {
         t_size=val->entry->length;
@@ -838,12 +841,14 @@ int remove_chunk_async(
          * misattribute the release and leave the usage charged, which
          * later surfaces as a spurious OOM. */
         t_dev = val->entry->dev;
+        t_pool = val->entry->pool;
         CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFreeAsync, dptr, hStream);
         if (res != CUDA_SUCCESS) {
             return res;
         }
         LIST_REMOVE(a_list,val);
         a_list->limit-=t_size;
+        async_pool_limit_release(t_dev, t_pool, t_size);
         rm_gpu_device_memory_usage(getpid(), t_dev, t_size, 2);
         return 0;
     }
@@ -2450,10 +2455,95 @@ static void free_untracked_async_entry(allocated_list_entry *e,
     free(e);
 }
 
-/* Track an allocated async chunk and account it against its pool's high-water
- * limit. Call with mutex held. */
-static int account_async_chunk(allocated_list_entry *e, size_t size, CUmemoryPool pool, CUstream hStream) {
-    size_t poollimit = 0;
+typedef struct async_pool_limit_entry {
+    CUdevice dev;
+    CUmemoryPool pool;
+    size_t charged;
+    size_t live_chunks;
+    struct async_pool_limit_entry *next;
+} async_pool_limit_entry;
+
+/* Per-(device, pool) async high-water accounting. Guarded by mutex. */
+static async_pool_limit_entry *async_pool_limits;
+static pthread_once_t async_pool_limits_atfork_once = PTHREAD_ONCE_INIT;
+
+static void reset_async_pool_limits_after_fork(void) {
+    while (async_pool_limits != NULL) {
+        async_pool_limit_entry *next = async_pool_limits->next;
+        free(async_pool_limits);
+        async_pool_limits = next;
+    }
+}
+
+static void register_async_pool_limits_atfork(void) {
+    pthread_atfork(NULL, NULL, reset_async_pool_limits_after_fork);
+}
+
+static async_pool_limit_entry *async_pool_limit_acquire(
+    CUdevice dev, CUmemoryPool pool, async_pool_limit_entry *spare) {
+    pthread_once(&async_pool_limits_atfork_once, register_async_pool_limits_atfork);
+    for (async_pool_limit_entry *cur = async_pool_limits; cur != NULL; cur = cur->next) {
+        if (cur->dev == dev && cur->pool == pool) {
+            free(spare);
+            return cur;
+        }
+    }
+    spare->dev = dev;
+    spare->pool = pool;
+    spare->charged = 0;
+    spare->live_chunks = 0;
+    spare->next = async_pool_limits;
+    async_pool_limits = spare;
+    return spare;
+}
+
+static void async_pool_limit_release(CUdevice dev, CUmemoryPool pool, size_t size) {
+    async_pool_limit_entry **pp = &async_pool_limits;
+    while (*pp != NULL) {
+        async_pool_limit_entry *cur = *pp;
+        if (cur->dev == dev && cur->pool == pool) {
+            if (cur->charged >= size) {
+                cur->charged -= size;
+            } else {
+                cur->charged = 0;
+            }
+            if (cur->live_chunks > 0) {
+                cur->live_chunks--;
+            }
+            if (cur->live_chunks == 0 && cur->charged == 0) {
+                *pp = cur->next;
+                free(cur);
+            }
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+void async_pool_limit_forget(CUmemoryPool pool) {
+    if (pool == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&mutex);
+    async_pool_limit_entry **pp = &async_pool_limits;
+    while (*pp != NULL) {
+        async_pool_limit_entry *cur = *pp;
+        if (cur->pool == pool && cur->live_chunks == 0) {
+            *pp = cur->next;
+            free(cur);
+        } else {
+            pp = &(*pp)->next;
+        }
+    }
+    pthread_mutex_unlock(&mutex);
+}
+
+/* Track an allocated async chunk and account it against its (device, pool)'s
+ * reserved high-water limit. Takes ownership of spare. Call with mutex held. */
+static int account_async_chunk(allocated_list_entry *e, size_t size,
+                               CUmemoryPool pool, CUstream hStream,
+                               async_pool_limit_entry *spare) {
+    cuuint64_t poollimit = 0;
     /* cuMemPoolGetAttribute is illegal while the stream is capturing and
      * invalidates the capture. The graph owns the memory: charge it to the
      * graph. The pointer is not kept in device_allocasync: its free is passed
@@ -2463,6 +2553,7 @@ static int account_async_chunk(allocated_list_entry *e, size_t size, CUmemoryPoo
     CUgraph capgraph;
     graph_capture_info(hStream, &cap, &capid, &capgraph);
     if (cap != CU_STREAM_CAPTURE_STATUS_NONE) {
+        free(spare);
         if (capgraph != NULL) {
             if (graph_record(capgraph, e->entry->dev, size, e->entry->address, capid) != 0) {
                 free_untracked_async_entry(e, hStream, 1);
@@ -2478,22 +2569,25 @@ static int account_async_chunk(allocated_list_entry *e, size_t size, CUmemoryPoo
                              CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH, &poollimit);
     if (res != CUDA_SUCCESS) {
         LOG_ERROR("cuMemPoolGetAttribute failed res=%d", res);
+        free(spare);
         free_untracked_async_entry(e, hStream, 1);
         return res;
     }
-    if (poollimit != 0) {
-        if (poollimit > device_allocasync->limit) {
-            size_t allocsize = (poollimit - device_allocasync->limit < size)
-                               ? poollimit - device_allocasync->limit : size;
+    async_pool_limit_entry *ps = async_pool_limit_acquire(e->entry->dev, pool, spare);
+    if (poollimit > ps->charged) {
+        size_t delta = poollimit - ps->charged;
+        size_t allocsize = delta < size ? delta : size;
+        if (allocsize > 0) {
             add_gpu_device_memory_usage(getpid(), e->entry->dev, allocsize, 2);
-            device_allocasync->limit = device_allocasync->limit + allocsize;
-            e->entry->length = allocsize;
-        } else {
-            e->entry->length = 0;
+            ps->charged += allocsize;
+            device_allocasync->limit += allocsize;
         }
+        e->entry->length = allocsize;
     } else {
         e->entry->length = 0;
     }
+    e->entry->pool = pool;
+    ps->live_chunks++;
     LIST_ADD(device_allocasync, e);
     return 0;
 }
@@ -2605,9 +2699,15 @@ int add_chunk_async(CUdeviceptr *address, size_t size, CUstream hStream) {
     if (new_allocated_list_entry(&e, addr, size, dev) != 0) {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
+    async_pool_limit_entry *spare = malloc(sizeof(*spare));
+    if (spare == NULL) {
+        free_untracked_async_entry(e, hStream, 0);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemAllocAsync, &e->entry->address, size, hStream);
     if (res != CUDA_SUCCESS) {
         LOG_ERROR("cuMemAllocAsync failed res=%d", res);
+        free(spare);
         free_untracked_async_entry(e, hStream, 0);
         return res;
     }
@@ -2618,11 +2718,12 @@ int add_chunk_async(CUdeviceptr *address, size_t size, CUstream hStream) {
         : CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetMemPool, &pool, dev);
     if (res != CUDA_SUCCESS) {
         LOG_ERROR("cuDeviceGetMemPool failed res=%d", res);
+        free(spare);
         free_untracked_async_entry(e, hStream, 1);
         return res;
     }
     CUdeviceptr allocated = e->entry->address;
-    res = account_async_chunk(e, size, pool, hStream);
+    res = account_async_chunk(e, size, pool, hStream, spare);
     if (res == CUDA_SUCCESS) {
         *address = allocated;
     }
@@ -2764,16 +2865,22 @@ int add_chunk_from_pool_async(CUdeviceptr *address, size_t size, CUmemoryPool po
     if (new_allocated_list_entry(&e, addr, size, dev) != 0) {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
+    async_pool_limit_entry *spare = malloc(sizeof(*spare));
+    if (spare == NULL) {
+        free_untracked_async_entry(e, hStream, 0);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemAllocFromPoolAsync,
                              &e->entry->address, size, pool, hStream);
     if (res != CUDA_SUCCESS) {
         LOG_ERROR("cuMemAllocFromPoolAsync failed res=%d", res);
+        free(spare);
         free_untracked_async_entry(e, hStream, 0);
         return res;
     }
     CUdeviceptr allocated = e->entry->address;
     /* Account against the caller's pool, not the default. */
-    res = account_async_chunk(e, size, pool, hStream);
+    res = account_async_chunk(e, size, pool, hStream, spare);
     if (res == CUDA_SUCCESS) {
         *address = allocated;
     }
