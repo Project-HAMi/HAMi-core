@@ -32,7 +32,7 @@ int cuda_driver_loaded(void) {
     return 0;
 }
 
-/* What postInit does with the device map; allocator setup is not under test. */
+/* Only the device map part of postInit. */
 void ensure_post_init(void) {
     post_init_calls++;
     map_cuda_visible_devices();
@@ -69,10 +69,10 @@ CUresult cuDeviceGetUuid(CUuuid *uuid, CUdevice dev) {
     return CUDA_ERROR_UNKNOWN;
 }
 
-/* Raw form of GPU-00000001-0000-0000-0000-000000000000 (NVML index 1). */
+/* UUID of NVML 1. */
 static const uint8_t gpu1[16] = {0, 0, 0, 1};
 
-/* The fixture fails the first nvmlInit, so the first call is still pending. */
+/* The fixture fails the first nvmlInit. */
 static void init_core(void) {
     check(hami_core_init() == -1, "first init is pending while nvmlInit fails");
     check(post_init_calls == 0, "no postInit before nvmlInit succeeds");
@@ -139,8 +139,6 @@ int main(int argc, char **argv) {
         check(hami_core_nvml_to_cuda(0) == -1, "an empty list hides NVML 0");
         check(hami_core_nvml_to_cuda(1) == -1, "an empty list hides NVML 1");
     } else if (strcmp(mode, "wide") == 0) {
-        /* 17 GPUs: NVML 16 has no HAMi-core slot, and NVML 0 after it is
-         * still CUDA 1. */
         check(hami_core_nvml_to_cuda(16) == -1, "NVML 16 has no slot");
         check(hami_core_nvml_to_cuda(0) == 1, "NVML 0 after index 16 is CUDA 1");
         check(cuda_to_nvml_map(1) == 0, "CUDA 1 charges NVML 0");

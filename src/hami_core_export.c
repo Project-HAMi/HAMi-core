@@ -40,7 +40,7 @@ static void register_atfork(void) {
     pthread_atfork(NULL, NULL, core_after_fork_child);
 }
 
-/* No CUDA driver: initialize through NVML, retried while nvmlInit fails. */
+/* No libcuda: initialize through NVML. */
 static int core_init_nocuda(void) {
     if (nvmlInit_v2() != NVML_SUCCESS) return CORE_PENDING;
     ensure_post_init();
@@ -128,13 +128,8 @@ static void format_cuda_uuid(const CUuuid *u, char out[48]) {
              b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
 }
 
-/* CUDA ordinal without the driver: CUDA_VISIBLE_DEVICES order (stopping at
- * the first invalid entry, as CUDA does), or NVML order when unset. An empty
- * value hides every device, as it does for CUDA. UUID and MIG entries are not
- * resolved without the driver: the device stays untracked (-1), as it was
- * before this path existed, instead of having its allocations refused.
- * HAMi-core keeps slots for CUDA_DEVICE_MAX_COUNT devices: a GPU past them
- * stays untracked, and the entries after it still count. */
+/* CUDA ordinal from CUDA_VISIBLE_DEVICES without libcuda. UUID, MIG and
+ * indices past CUDA_DEVICE_MAX_COUNT stay untracked (-1). */
 static int nocuda_nvml_to_cuda(unsigned int nvml_index) {
     unsigned int nvml_count = 0;
     if (nvmlDeviceGetCount_v2(&nvml_count) != NVML_SUCCESS) return -2;

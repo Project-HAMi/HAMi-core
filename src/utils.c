@@ -421,17 +421,13 @@ int parse_cuda_visible_env() {
                     numeric = 0;
                     break;
                 }
-                /* An index of CUDA_DEVICE_MAX_COUNT or more has no slot and
-                 * stays as it is, so it is never charged to another GPU. */
+                /* An index >= CUDA_DEVICE_MAX_COUNT has no slot. */
                 map[count] = (int)tmp;
                 count++;
             }
         }
         if (!numeric) {
-            /* Keep the entries before the first one that is not a plain
-             * index: CUDA stops at an invalid entry, so those are the devices
-             * it numbers. The slots after them keep identity rather than
-             * send every device to NVML index 0, which atoi made of a UUID. */
+            /* CUDA stops at the first invalid entry. */
             LOG_WARN("CUDA_VISIBLE_DEVICES has a non-index entry; mapping only the entries before it");
         }
     }
@@ -474,7 +470,7 @@ int need_cuda_virtualize() {
     if ((s == NULL) || (strlen(s)==0)){
         return 0;
     }
-    /* No CUDA driver: trust CUDA_VISIBLE_DEVICES, as a failed query does. */
+    /* No libcuda: trust CUDA_VISIBLE_DEVICES. */
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetCount) == NULL) {
         return 1;
     }

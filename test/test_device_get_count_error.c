@@ -18,8 +18,7 @@ int main(void) {
     g_log_level = 4; /* Evaluate debug log arguments, where the bug lived. */
     cuda_library_entry[OVERRIDE_cuDeviceGetCount].fn_ptr = driver_count;
 
-    /* No-CUDA mode: the memory limit counts a refusal through cuDeviceGet,
-     * which must fail instead of calling the empty entry. */
+    /* No libcuda: cuDeviceGet must fail, not call a NULL entry. */
     CUdevice dev = 7;
     if (cuDeviceGet(&dev, 0) != CUDA_ERROR_NOT_INITIALIZED || dev != 7) {
         fprintf(stderr, "cuDeviceGet without the driver entry did not fail cleanly\n");
