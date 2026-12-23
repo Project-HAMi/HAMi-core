@@ -1,7 +1,8 @@
 // Copyright 2026 The HAMi Authors.
 /*
  * GPU-free regression test for nvmlDeviceGetMemoryInfo and
- * nvmlDeviceGetMemoryInfo_v2 with a NULL output pointer (issue #443).
+ * nvmlDeviceGetMemoryInfo_v2 with a NULL output pointer (issue #443), and
+ * for the v2 fields adding up to the limited total.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -11,6 +12,7 @@
 #define TEST_DEVICE ((nvmlDevice_t)0x1)
 #define DRV_TOTAL (UINT64_C(24) << 30)
 #define DRV_FREE (UINT64_C(20) << 30)
+#define DRV_RESERVED (UINT64_C(512) << 20)
 #define TEST_LIMIT (UINT64_C(8) << 30)
 #define TEST_USAGE (UINT64_C(2) << 30)
 
@@ -58,8 +60,8 @@ static nvmlReturn_t stub_mem_info_v2(nvmlDevice_t device,
     drv_v2_calls++;
     memory->total = DRV_TOTAL;
     memory->free = DRV_FREE;
-    memory->used = DRV_TOTAL - DRV_FREE;
-    memory->reserved = 0;
+    memory->reserved = DRV_RESERVED;
+    memory->used = DRV_TOTAL - DRV_FREE - DRV_RESERVED;
     return NVML_SUCCESS;
 }
 
@@ -103,6 +105,9 @@ int main(void) {
     EXPECT(m2.total == TEST_LIMIT);
     EXPECT(m2.used == TEST_USAGE);
     EXPECT(m2.free == TEST_LIMIT - TEST_USAGE);
+    /* The driver's reserve is outside the limit: the fields add up to it. */
+    EXPECT(m2.reserved == 0);
+    EXPECT(m2.reserved + m2.used + m2.free == m2.total);
 
     if (failures != 0) {
         return 1;

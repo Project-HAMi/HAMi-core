@@ -303,6 +303,8 @@ static CUresult begin_array_allocation(size_t bytes, array_allocation_t **alloca
     CUdevice device;
     CUresult res;
 
+    /* Arrays take whole pages like other allocations. */
+    bytes = device_alloc_charge(bytes);
     memory_op_enter();
     res = cuCtxGetDevice(&device);
     if (res != CUDA_SUCCESS) {
@@ -599,7 +601,7 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInByt
         if (guess_pitch > SIZE_MAX / Height) {
             return CUDA_ERROR_OUT_OF_MEMORY;
         }
-        bytesize = guess_pitch * Height;
+        bytesize = device_alloc_charge(guess_pitch * Height);
     }
     size_t actual;
     memory_op_enter();
@@ -620,7 +622,7 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInByt
         memory_op_leave();
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    actual = *pPitch * Height;
+    actual = device_alloc_charge(*pPitch * Height);
     if (actual > bytesize) {
         if (reserve_device_memory(dev, actual - bytesize) != 0) {
             rollback_pitch_alloc(dev, *dptr, bytesize);
@@ -1105,18 +1107,29 @@ CUresult cuMemCreate ( CUmemGenericAllocationHandle* handle, size_t size, const 
         return CUDA_OVERRIDE_CALL(cuda_library_entry,
             cuMemCreate, handle, size, prop, flags);
     }
-    LOG_INFO("cuMemCreate:%lld:%d", size, prop->location.id);
     ENSURE_RUNNING();
     /*
-     * cuMemCreate allocates physical memory on prop->location.id regardless of
+     * cuMemCreate allocates physical memory on the target device regardless of
      * which context is current on the calling thread. Skip device accounting
      * for non-device locations or out-of-range ordinals (including -1, which
      * oom_check treats as the current context device) so native driver
      * validation is preserved.
      */
-    CUdevice dev = prop->location.id;
-    int do_oom_check = (prop->location.type == CU_MEM_LOCATION_TYPE_DEVICE &&
-                        dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT);
+    CUdevice dev = 0;
+    int do_oom_check = 0;
+    if (prop->location.type == CU_MEM_LOCATION_TYPE_DEVICE) {
+        dev = prop->location.id;
+        do_oom_check = (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT);
+        LOG_INFO("cuMemCreate:%lld:%d", size, dev);
+#if CUDA_VERSION >= 13040
+    } else if (prop->location.type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN) {
+        dev = prop->location.localized.deviceId;
+        do_oom_check = (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT);
+        LOG_INFO("cuMemCreate:%lld:%d", size, dev);
+#endif
+    } else {
+        LOG_INFO("cuMemCreate:%lld:%d", size, prop->location.id);
+    }
     if (do_oom_check &&
         CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetCount) != NULL) {
         int count = 0;
@@ -1129,6 +1142,23 @@ CUresult cuMemCreate ( CUmemGenericAllocationHandle* handle, size_t size, const 
             do_oom_check = 0;
         }
     }
+#if CUDA_VERSION >= 13040
+    if (do_oom_check &&
+        prop->location.type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN &&
+        CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetAttribute) != NULL) {
+        int domain_count = 0;
+        CUresult valid = CUDA_OVERRIDE_CALL(cuda_library_entry,
+            cuDeviceGetAttribute, &domain_count,
+            CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT, dev);
+        if (valid != CUDA_SUCCESS) {
+            return valid;
+        }
+        if (domain_count <= 0 ||
+            (int)prop->location.localized.localityDomainId >= domain_count) {
+            do_oom_check = 0;
+        }
+    }
+#endif
     if (do_oom_check) {
         memory_op_enter();
     }
@@ -1409,6 +1439,7 @@ CUresult cuMemPoolDestroy(CUmemoryPool pool) {
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolDestroy, pool);
     if (res == CUDA_SUCCESS) {
         mem_pool_forget(pool);
+        async_pool_limit_forget(pool);
     }
     return res;
 }

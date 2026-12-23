@@ -17,6 +17,7 @@ struct allocated_device_memory_struct{
      * teardown does not free it (VMM handles, stream-ordered memory). */
     CUcontext ctx;
     cuuint64_t ctx_id;
+    CUmemoryPool pool;
 };
 typedef struct allocated_device_memory_struct allocated_device_memory;
 
@@ -25,6 +26,8 @@ struct allocated_list_entry_struct{
     struct allocated_list_entry_struct *next,*prev;
     /* Next entry in the same address index bucket, oldest first. */
     struct allocated_list_entry_struct *bucket_next;
+    /* Nonzero only while cuMemFree is outside the allocator lock. */
+    uint64_t free_id;
 };
 typedef struct allocated_list_entry_struct allocated_list_entry;
 
@@ -40,6 +43,22 @@ struct allocated_list_struct{
     size_t bucket_count;
 };
 typedef struct allocated_list_struct allocated_list;
+
+/*
+ * The driver packs device allocations of up to 1 MiB together, but gives a
+ * larger one whole 2 MiB pages of its own: 1 MiB + 1 byte takes 2 MiB and
+ * 4 MiB + 1 byte takes 6 MiB. device_alloc_charge is what such an
+ * allocation takes, so that is what counts against the limit.
+ */
+#define DEVICE_PAGE_SIZE ((size_t)2 << 20)
+#define DEVICE_PAGE_MIN_ALLOC ((size_t)1 << 20)
+
+static inline size_t device_alloc_charge(size_t size) {
+    if (size <= DEVICE_PAGE_MIN_ALLOC || size > SIZE_MAX - (DEVICE_PAGE_SIZE - 1)) {
+        return size;
+    }
+    return (size + DEVICE_PAGE_SIZE - 1) & ~(DEVICE_PAGE_SIZE - 1);
+}
 
 #define ALLOCATED_LIST_MIN_BUCKETS 64
 
@@ -114,13 +133,13 @@ static inline void allocated_list_index_remove(allocated_list *list, allocated_l
     e->bucket_next = NULL;
 }
 
-/* The oldest entry for address, as a walk from the head would find it. */
-static inline allocated_list_entry *allocated_list_find(allocated_list *list, CUdeviceptr address) {
+static inline allocated_list_entry *allocated_list_find_by_free_id(
+    allocated_list *list, CUdeviceptr address, uint64_t free_id) {
     allocated_list_entry *e;
 
     if (list->buckets == NULL) {
         for (e = list->head; e != NULL; e = e->next) {
-            if (e->entry->address == address) {
+            if (e->entry->address == address && e->free_id == free_id) {
                 return e;
             }
         }
@@ -128,11 +147,16 @@ static inline allocated_list_entry *allocated_list_find(allocated_list *list, CU
     }
     for (e = list->buckets[allocated_list_bucket(list->bucket_count, address)];
          e != NULL; e = e->bucket_next) {
-        if (e->entry->address == address) {
+        if (e->entry->address == address && e->free_id == free_id) {
             return e;
         }
     }
     return NULL;
+}
+
+/* The oldest entry for this address that is not already being freed. */
+static inline allocated_list_entry *allocated_list_find(allocated_list *list, CUdeviceptr address) {
+    return allocated_list_find_by_free_id(list, address, 0);
 }
 
 extern allocated_list *device_overallocated;
@@ -182,9 +206,11 @@ extern pthread_mutex_t mutex;
     __list_entry->entry->dev = __dev;                                          \
     __list_entry->entry->ctx = NULL;                                           \
     __list_entry->entry->ctx_id = 0;                                           \
+    __list_entry->entry->pool = NULL;                                          \
     __list_entry->next=NULL;                                                   \
     __list_entry->prev=NULL;                                                   \
     __list_entry->bucket_next = NULL;                                          \
+    __list_entry->free_id = 0;                                                 \
 }
 
 #define LIST_ADD(list,__entry) { \
@@ -352,6 +378,8 @@ int remove_chunk_only(CUdeviceptr address);
 void chunk_context_destroyed(CUcontext ctx, cuuint64_t id);
 void chunk_primary_context(CUdevice dev, CUcontext ctx);
 void chunk_primary_context_released(CUdevice dev, int reset);
+int chunk_green_context(CUcontext ctx, cuuint64_t id, CUdevice dev);
+void chunk_green_context_destroyed(CUcontext ctx, cuuint64_t id);
 
 /* VMM accounting: the charge from cuMemCreate is dropped only after the
  * handle is fully released and all of its mappings are unmapped. */
@@ -371,6 +399,7 @@ mem_pool_device_entry *mem_pool_prepare_device(CUdevice dev);
 mem_pool_device_entry *mem_pool_prepare_host(void);
 void mem_pool_commit_device(mem_pool_device_entry *entry, CUmemoryPool pool);
 void mem_pool_forget(CUmemoryPool pool);
+void async_pool_limit_forget(CUmemoryPool pool);
 
 // Checks memory type
 int check_memory_type(CUdeviceptr address);

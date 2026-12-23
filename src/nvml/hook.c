@@ -382,6 +382,9 @@ nvmlReturn_t _nvmlDeviceGetMemoryInfo(nvmlDevice_t device,void* memory,int versi
             ((nvmlMemory_v2_t *)memory)->free = (actual_limit > clamped) ? (actual_limit - clamped) : 0;
             ((nvmlMemory_v2_t *)memory)->total = actual_limit;
             ((nvmlMemory_v2_t *)memory)->used = clamped;
+            /* NVML defines total = reserved + used + free. The driver's
+             * reserve is outside the limit, so it is not part of this total. */
+            ((nvmlMemory_v2_t *)memory)->reserved = 0;
             return NVML_SUCCESS;
         }
     }

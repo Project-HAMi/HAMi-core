@@ -72,7 +72,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_init"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_concurrency"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_mapping"
-            OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry")
+            OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry"
+            OR TEST_TARGET_NAME STREQUAL "test_core_nocuda")
         # Focused regression tests built against the production sources they
         # exercise; section GC drops unrelated GPU-facing production functions.
         # PID lookup lives in utils.c, init routing in libvgpu.c, and the
@@ -113,6 +114,12 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
             target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
                 HOSTPID_FALLBACK_LOCK_TESTING)
+        elseif (TEST_TARGET_NAME STREQUAL "test_core_nocuda")
+            add_executable(${TEST_TARGET_NAME}
+                ${TEST_SCRIPT}
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/hami_core_export.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_memory_limit.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
         elseif (TEST_TARGET_NAME STREQUAL "test_hostpid_broker_init")
             add_executable(${TEST_TARGET_NAME}
                 ${TEST_SCRIPT}
@@ -171,12 +178,14 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections,--wrap=hostpid_broker_acquire_driver_admission_trusted")
     elseif (TEST_TARGET_NAME STREQUAL "test_cuda_memory_compat"
+            OR TEST_TARGET_NAME STREQUAL "test_vmm_locality_domain"
             OR TEST_TARGET_NAME STREQUAL "test_cuda_null_args"
             OR TEST_TARGET_NAME STREQUAL "test_cuda_ptsz_wrappers"
             OR TEST_TARGET_NAME STREQUAL "test_mem_create_device"
             OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch"
             OR TEST_TARGET_NAME STREQUAL "test_host_alloc_over_limit"
-            OR TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup")
+            OR TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup"
+            OR TEST_TARGET_NAME STREQUAL "test_async_pool_limits")
         add_executable(${TEST_TARGET_NAME}
             ${TEST_SCRIPT}
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/memory.c
@@ -186,10 +195,12 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/graph.c
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/stream.c)
         elseif (TEST_TARGET_NAME STREQUAL "test_cuda_memory_compat"
+                OR TEST_TARGET_NAME STREQUAL "test_vmm_locality_domain"
                 OR TEST_TARGET_NAME STREQUAL "test_mem_create_device"
                 OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch"
                 OR TEST_TARGET_NAME STREQUAL "test_host_alloc_over_limit"
-                OR TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup")
+                OR TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup"
+                OR TEST_TARGET_NAME STREQUAL "test_async_pool_limits")
             target_sources(${TEST_TARGET_NAME} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/allocator/allocator.c)
         endif()
@@ -201,7 +212,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         # pull in unrelated driver/accounting dependencies.
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections")
-        if (TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup")
+        if (TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup"
+                OR TEST_TARGET_NAME STREQUAL "test_async_pool_limits")
             set_property(TARGET ${TEST_TARGET_NAME} APPEND_STRING PROPERTY
                 LINK_FLAGS " -Wl,--wrap=malloc,--wrap=free")
         endif()
@@ -472,11 +484,13 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_utilization_nvml_index"
             OR TEST_TARGET_NAME STREQUAL "test_rate_limiter_recent_kernel"
             OR TEST_TARGET_NAME STREQUAL "test_cuda_memory_compat"
+            OR TEST_TARGET_NAME STREQUAL "test_vmm_locality_domain"
             OR TEST_TARGET_NAME STREQUAL "test_cuda_null_args"
             OR TEST_TARGET_NAME STREQUAL "test_mem_create_device"
             OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch"
             OR TEST_TARGET_NAME STREQUAL "test_host_alloc_over_limit"
             OR TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup"
+            OR TEST_TARGET_NAME STREQUAL "test_async_pool_limits"
             OR TEST_TARGET_NAME STREQUAL "test_device_get_count_error"
             OR TEST_TARGET_NAME STREQUAL "test_device_total_mem"
             OR TEST_TARGET_NAME STREQUAL "test_primary_context_charge"
@@ -496,7 +510,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_module_accounting"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_mapping"
             OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry"
-            OR TEST_TARGET_NAME STREQUAL "test_driver_admission_cancel")
+            OR TEST_TARGET_NAME STREQUAL "test_driver_admission_cancel"
+            OR TEST_TARGET_NAME STREQUAL "test_core_nocuda")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -lpthread -ldl)
     elseif (TEST_TARGET_NAME STREQUAL "test_cuda_version_map"
             OR TEST_TARGET_NAME STREQUAL "test_library_loader_null")
@@ -717,6 +732,11 @@ set_tests_properties(nvml_map_restore_retry nvml_map_restore_populated
     PROPERTIES TIMEOUT 10
     ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:nvml_retry_fixture>")
 
+# Without libcuda.so.1 (a graphics-only container) HAMi-core reports no CUDA
+# device and never calls the CUDA driver.
+add_test(NAME core_nocuda COMMAND test_core_nocuda)
+set_tests_properties(core_nocuda PROPERTIES TIMEOUT 10)
+
 add_test(NAME hostpid_broker
     COMMAND test_hostpid_broker)
 set_tests_properties(hostpid_broker PROPERTIES TIMEOUT 20)
@@ -750,6 +770,9 @@ add_test(NAME rate_limiter_recent_kernel
     COMMAND test_rate_limiter_recent_kernel)
 set_tests_properties(rate_limiter_recent_kernel PROPERTIES TIMEOUT 20)
 if (TARGET vgpu)
+    add_test(NAME vgpu_needed
+        COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vgpu_needed.sh $<TARGET_FILE:vgpu>)
+    set_tests_properties(vgpu_needed PROPERTIES TIMEOUT 10)
     add_test(NAME dlsym_rtld_next_preloaded
         COMMAND test_dlsym_rtld_next)
     add_test(NAME dlsym_hook_exports COMMAND test_dlsym_rtld_next hooks)
@@ -805,6 +828,10 @@ add_test(NAME cuda_memory_compat COMMAND test_cuda_memory_compat)
 set_tests_properties(cuda_memory_compat PROPERTIES
     ENVIRONMENT "LIBCUDA_LOG_LEVEL=4"
     TIMEOUT 10)
+add_test(NAME vmm_locality_domain COMMAND test_vmm_locality_domain)
+set_tests_properties(vmm_locality_domain PROPERTIES
+    ENVIRONMENT "LIBCUDA_LOG_LEVEL=4"
+    TIMEOUT 10)
 
 add_test(NAME array_memory_accounting COMMAND test_array_memory_accounting)
 set_tests_properties(array_memory_accounting PROPERTIES TIMEOUT 10)
@@ -853,6 +880,9 @@ set_tests_properties(host_alloc_over_limit PROPERTIES TIMEOUT 10)
 
 add_test(NAME async_alloc_cleanup COMMAND test_async_alloc_cleanup)
 set_tests_properties(async_alloc_cleanup PROPERTIES TIMEOUT 10)
+
+add_test(NAME async_pool_limits COMMAND test_async_pool_limits)
+set_tests_properties(async_pool_limits PROPERTIES TIMEOUT 10)
 
 add_test(NAME module_accounting COMMAND test_module_accounting)
 set_tests_properties(module_accounting PROPERTIES TIMEOUT 10)
