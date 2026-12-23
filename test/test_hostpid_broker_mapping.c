@@ -35,6 +35,7 @@ cuda_entry_t cuda_library_entry[CUDA_ENTRY_END] = {
 void ensure_initialized(void) {}
 int load_env_from_file(char *path) { (void)path; return 0; }
 int init_device_info(void) { return 0; }
+int nvml_index_for_cuda_device(int dev) { return dev; }
 
 int set_host_pid(int pid) {
     saved_pid = pid;

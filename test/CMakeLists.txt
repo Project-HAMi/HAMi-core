@@ -713,8 +713,17 @@ add_test(NAME nvml_uuid_table_legacy_slots
     COMMAND test_nvml_map_restore_retry legacy_slots)
 add_test(NAME nvml_uuid_table_legacy_slots_gpu1_fails
     COMMAND test_nvml_map_restore_retry legacy_slots_gpu1_fails)
-add_test(NAME nvml_map_uuid_visible_devices
-    COMMAND test_nvml_map_restore_retry uuid_visible_devices)
+# GPU UUIDs in CUDA_VISIBLE_DEVICES must map to the GPU they name (issue #505).
+add_test(NAME nvml_map_uuid_selectors
+    COMMAND test_nvml_map_restore_retry uuid_selectors)
+add_test(NAME nvml_map_uuid_shared_gpu
+    COMMAND test_nvml_map_restore_retry uuid_shared_gpu)
+add_test(NAME nvml_map_uuid_lookup_fails
+    COMMAND test_nvml_map_restore_retry uuid_lookup_fails)
+add_test(NAME nvml_map_uuid_nvml_down
+    COMMAND test_nvml_map_restore_retry uuid_nvml_down)
+add_test(NAME nvml_map_mig_visible_devices
+    COMMAND test_nvml_map_restore_retry mig_visible_devices)
 add_test(NAME nvml_uuid_table_replaced_gpu1
     COMMAND test_nvml_map_restore_retry replaced_gpu1)
 add_test(NAME nvml_uuid_table_stale_count
@@ -726,7 +735,9 @@ add_test(NAME nvml_uuid_table_verified_slot_overwritten
 set_tests_properties(nvml_map_restore_retry nvml_map_restore_populated
     nvml_uuid_table_recover nvml_uuid_table_gpu0_fails nvml_uuid_table_count_fails
     nvml_map_no_identity_window nvml_uuid_table_legacy_slots
-    nvml_uuid_table_legacy_slots_gpu1_fails nvml_map_uuid_visible_devices
+    nvml_uuid_table_legacy_slots_gpu1_fails nvml_map_uuid_selectors
+    nvml_map_uuid_shared_gpu nvml_map_uuid_lookup_fails nvml_map_uuid_nvml_down
+    nvml_map_mig_visible_devices
     nvml_uuid_table_replaced_gpu1 nvml_uuid_table_stale_count
     nvml_uuid_table_miss_while_init_fails nvml_uuid_table_verified_slot_overwritten
     PROPERTIES TIMEOUT 10

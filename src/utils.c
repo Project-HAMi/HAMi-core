@@ -391,6 +391,53 @@ void reset_cuda_to_nvml_map_for_nvml(void) {
     pthread_mutex_unlock(&g_map_write_lock);
 }
 
+/* Set once the map has been built from GPU UUIDs. */
+static int g_map_from_uuid = 0;
+
+/* Whether CUDA_VISIBLE_DEVICES selects a GPU by UUID. A MIG entry does not
+ * count: it names a part of a GPU and keeps the identity map. */
+static int visible_devices_have_gpu_uuid(void) {
+    const char *s = getenv("CUDA_VISIBLE_DEVICES");
+
+    while (s != NULL) {
+        s += strspn(s, " ");
+        if (strncmp(s, "GPU-", 4) == 0) {
+            return 1;
+        }
+        s = strchr(s, ',');
+        if (s != NULL) {
+            s++;
+        }
+    }
+    return 0;
+}
+
+/* Fills map with the NVML index of each visible CUDA device, found by the
+ * UUID CUDA reports for it. The text of CUDA_VISIBLE_DEVICES is not used: it
+ * may shorten a UUID, or end at an invalid entry. Returns 0 only if every
+ * device was found, and leaves map as it is otherwise. */
+static int map_devices_by_uuid(int map[CUDA_DEVICE_MAX_COUNT]) {
+    int found[CUDA_DEVICE_MAX_COUNT];
+    int count = 0;
+
+    /* CUDA can start first, so NVML may not be up yet. */
+    if (nvmlInit() != NVML_SUCCESS ||
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetCount, &count) != CUDA_SUCCESS ||
+        count > CUDA_DEVICE_MAX_COUNT) {
+        return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        found[i] = nvml_index_for_cuda_device(i);
+        if (found[i] < 0) {
+            return -1;
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        map[i] = found[i];
+    }
+    return 0;
+}
+
 int parse_cuda_visible_env() {
     char *s = getenv("CUDA_VISIBLE_DEVICES");
     int count = 0;
@@ -402,7 +449,18 @@ int parse_cuda_visible_env() {
         map[i] = i;
     }
 
-    if (need_cuda_virtualize()) {
+    int from_uuid = 0;
+    if (visible_devices_have_gpu_uuid()) {
+        /* The numbering of a process never changes, so keep a map that is
+         * already built rather than risk losing it to a failed lookup. */
+        if (__atomic_load_n(&g_map_from_uuid, __ATOMIC_ACQUIRE)) {
+            return 0;
+        }
+        from_uuid = map_devices_by_uuid(map) == 0;
+        if (!from_uuid) {
+            LOG_WARN("Cannot find the GPUs CUDA_VISIBLE_DEVICES names by UUID; keeping the identity map");
+        }
+    } else if (need_cuda_virtualize()) {
         int numeric = 1;
         for (int i = 0; i < strlen(s); i++) {
             if ((s[i] == ',') || (i == 0)) {
@@ -413,8 +471,8 @@ int parse_cuda_visible_env() {
                 const char *entry = (i == 0) ? s : s + i + 1;
                 char *end = NULL;
                 long tmp = strtol(entry, &end, 10);
-                /* An entry that is not a plain index (a GPU UUID, a MIG
-                 * device) cannot be mapped here. */
+                /* An entry that is not a plain index (a MIG device) cannot
+                 * be mapped here. */
                 if (end == entry || (*end != ',' && *end != '\0') ||
                     tmp < 0 || tmp >= CUDA_DEVICE_MAX_COUNT) {
                     numeric = 0;
@@ -426,7 +484,7 @@ int parse_cuda_visible_env() {
         }
         if (!numeric) {
             /* Keep identity rather than send every device to NVML index 0,
-             * which atoi made of each UUID: identity is also what the map
+             * which atoi made of each such entry: identity is also what the map
              * held before it was restored from CUDA_VISIBLE_DEVICES. */
             LOG_WARN("CUDA_VISIBLE_DEVICES has a non-index entry; keeping the identity map");
             for (int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
@@ -439,6 +497,7 @@ int parse_cuda_visible_env() {
         __atomic_store_n(&cuda_to_nvml_map_array[i], map[i], __ATOMIC_RELAXED);
     }
     g_map_from_cuda_visible = 1;
+    __atomic_store_n(&g_map_from_uuid, from_uuid, __ATOMIC_RELEASE);
     __atomic_store_n(&nvml_map_reset_pending, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_map_write_lock);
     for (int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {

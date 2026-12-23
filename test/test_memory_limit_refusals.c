@@ -27,8 +27,8 @@ _Static_assert(offsetof(shared_region_t, limit_refusals) ==
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
 
 /* CUDA_VISIBLE_DEVICES=<UUID of GPU 2>,<UUID of GPU 3>: CUDA devices 0 and 1
- * are NVML devices 2 and 3, found only by UUID. HAMi-core keeps the identity
- * map for UUIDs, so the map stub returns the CUDA index unchanged. */
+ * are NVML devices 2 and 3, found only by UUID. The map stub returns the CUDA
+ * index unchanged, as the map does when a UUID could not be looked up. */
 static const unsigned int kNvmlOf[] = {2, 3};
 #define VISIBLE_COUNT ((int)(sizeof(kNvmlOf) / sizeof(kNvmlOf[0])))
 #define LIMIT (64u << 20)
