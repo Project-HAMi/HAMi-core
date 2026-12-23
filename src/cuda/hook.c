@@ -192,6 +192,7 @@ cuda_entry_t cuda_library_entry[] = {
     {.name = "cuLibraryGetKernel"},
     {.name = "cuLibraryEnumerateKernels"},
     {.name = "cuKernelGetFunction"},
+    {.name = "cuKernelGetAttribute"},
     {.name = "cuModuleGetLoadingMode"},
     {.name = "cuLibraryGetKernelCount"},
     {.name = "cuLibraryGetGlobal"},

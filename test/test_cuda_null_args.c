@@ -27,6 +27,13 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
     return call(arg);
 }
 
+/* Its launch-time stack reservation is tested in test_module_accounting. */
+CUresult launch_reserve_local_memory(CUfunction f, CUstream stream) {
+    (void)f;
+    (void)stream;
+    return CUDA_SUCCESS;
+}
+
 int pidfound = 1;
 
 static int failures;

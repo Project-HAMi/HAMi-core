@@ -13,6 +13,13 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
     return call(arg);
 }
 
+/* Its launch-time stack reservation is tested in test_module_accounting. */
+CUresult launch_reserve_local_memory(CUfunction f, CUstream stream) {
+    (void)f;
+    (void)stream;
+    return CUDA_SUCCESS;
+}
+
 /** Add a kernel node with the given launch size to a simulated graph. */
 static void add_kernel(CUgraph graph, unsigned int grid, unsigned int block) {
     graph_nodes[++serial].graph = graph;

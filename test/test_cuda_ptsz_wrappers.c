@@ -24,6 +24,13 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
     return call(arg);
 }
 
+/* Its launch-time stack reservation is tested in test_module_accounting. */
+CUresult launch_reserve_local_memory(CUfunction f, CUstream stream) {
+    (void)f;
+    (void)stream;
+    return CUDA_SUCCESS;
+}
+
 pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static CUresult native_result;
 static CUstream seen_stream, limited_stream;

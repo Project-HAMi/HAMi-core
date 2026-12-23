@@ -1411,6 +1411,76 @@ static CUresult stub_kernel_get_function(CUfunction *func, CUkernel kernel) {
     return CUDA_SUCCESS;
 }
 
+/* Local bytes per thread of fake kernels (0 for any other), and how often
+ * HAMi asked. A launch grows its context's stack to the kernel's need, with
+ * the memory behind it, as the driver does. */
+#define FAKE_LOCAL_FNS 8
+static CUfunction fake_local_fn[FAKE_LOCAL_FNS];
+static int fake_local_bytes[FAKE_LOCAL_FNS];
+static int fake_local_is_kernel[FAKE_LOCAL_FNS];
+static int func_attr_calls;
+static int kernel_attr_calls;
+
+static void set_fake_local_handle(CUfunction f, int bytes, int is_kernel) {
+    for (int i = 0; i < FAKE_LOCAL_FNS; i++) {
+        if (fake_local_fn[i] == f || fake_local_fn[i] == NULL) {
+            fake_local_fn[i] = f;
+            fake_local_bytes[i] = bytes;
+            fake_local_is_kernel[i] = is_kernel;
+            return;
+        }
+    }
+}
+
+static void set_fake_local(CUfunction f, int bytes) {
+    set_fake_local_handle(f, bytes, 0);
+}
+
+static int fake_is_kernel(CUfunction f) {
+    for (int i = 0; i < FAKE_LOCAL_FNS; i++) {
+        if (fake_local_fn[i] == f) {
+            return fake_local_is_kernel[i];
+        }
+    }
+    return 0;
+}
+
+static int fake_local_of(CUfunction f) {
+    for (int i = 0; i < FAKE_LOCAL_FNS; i++) {
+        if (fake_local_fn[i] == f) {
+            return fake_local_bytes[i];
+        }
+    }
+    return 0;
+}
+
+/* Like the driver, it rejects a CUkernel; cuKernelGetAttribute takes those. */
+static CUresult stub_func_get_attribute(int *pi, CUfunction_attribute attrib, CUfunction f) {
+    func_attr_calls++;
+    if (fake_is_kernel(f)) {
+        return CUDA_ERROR_INVALID_HANDLE;
+    }
+    *pi = attrib == CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES ? fake_local_of(f) : 0;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_kernel_get_attribute(int *pi, CUfunction_attribute attrib, CUkernel k,
+                                          CUdevice dev) {
+    (void)dev;
+    kernel_attr_calls++;
+    *pi = attrib == CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES ? fake_local_of((CUfunction)k) : 0;
+    return CUDA_SUCCESS;
+}
+
+static void fake_launch_grows_stack(CUfunction f, CUcontext ctx) {
+    size_t need = (size_t)fake_local_of(f);
+    size_t *stack = fake_stack_slot(ctx);
+    if (need > *stack) {
+        fake_nvml_used += (need - *stack) * 1024;
+        *stack = need;
+    }
+}
+
 static CUresult stub_launch_kernel(CUfunction f, unsigned int gx, unsigned int gy,
                                    unsigned int gz, unsigned int bx, unsigned int by,
                                    unsigned int bz, unsigned int shared, CUstream stream,
@@ -1422,6 +1492,7 @@ static CUresult stub_launch_kernel(CUfunction f, unsigned int gx, unsigned int g
         return next_launch_result;
     }
     fake_first_use((uintptr_t)f, stream_ctx(stream));
+    fake_launch_grows_stack(f, stream_ctx(stream));
     if (fail_sample_after_launch) {
         fail_sample_after_launch = 0;
         fail_next_nvml_sample = 1;
@@ -1434,6 +1505,7 @@ static CUresult stub_launch_kernel_ex(const CUlaunchConfig *config, CUfunction f
     (void)params; (void)extra;
     launch_calls++;
     fake_first_use((uintptr_t)f, stream_ctx(config->hStream));
+    fake_launch_grows_stack(f, stream_ctx(config->hStream));
     return CUDA_SUCCESS;
 }
 
@@ -1445,6 +1517,7 @@ static CUresult stub_launch_cooperative(CUfunction f, unsigned int gx, unsigned 
     (void)shared; (void)params;
     launch_calls++;
     fake_first_use((uintptr_t)f, stream_ctx(stream));
+    fake_launch_grows_stack(f, stream_ctx(stream));
     return CUDA_SUCCESS;
 }
 #endif
@@ -1469,7 +1542,10 @@ static size_t fake_teardown_frees;
  * thread dropping one of two references would. */
 static int fake_release_primary_during_set;
 
+static int ctx_set_limit_calls;
+
 static CUresult stub_ctx_set_limit(CUlimit limit, size_t value) {
+    ctx_set_limit_calls++;
     if (current_ctx == NULL) {
         return CUDA_ERROR_INVALID_CONTEXT;
     }
@@ -1632,6 +1708,10 @@ static void init_stub_table(void) {
         (void *)stub_kernel_get_function;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLaunchKernel)].fn_ptr =
         (void *)stub_launch_kernel;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuFuncGetAttribute)].fn_ptr =
+        (void *)stub_func_get_attribute;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuKernelGetAttribute)].fn_ptr =
+        (void *)stub_kernel_get_attribute;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLaunchKernelEx)].fn_ptr =
         (void *)stub_launch_kernel_ex;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLaunchCooperativeKernel)].fn_ptr =
@@ -3666,6 +3746,180 @@ static int test_ctx_set_limit_teardown_before_baseline(void) {
     return 0;
 }
 
+#if CUDA_VERSION >= 12000
+#define LAUNCH1(f) cuLaunchKernel((f), 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL)
+
+/* A kernel that needs more local memory than the stack limit has the limit
+ * raised before its launch, through cuCtxSetLimit, so the memory the driver
+ * would add at launch is charged to the context. A repeat launch asks the
+ * driver nothing, and a kernel with no local memory or one the limit already
+ * covers changes nothing. The fake stack costs 1 KiB per byte and starts at
+ * the driver's 1 KiB default; quota 512 MiB. */
+static int test_launch_local_memory_charge(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    current_ctx = (CUcontext)(uintptr_t)0x400;
+    fake_stack_limit = 1024;
+    CUfunction big = (CUfunction)(uintptr_t)0x7100;
+    CUfunction none = (CUfunction)(uintptr_t)0x7200;
+    CUfunction small = (CUfunction)(uintptr_t)0x7300;
+    set_fake_local(big, 64 * 1024);
+    set_fake_local(small, 16 * 1024);
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    uint64_t base_ctx = current_context_size();
+    int launches = launch_calls;
+
+    REQUIRE(LAUNCH1(none) == CUDA_SUCCESS);
+    REQUIRE(fake_stack_limit == 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+
+    REQUIRE(LAUNCH1(big) == CUDA_SUCCESS);
+    REQUIRE(fake_stack_limit == 64 * 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+    REQUIRE(current_context_size() == base_ctx + 63 * MIB);
+
+    int samples = nvml_samples;
+    int attrs = func_attr_calls;
+    int sets = ctx_set_limit_calls;
+    for (int i = 0; i < 50; i++) {
+        REQUIRE(LAUNCH1(big) == CUDA_SUCCESS);
+    }
+    REQUIRE(nvml_samples == samples);
+    REQUIRE(func_attr_calls == attrs);
+    REQUIRE(ctx_set_limit_calls == sets);
+
+    REQUIRE(LAUNCH1(small) == CUDA_SUCCESS);
+    REQUIRE(ctx_set_limit_calls == sets);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+    REQUIRE(launch_calls == launches + 53);
+    return 0;
+}
+
+/* A raise past the quota refuses the launch on every launch entry point: the
+ * kernel never runs, the limit stays, and nothing is charged. */
+static int test_launch_local_memory_over_quota(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    current_ctx = (CUcontext)(uintptr_t)0x500;
+    fake_stack_limit = 1024;
+    CUfunction big = (CUfunction)(uintptr_t)0x7400;
+    set_fake_local(big, 1024 * 1024);
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    uint64_t nvml_before = fake_nvml_used;
+    uint64_t refusals = limit_refusals(TEST_DEV);
+    int launches = launch_calls;
+
+    REQUIRE(LAUNCH1(big) == CUDA_ERROR_OUT_OF_MEMORY);
+    CUlaunchConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.gridDimX = cfg.gridDimY = cfg.gridDimZ = 1;
+    cfg.blockDimX = cfg.blockDimY = cfg.blockDimZ = 1;
+    REQUIRE(cuLaunchKernelEx(&cfg, big, NULL, NULL) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(cuLaunchCooperativeKernel(big, 1, 1, 1, 1, 1, 1, 0, NULL, NULL) ==
+            CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(cuLaunchKernel_ptsz(big, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) ==
+            CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(launch_calls == launches);
+    REQUIRE(fake_stack_limit == 1024);
+    REQUIRE(fake_nvml_used == nvml_before);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    REQUIRE(limit_refusals(TEST_DEV) == refusals + 4);
+    return 0;
+}
+
+/* After the program lowers the limit (refunded by cuCtxSetLimit), the next
+ * launch raises and charges it again instead of trusting what it saw. */
+static int test_launch_local_memory_after_lowering(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    current_ctx = (CUcontext)(uintptr_t)0x600;
+    fake_stack_limit = 1024;
+    CUfunction big = (CUfunction)(uintptr_t)0x7500;
+    set_fake_local(big, 64 * 1024);
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(LAUNCH1(big) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 8 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 7 * MIB);
+    REQUIRE(LAUNCH1(big) == CUDA_SUCCESS);
+    REQUIRE(fake_stack_limit == 64 * 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+    return 0;
+}
+
+/* While a capture is in progress the limit is left alone, since a change
+ * could invalidate the capture; the launch is recorded as without HAMi. */
+static int test_launch_local_memory_during_capture(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    current_ctx = (CUcontext)(uintptr_t)0x700;
+    fake_stack_limit = 1024;
+    CUfunction big = (CUfunction)(uintptr_t)0x7600;
+    set_fake_local(big, 64 * 1024);
+    CUstream s = (CUstream)(uintptr_t)0x77;
+    REQUIRE(cuStreamBeginCapture_v2(s, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
+    int sets = ctx_set_limit_calls;
+    REQUIRE(cuLaunchKernel(big, 1, 1, 1, 1, 1, 1, 0, s, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(ctx_set_limit_calls == sets);
+    CUgraph g = NULL;
+    (void)cuStreamEndCapture(s, &g);
+    return 0;
+}
+
+/* The first launch of a library kernel in a context is sampled by
+ * module_kernel_first_use, the driver's raise included, so its attribute is
+ * not read then (that could load it outside the sample). Later launches find
+ * the limit already covering it and charge nothing more. */
+static int test_launch_local_memory_first_use(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    set_fake_local_handle((CUfunction)k, 64 * 1024, 1);
+    lib_first_use_size = 8 * MIB;
+    int attrs = func_attr_calls + kernel_attr_calls;
+    int sets = ctx_set_limit_calls;
+    REQUIRE(LAUNCH1((CUfunction)k) == CUDA_SUCCESS);
+    REQUIRE(func_attr_calls + kernel_attr_calls == attrs);
+    REQUIRE(ctx_set_limit_calls == sets);
+    REQUIRE(library_charge() == 72 * MIB);
+    REQUIRE(LAUNCH1((CUfunction)k) == CUDA_SUCCESS);
+    REQUIRE(ctx_set_limit_calls == sets);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 72 * MIB);
+    return 0;
+}
+
+/* The CUDA runtime looks a kernel up (cuKernelGetFunction, its first use
+ * here) before launching it by its CUkernel. The launch is then no first use,
+ * cuFuncGetAttribute rejects the CUkernel, and its size is read with
+ * cuKernelGetAttribute, so the stack raise is charged to the context. */
+static int test_launch_local_memory_runtime_kernel(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    fake_stack_limit = 1024;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    CUfunction f = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    set_fake_local_handle((CUfunction)k, 64 * 1024, 1);
+    lib_first_use_size = 8 * MIB;
+    REQUIRE(cuKernelGetFunction(&f, k) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 8 * MIB);
+    uint64_t base_ctx = current_context_size();
+
+    REQUIRE(LAUNCH1((CUfunction)k) == CUDA_SUCCESS);
+    REQUIRE(kernel_attr_calls == 1);
+    REQUIRE(fake_stack_limit == 64 * 1024);
+    REQUIRE(library_charge() == 8 * MIB);
+    REQUIRE(current_context_size() == base_ctx + 63 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 71 * MIB);
+
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    return 0;
+}
+#endif
+
 static int run_tests(void) {
     CUcontext ctx_a = (CUcontext)(uintptr_t)0x100;
     CUcontext ctx_b = (CUcontext)(uintptr_t)0x200;
@@ -4079,6 +4333,20 @@ static int run_tests(void) {
                                      "ctx_set_limit_nonfinal_release");
     extra_fails += run_isolated_case(test_ctx_set_limit_teardown_before_baseline,
                                      "ctx_set_limit_teardown_before_baseline");
+#if CUDA_VERSION >= 12000
+    extra_fails += run_isolated_case(test_launch_local_memory_charge,
+                                     "launch_local_memory_charge");
+    extra_fails += run_isolated_case(test_launch_local_memory_over_quota,
+                                     "launch_local_memory_over_quota");
+    extra_fails += run_isolated_case(test_launch_local_memory_after_lowering,
+                                     "launch_local_memory_after_lowering");
+    extra_fails += run_isolated_case(test_launch_local_memory_during_capture,
+                                     "launch_local_memory_during_capture");
+    extra_fails += run_isolated_case(test_launch_local_memory_first_use,
+                                     "launch_local_memory_first_use");
+    extra_fails += run_isolated_case(test_launch_local_memory_runtime_kernel,
+                                     "launch_local_memory_runtime_kernel");
+#endif
     REQUIRE(extra_fails == 0);
 
     return 0;

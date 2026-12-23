@@ -1,4 +1,6 @@
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -328,6 +330,10 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
     return res;
 }
 
+/* Bumped by every stack limit change, so launch_reserve_local_memory checks
+ * the limit again after a program lowers it. */
+static _Atomic uint64_t stack_limit_gen = 1;
+
 /* A context limit can hold device memory as soon as it is set: raising
  * CU_LIMIT_STACK_SIZE backs the new stack for every resident thread. Sample
  * the change like a module load and charge it to the context; when the charge
@@ -359,6 +365,9 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
         res = finish_limit_change(&scope, limit, have_old, old_value, res);
     }
     pthread_cleanup_pop(1);
+    if (limit == CU_LIMIT_STACK_SIZE) {
+        atomic_fetch_add(&stack_limit_gen, 1);
+    }
     return res;
 }
 
@@ -846,6 +855,109 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
     }
     pthread_cleanup_pop(1);
     return res;
+}
+
+/* A kernel that needs more local memory per thread than the stack limit makes
+ * the driver raise the limit at launch, with memory behind it for every
+ * resident thread, and keep it until the context goes away. Make that raise
+ * through cuCtxSetLimit before the launch instead, so it is charged like one
+ * the program asked for, and a raise past the quota refuses the launch.
+ *
+ * Each thread remembers which kernels are covered in which context, so a
+ * repeat launch costs a table lookup. A first use of a library kernel is left
+ * alone: module_kernel_first_use samples that launch, the raise included, and
+ * reading the kernel's attribute here could load it outside that sample.
+ * While a capture is in progress nothing is changed, because a limit change
+ * could invalidate it; the launch then grows the limit as without HAMi. */
+#define LAUNCH_STACK_SLOTS 64
+typedef struct {
+    CUfunction f;
+    uint64_t gen;
+    int local;       /* local bytes per thread the kernel needs */
+    CUcontext ctx;   /* context whose stack limit already covers it */
+} launch_stack_seen_t;
+static _Thread_local launch_stack_seen_t launch_stack_seen[LAUNCH_STACK_SLOTS];
+
+static uint64_t launch_stack_generation(void) {
+    /* Both only grow: the kernel one on unloads and context teardown. */
+    return module_kernel_generation() + atomic_load(&stack_limit_gen);
+}
+
+CUresult launch_reserve_local_memory(CUfunction f, CUstream stream) {
+    if (f == NULL || CUDA_FIND_ENTRY(cuda_library_entry, cuFuncGetAttribute) == NULL ||
+        CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetLimit) == NULL) {
+        return CUDA_SUCCESS;
+    }
+    uint64_t gen = launch_stack_generation();
+    launch_stack_seen_t *seen = &launch_stack_seen[((uintptr_t)f >> 4) % LAUNCH_STACK_SLOTS];
+    CUcontext ctx = NULL;
+    if (seen->f != f || seen->gen != gen) {
+        if (!launch_context(stream, &ctx)) {
+            return CUDA_SUCCESS;
+        }
+        if (module_kernels_tracked() && module_kernel_unused(f, ctx, NULL)) {
+            return CUDA_SUCCESS;
+        }
+        int local = 0;
+        if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuFuncGetAttribute, &local,
+                               CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, f) != CUDA_SUCCESS) {
+            local = 0;
+#if CUDA_VERSION >= 12000
+            /* The runtime launches library kernels by their CUkernel, which
+             * cuFuncGetAttribute rejects. */
+            CUdevice dev;
+            if (CUDA_FIND_ENTRY(cuda_library_entry, cuKernelGetAttribute) == NULL ||
+                CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetDevice, &dev) != CUDA_SUCCESS ||
+                CUDA_OVERRIDE_CALL(cuda_library_entry, cuKernelGetAttribute, &local,
+                                   CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, (CUkernel)f,
+                                   dev) != CUDA_SUCCESS) {
+                local = 0;
+            }
+#endif
+        }
+        *seen = (launch_stack_seen_t){f, gen, local, NULL};
+    }
+    if (seen->local <= 0) {
+        return CUDA_SUCCESS;
+    }
+    if (ctx == NULL && !launch_context(stream, &ctx)) {
+        return CUDA_SUCCESS;
+    }
+    if (seen->ctx == ctx) {
+        return CUDA_SUCCESS;
+    }
+    /* Limits are read and set on the current context. */
+    CUcontext cur;
+    if (!current_context(&cur) || cur != ctx) {
+        return CUDA_SUCCESS;
+    }
+    CUstreamCaptureStatus cap = CU_STREAM_CAPTURE_STATUS_NONE;
+    cuuint64_t cap_id;
+    CUgraph cap_graph;
+    if (graph_capture_in_progress() ||
+        (graph_capture_info(stream, &cap, &cap_id, &cap_graph) == CUDA_SUCCESS &&
+         cap != CU_STREAM_CAPTURE_STATUS_NONE)) {
+        return CUDA_SUCCESS;
+    }
+    size_t need = (size_t)seen->local;
+    size_t stack = 0;
+    if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit, &stack,
+                           CU_LIMIT_STACK_SIZE) != CUDA_SUCCESS) {
+        return CUDA_SUCCESS;
+    }
+    if (need > stack) {
+        CUresult res = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, need);
+        if (res == CUDA_ERROR_OUT_OF_MEMORY) {
+            return res;
+        }
+        if (res != CUDA_SUCCESS) {
+            /* Leave it to the launch, as without HAMi. */
+            LOG_WARN("could not raise the stack limit to %zu for a launch: %d", need, res);
+            return CUDA_SUCCESS;
+        }
+    }
+    *seen = (launch_stack_seen_t){f, launch_stack_generation(), (int)need, ctx};
+    return CUDA_SUCCESS;
 }
 
 static CUresult module_get_global_native(void *arg) {

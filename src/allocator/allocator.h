@@ -300,6 +300,10 @@ void module_library_unloaded(const void *library);
  * context, charges what the driver places for it (src/cuda/event.c). */
 CUresult module_kernel_first_use(const void *kernel, CUstream stream,
                                  CUresult (*call)(void *), void *arg);
+/* Before a launch, raises the stack limit to what the kernel needs through
+ * cuCtxSetLimit, so the local memory the driver would add is charged
+ * (src/cuda/event.c). */
+CUresult launch_reserve_local_memory(CUfunction f, CUstream stream);
 void module_context_created(CUcontext ctx, CUdevice dev);
 /* Charge (delta > 0) or refund (delta < 0) device memory that a context
  * limit holds; context teardown refunds what is left. force charges even
@@ -359,6 +363,7 @@ void graph_capture_started(uint64_t token, CUresult result);
 uint64_t graph_capture_token(CUstream stream, cuuint64_t *id);
 CUresult graph_capture_resolve(CUstream stream, cuuint64_t *id, uint64_t *token);
 void graph_capture_finish(uint64_t token);
+int graph_capture_in_progress(void);
 cuuint64_t graph_capture_id_of(CUgraph graph);
 void graph_capture_end(cuuint64_t capid, CUgraph graph);
 
