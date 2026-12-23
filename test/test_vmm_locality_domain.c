@@ -18,6 +18,10 @@ static CUdevice ctx_dev;
 static CUresult ctx_res = CUDA_SUCCESS;
 static CUresult drv_create_res = CUDA_SUCCESS;
 static CUresult drv_release_res = CUDA_SUCCESS;
+#if CUDA_VERSION >= 13040
+static int dev_domain_count[MAX_TEST_DEVS];
+static CUresult drv_attr_res = CUDA_SUCCESS;
+#endif
 static CUmemGenericAllocationHandle next_handle = 100;
 static int create_calls;
 static int release_calls;
@@ -65,6 +69,10 @@ int clear_proc_slot_nolock(int force) {
     return 0;
 }
 
+void count_memory_refusal(int cudadev) {
+    (void)cudadev;
+}
+
 unsigned int cuda_to_nvml_map(unsigned int dev) {
     return dev;
 }
@@ -87,14 +95,41 @@ CUresult cuCtxGetDevice(CUdevice *dev) {
 static CUresult driver_mem_create(CUmemGenericAllocationHandle *handle, size_t size,
                                   const CUmemAllocationProp *prop, unsigned long long flags) {
     (void)size;
-    (void)prop;
     (void)flags;
     create_calls++;
+#if CUDA_VERSION >= 13040
+    if (prop != NULL &&
+        prop->location.type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN) {
+        int d = (int)prop->location.localized.deviceId;
+        int dom = (int)prop->location.localized.localityDomainId;
+        if (d < 0 || d >= MAX_TEST_DEVS || dom < 0 || dom >= dev_domain_count[d]) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+    }
+#else
+    (void)prop;
+#endif
     if (drv_create_res == CUDA_SUCCESS && handle != NULL) {
         *handle = next_handle++;
     }
     return drv_create_res;
 }
+
+#if CUDA_VERSION >= 13040
+static CUresult driver_device_get_attribute(int *pi, CUdevice_attribute attrib, CUdevice dev) {
+    if (drv_attr_res != CUDA_SUCCESS) {
+        return drv_attr_res;
+    }
+    if (attrib == CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT && pi != NULL) {
+        if (dev >= 0 && dev < MAX_TEST_DEVS) {
+            *pi = dev_domain_count[dev];
+            return CUDA_SUCCESS;
+        }
+        return CUDA_ERROR_INVALID_DEVICE;
+    }
+    return CUDA_ERROR_INVALID_VALUE;
+}
+#endif
 
 static CUresult driver_mem_release(CUmemGenericAllocationHandle handle) {
     (void)handle;
@@ -109,6 +144,12 @@ static void reset_state(void) {
     ctx_res = CUDA_SUCCESS;
     drv_create_res = CUDA_SUCCESS;
     drv_release_res = CUDA_SUCCESS;
+#if CUDA_VERSION >= 13040
+    for (int i = 0; i < MAX_TEST_DEVS; i++) {
+        dev_domain_count[i] = 2;
+    }
+    drv_attr_res = CUDA_SUCCESS;
+#endif
     create_calls = 0;
     release_calls = 0;
 }
@@ -179,6 +220,39 @@ static void test_locality_domain_location(void) {
     EXPECT(cuMemRelease(h2) == CUDA_SUCCESS);
     EXPECT(dev_usage[2] == 0);
 }
+
+static void test_invalid_locality_domain(void) {
+    reset_state();
+    dev_limit[2] = 1000;
+    dev_domain_count[2] = 1;
+
+    CUmemAllocationProp prop;
+    memset(&prop, 0, sizeof(prop));
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN;
+    prop.location.localized.deviceId = 2;
+    prop.location.localized.localityDomainId = 0;
+
+    CUmemGenericAllocationHandle h1 = 0, h2 = 0;
+    EXPECT(cuMemCreate(&h1, 700, &prop, 0) == CUDA_SUCCESS);
+    EXPECT(create_calls == 1 && dev_usage[2] == 700);
+
+    prop.location.localized.localityDomainId = 1;
+    EXPECT(cuMemCreate(&h2, 700, &prop, 0) == CUDA_ERROR_INVALID_VALUE);
+    EXPECT(create_calls == 2 && dev_usage[2] == 700);
+
+    prop.location.localized.localityDomainId = 0;
+    EXPECT(cuMemCreate(&h2, 700, &prop, 0) == CUDA_ERROR_OUT_OF_MEMORY);
+    EXPECT(create_calls == 2 && dev_usage[2] == 700);
+
+    drv_attr_res = CUDA_ERROR_INVALID_DEVICE;
+    EXPECT(cuMemCreate(&h2, 100, &prop, 0) == CUDA_ERROR_INVALID_DEVICE);
+    EXPECT(create_calls == 2 && dev_usage[2] == 700);
+    drv_attr_res = CUDA_SUCCESS;
+
+    EXPECT(cuMemRelease(h1) == CUDA_SUCCESS);
+    EXPECT(dev_usage[2] == 0);
+}
 #endif
 
 int main(void) {
@@ -186,10 +260,14 @@ int main(void) {
     allocator_init();
     cuda_library_entry[OVERRIDE_cuMemCreate].fn_ptr = driver_mem_create;
     cuda_library_entry[OVERRIDE_cuMemRelease].fn_ptr = driver_mem_release;
+#if CUDA_VERSION >= 13040
+    cuda_library_entry[OVERRIDE_cuDeviceGetAttribute].fn_ptr = driver_device_get_attribute;
+#endif
 
     test_device_location();
 #if CUDA_VERSION >= 13040
     test_locality_domain_location();
+    test_invalid_locality_domain();
 #endif
 
     printf("VMM locality-domain test: %d failures\n", failures);

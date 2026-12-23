@@ -1099,6 +1099,23 @@ CUresult cuMemCreate ( CUmemGenericAllocationHandle* handle, size_t size, const 
             do_oom_check = 0;
         }
     }
+#if CUDA_VERSION >= 13040
+    if (do_oom_check &&
+        prop->location.type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN &&
+        CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetAttribute) != NULL) {
+        int domain_count = 0;
+        CUresult valid = CUDA_OVERRIDE_CALL(cuda_library_entry,
+            cuDeviceGetAttribute, &domain_count,
+            CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT, dev);
+        if (valid != CUDA_SUCCESS) {
+            return valid;
+        }
+        if (domain_count <= 0 ||
+            (int)prop->location.localized.localityDomainId >= domain_count) {
+            do_oom_check = 0;
+        }
+    }
+#endif
     if (do_oom_check) {
         memory_op_enter();
     }
