@@ -62,7 +62,7 @@ static void test_step(void) {
     check(vk_delay_step(50, 20, 10000) < 10000, "below the limit the delay shrinks");
     check(vk_delay_step(90, 0, 100) == 0, "the delay does not go below 0");
     check(vk_delay_step(10, 100, VK_SUBMIT_DELAY_MAX_US - 1) == VK_SUBMIT_DELAY_MAX_US,
-          "the delay stops at 200 ms");
+          "the delay stops at 1 s");
     check(vk_delay_step(50, 90, 10000) > vk_delay_step(50, 60, 10000),
           "a larger gap takes a larger step");
 
@@ -76,6 +76,8 @@ static void test_step(void) {
             check(settled_error(works[w], limits[l]) <= 5, what);
         }
     }
+    /* 50 ms of work at 10% needs a 450 ms delay. */
+    check(settled_error(50000, 10) <= 5, "50000 us per submit, limit 10: settles within 5 points");
 
     uint32_t delay = VK_SUBMIT_DELAY_MAX_US;
     int ticks = 0;

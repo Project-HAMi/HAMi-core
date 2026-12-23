@@ -49,7 +49,9 @@ static void watcher_start_failed(void) {
  * before each vkQueueSubmit. The watcher raises this per-device wait while
  * the pod is above its SM limit and lowers it while below, with the same
  * measured pod utilization the CUDA token bucket uses. */
-#define VK_SUBMIT_DELAY_MAX_US 200000
+/* Up to 1 s, enough to hold a 10% limit for submits of about 110 ms of GPU
+ * work each. */
+#define VK_SUBMIT_DELAY_MAX_US 1000000
 static volatile uint32_t g_vk_submit_delay_us[CUDA_DEVICE_MAX_COUNT] = {0};
 static volatile int g_vk_active[CUDA_DEVICE_MAX_COUNT] = {0};
 
