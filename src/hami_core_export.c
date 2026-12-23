@@ -162,7 +162,13 @@ HAMI_EXPORT void hami_core_vk_create_device_begin(int dev) {
     g_vk_probing = 0;
     if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) == 1) return;  /* unlocked in _end */
     if (vk_nvml_device(dev, &g_vk_probe_dev) != 0) return;
+    /* Without the node-wide lock another process may probe at the same time
+     * and its PID could be taken; skip, as the CUDA path does. */
     g_vk_postinit_locked = lock_postinit();
+    if (!g_vk_postinit_locked) {
+        LOG_WARN("host pid from vkCreateDevice: postinit lock failed, not probing");
+        return;
+    }
     g_vk_n_before = SHARED_REGION_MAX_PROCESS_NUM;
     if (nvmlDeviceGetComputeRunningProcesses(g_vk_probe_dev, &g_vk_n_before, g_vk_before) != NVML_SUCCESS) {
         if (g_vk_postinit_locked) unlock_postinit();

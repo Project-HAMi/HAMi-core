@@ -60,10 +60,10 @@ nvmlReturn_t nvmlDeviceGetComputeRunningProcesses(nvmlDevice_t device, unsigned 
 }
 
 void ensure_post_init(void) {}
-static int g_postinit_locks, g_postinit_unlocks;
+static int g_postinit_locks, g_postinit_unlocks, g_lock_result;
 int lock_postinit(void) {
     g_postinit_locks++;
-    return 1;
+    return g_lock_result;
 }
 void unlock_postinit(void) { g_postinit_unlocks++; }
 static int g_host_pid, g_set_calls;
@@ -89,6 +89,7 @@ static void reset(void) {
     g_n_before = g_n_after = 0;
     g_before_result = g_after_result = NVML_SUCCESS;
     g_queries = g_postinit_locks = g_postinit_unlocks = 0;
+    g_lock_result = 1;
     g_host_pid = g_set_calls = g_watcher_starts = 0;
     g_uuid_asked[0] = 0;
 }
@@ -166,6 +167,15 @@ int main(void) {
     probe(0, 1);
     check(g_queries == 1 && g_set_calls == 0, "a failed query before vkCreateDevice skips the probe");
     check(g_postinit_locks == 1 && g_postinit_unlocks == 1, "the postinit lock is released when skipping");
+
+    reset();
+    g_lock_result = 0;
+    g_n_after = 1;
+    g_after[0] = 4242;
+    probe(0, 1);
+    check(g_queries == 0 && g_set_calls == 0 && pidfound == 0, "no probe without the postinit lock");
+    check(g_postinit_unlocks == 0, "a lock not taken is not released");
+    check(g_watcher_starts == 1, "the watcher still starts without the postinit lock");
 
     reset();
     pidfound = 1;
