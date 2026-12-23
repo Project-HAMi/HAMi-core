@@ -733,7 +733,7 @@ set_tests_properties(nvml_map_restore_retry nvml_map_restore_populated
     ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:nvml_retry_fixture>")
 
 # Without libcuda.so.1, HAMi-core works through NVML alone.
-foreach(NOCUDA_MODE init reorder identity stop uuid negative empty wide)
+foreach(NOCUDA_MODE init reorder identity stop uuid mixed negative empty wide)
     add_test(NAME core_nocuda_${NOCUDA_MODE} COMMAND test_core_nocuda ${NOCUDA_MODE})
     set_tests_properties(core_nocuda_${NOCUDA_MODE} PROPERTIES
         TIMEOUT 10

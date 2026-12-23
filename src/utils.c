@@ -427,7 +427,15 @@ int parse_cuda_visible_env() {
             }
         }
         if (!numeric) {
-            /* CUDA stops at the first invalid entry. */
+            /* The rest get the unused slots, so no two ordinals share one. */
+            int used[CUDA_DEVICE_MAX_COUNT] = {0};
+            for (int i = 0; i < count; i++) {
+                if (map[i] < CUDA_DEVICE_MAX_COUNT) used[map[i]] = 1;
+            }
+            for (int i = count, next = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
+                while (used[next]) next++;
+                map[i] = next++;
+            }
             LOG_WARN("CUDA_VISIBLE_DEVICES has a non-index entry; mapping only the entries before it");
         }
     }

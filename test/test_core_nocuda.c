@@ -90,6 +90,8 @@ int main(int argc, char **argv) {
     else if (strcmp(mode, "wide") == 0) visible = "16,0";
     else if (strcmp(mode, "uuid") == 0)
         visible = "GPU-00000001-0000-0000-0000-000000000000";
+    else if (strcmp(mode, "mixed") == 0)
+        visible = "1,GPU-00000000-0000-0000-0000-000000000000";
 
     char cache_path[] = "/tmp/hami-core-nocuda.XXXXXX";
     int fd = mkstemp(cache_path);
@@ -131,6 +133,9 @@ int main(int argc, char **argv) {
         check(hami_core_nvml_to_cuda(1) == -1, "a UUID entry leaves the device untracked");
         check(hami_core_nvml_to_cuda(0) == -1, "a UUID entry leaves every device untracked");
         check(cuda_to_nvml_map(0) == 0, "a UUID list keeps the identity map");
+    } else if (strcmp(mode, "mixed") == 0) {
+        check(cuda_to_nvml_map(0) == 1, "CUDA 0 charges NVML 1");
+        check(cuda_to_nvml_map(1) != 1, "CUDA 1 does not share NVML 1's slot");
     } else if (strcmp(mode, "negative") == 0) {
         check(hami_core_nvml_to_cuda(1) == 0, "NVML 1 before the negative entry is CUDA 0");
         check(hami_core_nvml_to_cuda(0) == -1, "NVML 0 after the negative entry is hidden");
