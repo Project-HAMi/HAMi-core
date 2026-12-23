@@ -357,6 +357,8 @@ typedef enum {
 
     CUDA_OVERRIDE_ENUM(cuGetProcAddress),
     CUDA_OVERRIDE_ENUM(cuGetProcAddress_v2),
+    CUDA_OVERRIDE_ENUM(cuArrayGetMemoryRequirements),
+    CUDA_OVERRIDE_ENUM(cuMipmappedArrayGetMemoryRequirements),
     CUDA_ENTRY_END
 }cuda_override_enum_t;
 

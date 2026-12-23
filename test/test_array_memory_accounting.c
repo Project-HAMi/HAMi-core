@@ -46,6 +46,14 @@ static size_t reserved_bytes;
 static CUdevice released_device;
 static size_t released_bytes;
 static uintptr_t next_array = 0x1000;
+/* Deferred-mapping twins the hooks create to ask the driver an array's size. */
+static CUresult deferred_create_result = CUDA_SUCCESS;
+static CUresult requirement_result = CUDA_SUCCESS;
+static size_t requirement_size;
+static int deferred_creates;
+static int requirement_calls;
+static CUdevice requirement_device;
+static size_t requirement_desc_width;
 
 #define EXPECT(condition) do { \
     if (!(condition)) { \
@@ -113,7 +121,13 @@ static CUresult driver_array_create(CUarray *arr, const CUDA_ARRAY_DESCRIPTOR *d
 
 static CUresult driver_array_3d_create(CUarray *arr,
                                        const CUDA_ARRAY3D_DESCRIPTOR *desc) {
-    (void)desc;
+    if (desc->Flags & CUDA_ARRAY3D_DEFERRED_MAPPING) {
+        if (deferred_create_result != CUDA_SUCCESS) {
+            return deferred_create_result;
+        }
+        deferred_creates++;
+        requirement_desc_width = desc->Width;
+    }
     driver_depth = op_depth;
     create_3d_calls++;
     if (create_3d_result == CUDA_SUCCESS) {
@@ -132,8 +146,14 @@ static CUresult driver_array_destroy(CUarray arr) {
 static CUresult driver_mipmapped_create(CUmipmappedArray *handle,
                                         const CUDA_ARRAY3D_DESCRIPTOR *desc,
                                         unsigned int levels) {
-    (void)desc;
     (void)levels;
+    if (desc->Flags & CUDA_ARRAY3D_DEFERRED_MAPPING) {
+        if (deferred_create_result != CUDA_SUCCESS) {
+            return deferred_create_result;
+        }
+        deferred_creates++;
+        requirement_desc_width = desc->Width;
+    }
     driver_depth = op_depth;
     mip_create_calls++;
     if (mip_create_result == CUDA_SUCCESS) {
@@ -149,7 +169,36 @@ static CUresult driver_mipmapped_destroy(CUmipmappedArray handle) {
     return destroy_result;
 }
 
+static CUresult driver_array_requirements(CUDA_ARRAY_MEMORY_REQUIREMENTS *req, CUarray arr,
+                                          CUdevice device) {
+    (void)arr;
+    requirement_calls++;
+    requirement_device = device;
+    req->size = requirement_size;
+    req->alignment = 512;
+    return requirement_result;
+}
+
+static CUresult driver_mipmapped_requirements(CUDA_ARRAY_MEMORY_REQUIREMENTS *req,
+                                              CUmipmappedArray handle, CUdevice device) {
+    return driver_array_requirements(req, (CUarray)handle, device);
+}
+
+static void set_requirement_hooks(int on) {
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuArrayGetMemoryRequirements)].fn_ptr =
+        on ? (void *)driver_array_requirements : NULL;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuMipmappedArrayGetMemoryRequirements)].fn_ptr =
+        on ? (void *)driver_mipmapped_requirements : NULL;
+}
+
 static void reset_calls(void) {
+    deferred_create_result = CUDA_SUCCESS;
+    requirement_result = CUDA_SUCCESS;
+    requirement_size = 0;
+    deferred_creates = 0;
+    requirement_calls = 0;
+    requirement_device = -1;
+    requirement_desc_width = 0;
     reserve_calls = 0;
     release_calls = 0;
     create_calls = 0;
@@ -559,6 +608,119 @@ static void test_arrays_take_whole_pages(void) {
     expect_accounting(2 << 20, 1, 1);
 }
 
+/* The driver pads arrays; its size for a deferred twin is what gets charged. */
+static void test_driver_padded_size(void) {
+    CUDA_ARRAY_DESCRIPTOR desc = {1, 16384, CU_AD_FORMAT_FLOAT, 1};
+    CUDA_ARRAY3D_DESCRIPTOR desc3d = {4, 2, 0, CU_AD_FORMAT_UNSIGNED_INT16, 2, 0};
+    CUDA_ARRAY3D_DESCRIPTOR mip = {64, 64, 0, CU_AD_FORMAT_FLOAT, 1, 0};
+    CUarray array = NULL;
+    CUmipmappedArray mipmap = NULL;
+
+    set_requirement_hooks(1);
+
+    /* A 1 x 16384 float array has 64 KiB of texels and takes 1 MiB. */
+    reset_calls();
+    requirement_size = 1 << 20;
+    EXPECT_CREATED(cuArrayCreate_v2(&array, &desc));
+    EXPECT(deferred_creates == 1);
+    EXPECT(requirement_calls == 1);
+    EXPECT(requirement_device == 3);
+    EXPECT(requirement_desc_width == 1);
+    /* The twin is destroyed, and the real array is created once. */
+    EXPECT(destroy_calls == 1);
+    EXPECT(create_3d_calls == 1);
+    EXPECT(create_calls == 1);
+    expect_accounting(1 << 20, 1, 0);
+    EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+    expect_accounting(1 << 20, 1, 1);
+
+    /* The same holds for 3D arrays. */
+    reset_calls();
+    requirement_size = 2 << 20;
+    EXPECT_CREATED(cuArray3DCreate_v2(&array, &desc3d));
+    EXPECT(deferred_creates == 1);
+    EXPECT(create_3d_calls == 2);
+    expect_accounting(2 << 20, 1, 0);
+    EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+    expect_accounting(2 << 20, 1, 1);
+
+    /* A driver size below the texel count never lowers the charge. */
+    reset_calls();
+    requirement_size = 16;
+    EXPECT_CREATED(cuArray3DCreate_v2(&array, &desc3d));
+    expect_accounting(32, 1, 0);
+    EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+
+    /* An array the driver sizes at one or two alignment units (512 here) is
+     * packed with others and charged one unit less, never below its texels. */
+    reset_calls();
+    requirement_size = 1024;
+    EXPECT_CREATED(cuArray3DCreate_v2(&array, &desc3d));
+    expect_accounting(512, 1, 0);
+    EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+    reset_calls();
+    requirement_size = 512;
+    EXPECT_CREATED(cuArray3DCreate_v2(&array, &desc3d));
+    expect_accounting(32, 1, 0);
+    EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+    /* Three units are charged in full. */
+    reset_calls();
+    requirement_size = 1536;
+    EXPECT_CREATED(cuArray3DCreate_v2(&array, &desc3d));
+    expect_accounting(1536, 1, 0);
+    EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+
+    /* Without deferred mapping the texel count is charged. */
+    reset_calls();
+    requirement_size = 1 << 20;
+    deferred_create_result = CUDA_ERROR_NOT_SUPPORTED;
+    EXPECT_CREATED(cuArrayCreate_v2(&array, &desc));
+    EXPECT(requirement_calls == 0);
+    EXPECT(destroy_calls == 0);
+    expect_accounting(65536, 1, 0);
+    EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+
+    /* A failed query still destroys the twin. */
+    reset_calls();
+    requirement_size = 1 << 20;
+    requirement_result = CUDA_ERROR_INVALID_VALUE;
+    EXPECT_CREATED(cuArrayCreate_v2(&array, &desc));
+    EXPECT(destroy_calls == 1);
+    expect_accounting(65536, 1, 0);
+    EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+
+    /* The padded size counts against the limit before the driver allocates. */
+    reset_calls();
+    requirement_size = 1 << 20;
+    reserve_result = CUDA_ERROR_OUT_OF_MEMORY;
+    EXPECT(cuArrayCreate_v2(&array, &desc) == CUDA_ERROR_OUT_OF_MEMORY);
+    EXPECT(deferred_creates == 1);
+    EXPECT(create_calls == 0);
+    EXPECT(reserved_bytes == 1 << 20);
+
+    /* Mipmapped arrays are sized the same way, and 3 MiB takes two pages. */
+    reset_calls();
+    requirement_size = 3 << 20;
+    EXPECT_CREATED(cuMipmappedArrayCreate(&mipmap, &mip, 4));
+    EXPECT(deferred_creates == 1);
+    EXPECT(mip_create_calls == 2);
+    EXPECT(mip_destroy_calls == 1);
+    expect_accounting(4 << 20, 1, 0);
+    EXPECT(cuMipmappedArrayDestroy(mipmap) == CUDA_SUCCESS);
+    expect_accounting(4 << 20, 1, 1);
+
+    /* An array already created for deferred mapping gets no twin. */
+    reset_calls();
+    mip.Flags = CUDA_ARRAY3D_DEFERRED_MAPPING;
+    EXPECT(cuMipmappedArrayCreate(&mipmap, &mip, 4) == CUDA_SUCCESS);
+    EXPECT(mip_create_calls == 1);
+    EXPECT(requirement_calls == 0);
+    EXPECT(reserve_calls == 0);
+
+    set_requirement_hooks(0);
+    EXPECT(op_depth == 0);
+}
+
 int main(void) {
     log_utils_init();
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuArrayCreate_v2)].fn_ptr = driver_array_create;
@@ -583,6 +745,7 @@ int main(void) {
     test_block_formats_check_channels();
     test_context_destroy_refunds_its_arrays();
     test_primary_context_release_refunds_its_arrays();
+    test_driver_padded_size();
     test_arrays_take_whole_pages();
 
     printf("CUDA array accounting: %d failures\n", failures);
