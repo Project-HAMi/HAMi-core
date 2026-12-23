@@ -303,6 +303,8 @@ static CUresult begin_array_allocation(size_t bytes, array_allocation_t **alloca
     CUdevice device;
     CUresult res;
 
+    /* Arrays take whole pages like other allocations. */
+    bytes = device_alloc_charge(bytes);
     memory_op_enter();
     res = cuCtxGetDevice(&device);
     if (res != CUDA_SUCCESS) {
@@ -599,7 +601,7 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInByt
         if (guess_pitch > SIZE_MAX / Height) {
             return CUDA_ERROR_OUT_OF_MEMORY;
         }
-        bytesize = guess_pitch * Height;
+        bytesize = device_alloc_charge(guess_pitch * Height);
     }
     size_t actual;
     memory_op_enter();
@@ -620,7 +622,7 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInByt
         memory_op_leave();
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    actual = *pPitch * Height;
+    actual = device_alloc_charge(*pPitch * Height);
     if (actual > bytesize) {
         if (reserve_device_memory(dev, actual - bytesize) != 0) {
             rollback_pitch_alloc(dev, *dptr, bytesize);

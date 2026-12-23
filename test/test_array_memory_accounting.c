@@ -540,6 +540,25 @@ static void test_primary_context_release_refunds_its_arrays(void) {
     EXPECT(op_depth == 0);
 }
 
+/* An array over 1 MiB takes whole 2 MiB pages, like other allocations. */
+static void test_arrays_take_whole_pages(void) {
+    CUDA_ARRAY_DESCRIPTOR one_mib = {1024, 256, CU_AD_FORMAT_FLOAT, 1};
+    CUDA_ARRAY_DESCRIPTOR over = {513, 513, CU_AD_FORMAT_FLOAT, 1};
+    CUarray array = NULL;
+
+    reset_calls();
+    EXPECT_CREATED(cuArrayCreate_v2(&array, &one_mib));
+    expect_accounting(1 << 20, 1, 0);
+    EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+    expect_accounting(1 << 20, 1, 1);
+
+    reset_calls();
+    EXPECT_CREATED(cuArrayCreate_v2(&array, &over));
+    expect_accounting(2 << 20, 1, 0);
+    EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+    expect_accounting(2 << 20, 1, 1);
+}
+
 int main(void) {
     log_utils_init();
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuArrayCreate_v2)].fn_ptr = driver_array_create;
@@ -564,6 +583,7 @@ int main(void) {
     test_block_formats_check_channels();
     test_context_destroy_refunds_its_arrays();
     test_primary_context_release_refunds_its_arrays();
+    test_arrays_take_whole_pages();
 
     printf("CUDA array accounting: %d failures\n", failures);
     return failures != 0;
