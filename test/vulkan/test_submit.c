@@ -5,6 +5,7 @@
  * delay HAMi-core sets for the queue's GPU, then reaches the next layer
  * unchanged.
  */
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,12 +36,32 @@ uint32_t hami_core_vk_submit_delay_us(int dev) {
     return g_delay_us;
 }
 
+/* The hook's wait is recorded, not slept, so no check depends on the
+ * scheduler. g_interrupts calls return EINTR with half the time left. */
+static int g_sleeps;
+static int g_interrupts;
+static int64_t g_slept_us;
+int nanosleep(const struct timespec *req, struct timespec *rem) {
+    int64_t us = (int64_t)req->tv_sec * 1000000 + req->tv_nsec / 1000;
+    g_sleeps++;
+    if (g_interrupts > 0) {
+        g_interrupts--;
+        g_slept_us += us - us / 2;
+        rem->tv_sec = (us / 2) / 1000000;
+        rem->tv_nsec = (us / 2) % 1000000 * 1000;
+        errno = EINTR;
+        return -1;
+    }
+    g_slept_us += us;
+    return 0;
+}
+
 static int g_next_calls;
 static VkQueue g_next_queue;
 static uint32_t g_next_count;
 static const void *g_next_submits;
 static VkFence g_next_fence;
-static struct timespec g_next_at;
+static int64_t g_slept_before_next;
 
 static void record(VkQueue q, uint32_t n, const void *s, VkFence f) {
     g_next_calls++;
@@ -48,7 +69,7 @@ static void record(VkQueue q, uint32_t n, const void *s, VkFence f) {
     g_next_count = n;
     g_next_submits = s;
     g_next_fence = f;
-    clock_gettime(CLOCK_MONOTONIC, &g_next_at);
+    g_slept_before_next = g_slept_us;
 }
 static VkResult VKAPI_CALL next_submit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) {
     record(q, n, s, f);
@@ -82,10 +103,10 @@ static void reset(uint32_t delay_us) {
     g_delay_calls = 0;
     g_delay_dev = -1;
     g_next_calls = 0;
-}
-
-static double ms_since(const struct timespec *t0) {
-    return (g_next_at.tv_sec - t0->tv_sec) * 1e3 + (g_next_at.tv_nsec - t0->tv_nsec) / 1e6;
+    g_sleeps = 0;
+    g_interrupts = 0;
+    g_slept_us = 0;
+    g_slept_before_next = -1;
 }
 
 static void add_device(void **dev, const char *submit2_name, int cuda_dev) {
@@ -105,7 +126,6 @@ int main(void) {
     VkSubmitInfo info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
     VkSubmitInfo2 info2 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     VkFence fence = (VkFence)(uintptr_t)0x77;
-    struct timespec t0;
 
     reset(0);
     VkResult r = hami_vkQueueSubmit((VkQueue)queue_a, 1, &info, fence);
@@ -114,33 +134,41 @@ int main(void) {
               g_next_submits == &info && g_next_fence == fence,
           "the submit reaches the next layer unchanged");
     CHECK(g_delay_calls == 1 && g_delay_dev == 0, "the delay is asked for the queue's GPU");
+    CHECK(g_sleeps == 0, "no delay, no wait");
 
     reset(30000);
-    clock_gettime(CLOCK_MONOTONIC, &t0);
     hami_vkQueueSubmit((VkQueue)queue_a, 1, &info, fence);
-    CHECK(g_next_calls == 1 && ms_since(&t0) >= 30.0, "vkQueueSubmit waits for the delay first");
+    CHECK(g_next_calls == 1 && g_sleeps == 1 && g_slept_before_next == 30000,
+          "vkQueueSubmit waits for the delay first");
+
+    reset(1500000);
+    hami_vkQueueSubmit((VkQueue)queue_a, 1, &info, fence);
+    CHECK(g_slept_before_next == 1500000, "a delay over a second is waited in full");
 
     reset(30000);
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    g_interrupts = 2;
+    hami_vkQueueSubmit((VkQueue)queue_a, 1, &info, fence);
+    CHECK(g_sleeps == 3 && g_slept_before_next == 30000,
+          "an interrupted wait goes on with the time left");
+
+    reset(30000);
     r = hami_vkQueueSubmit2((VkQueue)queue_a, 1, &info2, fence);
     CHECK(r == VK_ERROR_OUT_OF_DEVICE_MEMORY && g_next_calls == 1 && g_next_submits == &info2,
           "vkQueueSubmit2 reaches the next layer unchanged");
-    CHECK(ms_since(&t0) >= 30.0, "vkQueueSubmit2 waits for the delay first");
+    CHECK(g_sleeps == 1 && g_slept_before_next == 30000, "vkQueueSubmit2 waits for the delay first");
 
     reset(0);
     hami_vkQueueSubmit((VkQueue)queue_b, 1, &info, fence);
     CHECK(g_delay_dev == 1 && g_next_queue == (VkQueue)queue_b, "each queue uses its own device's GPU");
 
     reset(30000);
-    clock_gettime(CLOCK_MONOTONIC, &t0);
     hami_vkQueueSubmit((VkQueue)queue_d, 1, &info, fence);
-    CHECK(g_delay_calls == 0 && g_next_calls == 1 && ms_since(&t0) < 20.0,
+    CHECK(g_delay_calls == 0 && g_next_calls == 1 && g_sleeps == 0,
           "a GPU HAMi does not track is not delayed");
 
     reset(30000);
-    clock_gettime(CLOCK_MONOTONIC, &t0);
     hami_vkQueueSubmit((VkQueue)queue_a, 0, NULL, fence);
-    CHECK(g_delay_calls == 0 && g_next_calls == 1 && ms_since(&t0) < 20.0,
+    CHECK(g_delay_calls == 0 && g_next_calls == 1 && g_sleeps == 0,
           "a submit with no work, only a fence, is not delayed");
 
     reset(0);
