@@ -229,10 +229,12 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             target_sources(${TEST_TARGET_NAME} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/stream.c)
         endif()
-    elseif (TEST_TARGET_NAME STREQUAL "test_device_total_mem"
+    elseif (TEST_TARGET_NAME STREQUAL "test_device_get_count_error"
+            OR TEST_TARGET_NAME STREQUAL "test_device_total_mem"
             OR TEST_TARGET_NAME STREQUAL "test_primary_context_charge"
             OR TEST_TARGET_NAME STREQUAL "test_created_context_charge")
-        if (TEST_TARGET_NAME STREQUAL "test_device_total_mem")
+        if (TEST_TARGET_NAME STREQUAL "test_device_get_count_error"
+                OR TEST_TARGET_NAME STREQUAL "test_device_total_mem")
             set(HOOK_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/device.c)
         else()
             set(HOOK_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/context.c)
@@ -474,6 +476,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch"
             OR TEST_TARGET_NAME STREQUAL "test_host_alloc_over_limit"
             OR TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup"
+            OR TEST_TARGET_NAME STREQUAL "test_device_get_count_error"
             OR TEST_TARGET_NAME STREQUAL "test_device_total_mem"
             OR TEST_TARGET_NAME STREQUAL "test_primary_context_charge"
             OR TEST_TARGET_NAME STREQUAL "test_created_context_charge"
@@ -793,6 +796,7 @@ set_tests_properties(hostpid_race PROPERTIES
 add_custom_target(python_test ALL
     COMMAND cp -r ${CMAKE_CURRENT_SOURCE_DIR}/python ${CMAKE_CURRENT_BINARY_DIR})
 
+add_test(NAME device_get_count_error COMMAND test_device_get_count_error)
 add_test(NAME device_total_mem COMMAND test_device_total_mem)
 add_test(NAME primary_context_charge COMMAND test_primary_context_charge)
 add_test(NAME created_context_charge COMMAND test_created_context_charge)
