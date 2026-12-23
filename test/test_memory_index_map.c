@@ -16,9 +16,31 @@
 
 #include "allocator/allocator.h"
 #include "include/libcuda_hook.h"
+#include "include/nvml_prefix.h"
+#include <nvml.h>  // NOLINT(build/include_order)
 #include "multiprocess/multiprocess_memory_limit.h"
 
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
+
+/* The refusal counter looks the GPU up by UUID; fail the lookup so it
+ * uses cuda_to_nvml_map(). */
+CUresult cuDeviceGet(CUdevice *device, int ordinal) {
+    (void)device; (void)ordinal;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+CUresult cuDeviceGetUuid(CUuuid *uuid, CUdevice dev) {
+    (void)uuid; (void)dev;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+nvmlReturn_t nvmlDeviceGetHandleByUUID(const char *uuid, nvmlDevice_t *device) {
+    (void)uuid; (void)device;
+    return NVML_ERROR_NOT_SUPPORTED;
+}
+nvmlReturn_t nvmlDeviceGetIndex(nvmlDevice_t device, unsigned int *index) {
+    (void)device; (void)index;
+    return NVML_ERROR_NOT_SUPPORTED;
+}
+
 
 /* CUDA_VISIBLE_DEVICES=2,3 */
 static const unsigned int kNvmlOf[] = {2, 3};

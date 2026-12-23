@@ -1846,8 +1846,9 @@ void try_create_shrreg() {
         atomic_thread_fence(memory_order_release);
         atomic_store_explicit(&region->initialized_flag, MULTIPROCESS_SHARED_REGION_MAGIC_FLAG, memory_order_release);
     } else {
-        if (region->major_version != MAJOR_VERSION || 
-                region->minor_version != MINOR_VERSION) {
+        /* An older minor version is compatible: the region only grew. */
+        if (region->major_version != MAJOR_VERSION ||
+                region->minor_version > MINOR_VERSION) {
             LOG_ERROR("The current version number %d.%d"
                     " is different from the file's version number %d.%d",
                     MAJOR_VERSION, MINOR_VERSION,
@@ -1991,6 +1992,75 @@ int set_current_device_memory_limit(const int dev,size_t newlimit) {
     LOG_INFO("dev %d new limit set to %ld",dev,newlimit);
     region_info.shared_region->limit[dev]=newlimit;
     return 0; 
+}
+
+/* NVML index + 1 of each CUDA device whose UUID matched, 0 while unknown.
+ * The CUDA and NVML numbering of a process never change, so a match is kept
+ * (also in a fork child, which sees the same devices). */
+static int refusal_nvml_index[CUDA_DEVICE_MAX_COUNT];
+
+/* Whether cuda_to_nvml_map() was built from CUDA_VISIBLE_DEVICES: unset or a
+ * list of plain indices. For a UUID or MIG entry it keeps the identity map,
+ * which can name another GPU. */
+static int visible_devices_are_indices(void) {
+    const char *s = getenv("CUDA_VISIBLE_DEVICES");
+
+    if (s == NULL)
+        return 1;
+    for (; *s != '\0'; s++) {
+        if (*s != ',' && (*s < '0' || *s > '9'))
+            return 0;
+    }
+    return 1;
+}
+
+/* NVML index of a CUDA device, found by its UUID. CUDA and NVML can number
+ * the GPUs differently, and cuda_to_nvml_map() keeps the identity map when
+ * CUDA_VISIBLE_DEVICES lists UUIDs, so the map alone can name another GPU.
+ * When the lookup fails the map is used only if it was built from indices;
+ * otherwise CUDA_DEVICE_MAX_COUNT, so the refusal is not counted on a GPU
+ * that may be the wrong one. The lookup is tried again next time. */
+static unsigned int refusal_device_index(int cudadev) {
+    int cached = __atomic_load_n(&refusal_nvml_index[cudadev], __ATOMIC_RELAXED);
+    CUdevice dev;
+    CUuuid uuid;
+    char uuid_str[48];
+    const unsigned char *b = (const unsigned char *)uuid.bytes;
+    nvmlDevice_t handle;
+    unsigned int index;
+
+    if (cached > 0)
+        return (unsigned int)(cached - 1);
+    if (cuDeviceGet(&dev, cudadev) == CUDA_SUCCESS &&
+        cuDeviceGetUuid(&uuid, dev) == CUDA_SUCCESS) {
+        snprintf(uuid_str, sizeof(uuid_str),
+                 "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
+                 "%02x%02x%02x%02x%02x%02x",
+                 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                 b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+        if (nvmlDeviceGetHandleByUUID(uuid_str, &handle) == NVML_SUCCESS &&
+            nvmlDeviceGetIndex(handle, &index) == NVML_SUCCESS &&
+            index < CUDA_DEVICE_MAX_COUNT) {
+            __atomic_store_n(&refusal_nvml_index[cudadev], (int)index + 1,
+                             __ATOMIC_RELAXED);
+            return index;
+        }
+    }
+    if (!visible_devices_are_indices())
+        return CUDA_DEVICE_MAX_COUNT;
+    return cuda_to_nvml_map((unsigned int)cudadev);
+}
+
+void count_memory_refusal(int cudadev) {
+    shared_region_t *region = region_info.shared_region;
+    unsigned int dev;
+
+    if (region == NULL || cudadev < 0 || cudadev >= CUDA_DEVICE_MAX_COUNT)
+        return;
+    dev = refusal_device_index(cudadev);
+    if (dev >= CUDA_DEVICE_MAX_COUNT)
+        return;
+    atomic_fetch_add_explicit(&region->limit_refusals[dev], 1, memory_order_relaxed);
 }
 
 uint64_t get_current_device_memory_limit(const int dev) {

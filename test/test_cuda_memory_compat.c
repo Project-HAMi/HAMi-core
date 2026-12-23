@@ -64,6 +64,9 @@ int clear_proc_slot_nolock(int force) {
     (void)force;
     return 0;
 }
+void count_memory_refusal(int cudadev) {
+    (void)cudadev;
+}
 unsigned int cuda_to_nvml_map(unsigned int dev) {
     EXPECT(dev == 0); return 3;
 }

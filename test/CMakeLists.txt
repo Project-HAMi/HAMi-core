@@ -259,7 +259,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             -ffunction-sections -fdata-sections)
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections")
-    elseif (TEST_TARGET_NAME STREQUAL "test_memory_index_map")
+    elseif (TEST_TARGET_NAME STREQUAL "test_memory_index_map"
+            OR TEST_TARGET_NAME STREQUAL "test_memory_limit_refusals")
         # Links the production oom_check and shared region, stubs the driver
         # bits it needs, so it needs no driver and no GPU.
         add_executable(${TEST_TARGET_NAME}
@@ -268,7 +269,9 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_memory_limit.c
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
         target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
-            _GNU_SOURCE)
+            _GNU_SOURCE
+            # A file nothing creates, so no override can move the cache path.
+            ENV_OVERRIDE_FILE=\"${CMAKE_CURRENT_BINARY_DIR}/override_env.absent\")
         target_compile_options(${TEST_TARGET_NAME} PRIVATE
             -ffunction-sections -fdata-sections)
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
@@ -302,7 +305,9 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_memory_limit.c
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
         target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
-            _GNU_SOURCE)
+            _GNU_SOURCE
+            # A file nothing creates, so no override can move the cache path.
+            ENV_OVERRIDE_FILE=\"${CMAKE_CURRENT_BINARY_DIR}/override_env.absent\")
         target_compile_options(${TEST_TARGET_NAME} PRIVATE
             -ffunction-sections -fdata-sections)
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
@@ -482,6 +487,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_utilization_watcher_interval")
         target_link_libraries(${TEST_TARGET_NAME} -lpthread)
     elseif (TEST_TARGET_NAME STREQUAL "test_memory_index_map"
+            OR TEST_TARGET_NAME STREQUAL "test_memory_limit_refusals"
             OR TEST_TARGET_NAME STREQUAL "test_meminfo_null_out"
             OR TEST_TARGET_NAME STREQUAL "test_module_accounting"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_mapping"
@@ -556,6 +562,11 @@ set_tests_properties(shrreg_debug PROPERTIES TIMEOUT 20)
 add_test(NAME memory_index_map
     COMMAND test_memory_index_map)
 set_tests_properties(memory_index_map PROPERTIES TIMEOUT 20)
+
+# Refusals are counted once per refused call, per device (issue #477).
+add_test(NAME memory_limit_refusals
+    COMMAND test_memory_limit_refusals)
+set_tests_properties(memory_limit_refusals PROPERTIES TIMEOUT 20)
 
 # A refused limit is no limit, so the parser has to accept the usual spellings.
 add_test(NAME limit_env_parsing
