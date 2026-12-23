@@ -838,7 +838,8 @@ add_test(NAME cuda_ptsz_wrappers COMMAND test_cuda_ptsz_wrappers)
 set_tests_properties(cuda_ptsz_wrappers PROPERTIES TIMEOUT 10)
 
 add_test(NAME cuda_null_args COMMAND test_cuda_null_args)
-set_tests_properties(cuda_null_args PROPERTIES TIMEOUT 10)
+set_tests_properties(cuda_null_args PROPERTIES TIMEOUT 10
+    FAIL_REGULAR_EXPRESSION "cuMemAddressReserve:1000 12345678")
 
 add_test(NAME mem_create_device COMMAND test_mem_create_device)
 set_tests_properties(mem_create_device PROPERTIES TIMEOUT 10)

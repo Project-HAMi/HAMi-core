@@ -1050,7 +1050,9 @@ CUresult cuMemAddressReserve(CUdeviceptr* ptr, size_t size,
     size_t alignment, CUdeviceptr addr, unsigned long long flags ) {
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,
         cuMemAddressReserve, ptr, size, alignment, addr, flags);
-    LOG_INFO("cuMemAddressReserve:%lx %llx", size, *ptr);
+    if (res == CUDA_SUCCESS && ptr != NULL) {
+        LOG_INFO("cuMemAddressReserve:%lx %llx", size, *ptr);
+    }
     return res;
 }
 
