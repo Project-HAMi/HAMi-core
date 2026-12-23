@@ -7,6 +7,7 @@
 
 /* libvgpu.c defines this; the fallback serves builds without it. */
 __attribute__((weak)) void driver_library_opened(void *handle) { (void)handle; }
+__attribute__((weak)) void *primary_context_reset_legacy(void *native) { return native; }
 
 
 typedef void* (*fp_dlsym)(void*, const char*);
@@ -185,6 +186,15 @@ cuda_entry_t cuda_library_entry[] = {
     {.name = "cuModuleGetGlobal_v2"},
     {.name = "cuModuleGetTexRef"},
     {.name = "cuModuleGetSurfRef"},
+    {.name = "cuLibraryLoadData"},
+    {.name = "cuLibraryLoadFromFile"},
+    {.name = "cuLibraryUnload"},
+    {.name = "cuLibraryGetKernel"},
+    {.name = "cuLibraryEnumerateKernels"},
+    {.name = "cuKernelGetFunction"},
+    {.name = "cuModuleGetLoadingMode"},
+    {.name = "cuLibraryGetKernelCount"},
+    {.name = "cuLibraryGetGlobal"},
     {.name = "cuLinkAddData_v2"},
     {.name = "cuLinkCreate_v2"},
     {.name = "cuLinkAddFile_v2"},
@@ -657,7 +667,14 @@ static int resolve_graph_proc(const char *symbol, void **pfn, int version, cuuin
     *result = v2
         ? CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress_v2, symbol, pfn, version, flags, status)
         : CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress, symbol, pfn, version, flags);
-    if (strcmp(symbol, "cuDevicePrimaryCtxReset") == 0 && version < 11000) return 1;
+    if (strcmp(symbol, "cuDevicePrimaryCtxReset") == 0 && version < 11000) {
+        /* Keep the legacy entry point the caller asked for, behind the same
+         * cleanup as cuDevicePrimaryCtxReset_v2. */
+        if (*result == CUDA_SUCCESS && *pfn != NULL &&
+            (!v2 || status == NULL || *status == CU_GET_PROC_ADDRESS_SUCCESS))
+            *pfn = primary_context_reset_legacy(*pfn);
+        return 1;
+    }
     if (*result == CUDA_SUCCESS && *pfn != NULL &&
         (!v2 || status == NULL || *status == CU_GET_PROC_ADDRESS_SUCCESS)) {
         void *hook = find_symbols_with_flags(symbol, version, flags);

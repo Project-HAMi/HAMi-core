@@ -2747,10 +2747,69 @@ static void release_entry_memory(const module_alloc_entry_t *entry) {
     release_typed_memory(entry->dev, entry->size, entry->handle == NULL ? 0 : 1);
 }
 
+/* module_load_lock is a ticket lock: callers get it in the order they
+ * asked. With eager loading, context creation and teardown take it too, and a
+ * plain mutex let threads creating and destroying contexts in a loop take it
+ * again and again ahead of a waiting library load. */
 static pthread_mutex_t module_load_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t module_load_turn = PTHREAD_COND_INITIALIZER;
+static uint64_t module_load_next_ticket;
+static uint64_t module_load_serving;
 static pthread_mutex_t module_list_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t module_atfork_once = PTHREAD_ONCE_INIT;
 static module_alloc_entry_t *module_alloc_list;
+
+/* Kernels taken from a CUlibrary (cuLibraryGetKernel), and the contexts each
+ * one has been used in.  With lazy loading the driver places a library's code
+ * and globals in a context on the first use of one of its kernels there, so
+ * that first use is sampled and charged to the library. */
+typedef struct module_kernel_use {
+    CUcontext ctx;
+    /* The use ran but its post-launch sample failed; module_pending holds
+     * its baseline until a later sample charges it. */
+    int pending;
+    struct module_kernel_use *next;
+} module_kernel_use_t;
+
+typedef struct module_kernel_entry {
+    const void *kernel;
+    const void *library;
+    module_kernel_use_t *used;
+    struct module_kernel_entry *next;
+} module_kernel_entry_t;
+
+#define MODULE_KERNEL_BUCKETS 1024
+static module_kernel_entry_t *module_kernels[MODULE_KERNEL_BUCKETS];
+static _Atomic size_t module_kernel_count;
+/* Bumped whenever a kernel use could stop being true or a kernel appears, so
+ * per-thread caches of uses seen (event.c) never answer from stale state. */
+static _Atomic uint64_t module_kernel_gen = 1;
+
+static size_t module_kernel_bucket(const void *kernel) {
+    return ((uintptr_t)kernel >> 4) % MODULE_KERNEL_BUCKETS;
+}
+
+static void free_kernel_entry(module_kernel_entry_t *entry) {
+    while (entry->used != NULL) {
+        module_kernel_use_t *next = entry->used->next;
+        free(entry->used);
+        entry->used = next;
+    }
+    free(entry);
+}
+
+static void clear_module_kernels_locked(void) {
+    for (size_t i = 0; i < MODULE_KERNEL_BUCKETS; i++) {
+        while (module_kernels[i] != NULL) {
+            module_kernel_entry_t *next = module_kernels[i]->next;
+            free_kernel_entry(module_kernels[i]);
+            module_kernels[i] = next;
+        }
+    }
+    atomic_store(&module_kernel_count, 0);
+    atomic_fetch_add(&module_kernel_gen, 1);
+}
+
 /* Context teardowns in progress, and a count bumped as each starts and ends,
  * so a limit measurement can tell that freed context memory may be in it. */
 static int ctx_teardown_active;
@@ -2759,12 +2818,63 @@ static CUcontext module_primary_ctx[CUDA_DEVICE_MAX_COUNT];
 static cuuint64_t module_primary_ctx_id[CUDA_DEVICE_MAX_COUNT];
 static pid_t module_owner_pid;
 
+/* Contexts made with cuCtxCreate.  An eager library load is placed in each
+ * of them as well as in the primary context. */
+typedef struct module_ctx {
+    CUcontext ctx;
+    cuuint64_t id;
+    CUdevice dev;
+    struct module_ctx *next;
+} module_ctx_t;
+static module_ctx_t *module_created_ctxs;
+
+/* Eager libraries still loaded, with the part one context holds on dev.  The
+ * driver places them in every context created later as well. */
+typedef struct module_eager_lib {
+    CUmodule handle;
+    CUdevice dev;
+    size_t part;
+    struct module_eager_lib *next;
+} module_eager_lib_t;
+static module_eager_lib_t *module_eager_libs;
+
+/* A placement whose sample after the native call failed.  Its baseline is
+ * process-wide, so a device holds at most one: every later sample on the
+ * device charges it first (module_pending_resolve), before anything else can
+ * be placed there and make the difference ambiguous. */
+typedef struct {
+    int active;
+    CUmodule handle;
+    const void *kernel;     /* a kernel's first use, marked used once charged */
+    CUcontext ctx;          /* NULL: an eager load whose context went away */
+    cuuint64_t ctx_id;
+    int every_context;      /* an eager load, split among the device's contexts */
+    int64_t before;
+    module_alloc_entry_t *record;
+} module_pending_t;
+static module_pending_t module_pending[CUDA_DEVICE_MAX_COUNT];
+
 static void clear_local_module_entries_locked(void) {
     while (module_alloc_list != NULL) {
         module_alloc_entry_t *next = module_alloc_list->next;
         free(module_alloc_list);
         module_alloc_list = next;
     }
+    clear_module_kernels_locked();
+    while (module_created_ctxs != NULL) {
+        module_ctx_t *next = module_created_ctxs->next;
+        free(module_created_ctxs);
+        module_created_ctxs = next;
+    }
+    while (module_eager_libs != NULL) {
+        module_eager_lib_t *next = module_eager_libs->next;
+        free(module_eager_libs);
+        module_eager_libs = next;
+    }
+    for (int d = 0; d < CUDA_DEVICE_MAX_COUNT; d++) {
+        free(module_pending[d].record);
+    }
+    memset(module_pending, 0, sizeof(module_pending));
     memset(module_primary_ctx, 0, sizeof(module_primary_ctx));
     memset(module_primary_ctx_id, 0, sizeof(module_primary_ctx_id));
     __atomic_store_n(&ctx_teardown_active, 0, __ATOMIC_SEQ_CST);
@@ -2772,6 +2882,9 @@ static void clear_local_module_entries_locked(void) {
 
 static void reset_module_tracking_after_fork(void) {
     module_load_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    module_load_turn = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
+    module_load_next_ticket = 0;
+    module_load_serving = 0;
     module_list_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
     clear_local_module_entries_locked();
     module_owner_pid = getpid();
@@ -2796,26 +2909,68 @@ static void lock_module_list(void) {
 }
 
 void module_load_lock(void) {
+    int cancel_state;
     pthread_once(&module_atfork_once, register_module_atfork);
+    /* Waiting for a turn is no cancellation point, as with a mutex: a waiter
+     * cancelled here would leave its ticket unserved and stop every later one. */
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
     pthread_mutex_lock(&module_load_mutex);
+    uint64_t ticket = module_load_next_ticket++;
+    while (ticket != module_load_serving) {
+        pthread_cond_wait(&module_load_turn, &module_load_mutex);
+    }
+    pthread_mutex_unlock(&module_load_mutex);
+    pthread_setcancelstate(cancel_state, NULL);
 }
 
 void module_load_unlock(void) {
+    pthread_mutex_lock(&module_load_mutex);
+    module_load_serving++;
+    pthread_cond_broadcast(&module_load_turn);
     pthread_mutex_unlock(&module_load_mutex);
 }
 
-CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
-                             CUdevice dev, size_t size) {
+/* Already placed by the driver and cannot be taken back: charge it even past
+ * the limit so that later allocations are refused. */
+static void charge_resident(CUdevice dev, size_t size) {
+    lock_shrreg();
+    add_gpu_device_memory_usage(getpid(), dev, size, 1);
+    unlock_shrreg();
+}
+
+void *module_record_reserve(void) {
+    return malloc(sizeof(module_alloc_entry_t));
+}
+
+void module_record_discard(void *record) {
+    free(record);
+}
+
+/* entry, if not NULL, was reserved before the driver placed anything and is
+ * consumed here. */
+static CUresult module_record(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
+                              CUdevice dev, size_t size, int resident,
+                              module_alloc_entry_t *entry) {
     if (handle == NULL || size == 0) {
+        free(entry);
         return CUDA_SUCCESS;
     }
     no_cancel_enter();
-    module_alloc_entry_t *entry = malloc(sizeof(*entry));
     if (entry == NULL) {
+        entry = malloc(sizeof(*entry));
+    }
+    if (entry == NULL) {
+        /* Resident callers reserve their entry before the native call, so
+         * only an admission can get here; it is refused and rolled back. */
         no_cancel_leave();
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    CUresult ret = reserve_module_memory(dev, size);
+    CUresult ret = CUDA_SUCCESS;
+    if (resident) {
+        charge_resident(dev, size);
+    } else {
+        ret = reserve_module_memory(dev, size);
+    }
     if (ret != CUDA_SUCCESS) {
         free(entry);
         no_cancel_leave();
@@ -2830,6 +2985,140 @@ CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
     lock_module_list();
     entry->next = module_alloc_list;
     module_alloc_list = entry;
+    pthread_mutex_unlock(&module_list_mutex);
+    no_cancel_leave();
+    return CUDA_SUCCESS;
+}
+
+CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
+                             CUdevice dev, size_t size) {
+    return module_record(handle, ctx, ctx_id, dev, size, 0, NULL);
+}
+
+void module_charge_resident(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
+                            CUdevice dev, size_t size, void *record) {
+    if (record == NULL && handle != NULL && size != 0) {
+        LOG_WARN("no reserved record for %zu resident bytes on dev=%d, not charged",
+                 size, dev);
+        return;
+    }
+    (void)module_record(handle, ctx, ctx_id, dev, size, 1, record);
+}
+
+/* The driver places an eager library load in every live context of the
+ * device, and the sample sees their sum.  Each context is charged an equal
+ * part, since each holds the same code and globals, so destroying one gives
+ * back only its part and unloading the library gives back all of them.  The
+ * context the load ran in takes the remainder.  If any part cannot be
+ * recorded the load is refused, so it is rolled back rather than refunded
+ * to the wrong context later. */
+static CUresult split_library_charge(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
+                                    CUdevice dev, size_t size, int resident) {
+    if (handle == NULL || size == 0) {
+        return CUDA_SUCCESS;
+    }
+    unsigned int flags = 0;
+    int primary_active = 0;
+    if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT &&
+        CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxGetState) != NULL &&
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuDevicePrimaryCtxGetState, dev, &flags,
+                           &primary_active) != CUDA_SUCCESS) {
+        primary_active = 0;
+    }
+    no_cancel_enter();
+    module_alloc_entry_t *own = malloc(sizeof(*own));
+    module_eager_lib_t *eager = malloc(sizeof(*eager));
+    if (own == NULL || eager == NULL) {
+        free(own);
+        free(eager);
+        no_cancel_leave();
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    CUresult ret = CUDA_SUCCESS;
+    if (resident) {
+        charge_resident(dev, size);
+    } else {
+        ret = reserve_module_memory(dev, size);
+    }
+    if (ret != CUDA_SUCCESS) {
+        free(own);
+        free(eager);
+        no_cancel_leave();
+        return ret;
+    }
+    own->handle = handle;
+    own->ctx = ctx;
+    own->ctx_id = ctx_id;
+    own->dev = dev;
+    own->size = size;
+
+    /* Listing the contexts and linking their parts under one lock means a
+     * context destroyed meanwhile either is not charged or is refunded.  Every
+     * context gets a record, however many there are. */
+    lock_module_list();
+    module_alloc_entry_t *parts = NULL;
+    size_t n = 0;
+    int failed = 0;
+    for (module_ctx_t *c = module_created_ctxs; c != NULL && !failed; c = c->next) {
+        if (c->dev != dev || (c->ctx == ctx && c->id == ctx_id)) {
+            continue;
+        }
+        module_alloc_entry_t *entry = malloc(sizeof(*entry));
+        if (entry == NULL) {
+            failed = 1;
+            break;
+        }
+        entry->ctx = c->ctx;
+        entry->ctx_id = c->id;
+        entry->next = parts;
+        parts = entry;
+        n++;
+    }
+    if (!failed && primary_active && module_primary_ctx[dev] != NULL &&
+        !(module_primary_ctx[dev] == ctx && module_primary_ctx_id[dev] == ctx_id)) {
+        module_alloc_entry_t *entry = malloc(sizeof(*entry));
+        if (entry == NULL) {
+            failed = 1;
+        } else {
+            entry->ctx = module_primary_ctx[dev];
+            entry->ctx_id = module_primary_ctx_id[dev];
+            entry->next = parts;
+            parts = entry;
+            n++;
+        }
+    }
+    if (failed) {
+        pthread_mutex_unlock(&module_list_mutex);
+        while (parts != NULL) {
+            module_alloc_entry_t *next = parts->next;
+            free(parts);
+            parts = next;
+        }
+        free(own);
+        free(eager);
+        release_module_memory(dev, size);
+        no_cancel_leave();
+        LOG_WARN("cannot record the per-context parts of a library load on dev=%d", dev);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    size_t part = size / (n + 1);
+    while (parts != NULL) {
+        module_alloc_entry_t *entry = parts;
+        parts = entry->next;
+        entry->handle = handle;
+        entry->dev = dev;
+        entry->size = part;
+        own->size -= part;
+        entry->next = module_alloc_list;
+        module_alloc_list = entry;
+    }
+    own->next = module_alloc_list;
+    module_alloc_list = own;
+    eager->handle = handle;
+    eager->dev = dev;
+    eager->part = part;
+    eager->next = module_eager_libs;
+    module_eager_libs = eager;
     pthread_mutex_unlock(&module_list_mutex);
     no_cancel_leave();
     return CUDA_SUCCESS;
@@ -2916,6 +3205,265 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
     return CUDA_SUCCESS;
 }
 
+CUresult module_admit_library_load(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
+                                   CUdevice dev, size_t size) {
+    return split_library_charge(handle, ctx, ctx_id, dev, size, 0);
+}
+
+/* The same split for an eager placement that is already resident and cannot
+ * be undone, charged even past the limit. */
+CUresult module_charge_library_resident(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
+                                        CUdevice dev, size_t size) {
+    return split_library_charge(handle, ctx, ctx_id, dev, size, 1);
+}
+
+/* One live context per device other than skip, for an eager load to sample
+ * every device it is placed on. */
+size_t module_live_contexts(CUdevice skip, module_live_ctx_t *out, size_t max) {
+    size_t n = 0;
+    module_live_ctx_t primaries[CUDA_DEVICE_MAX_COUNT];
+    size_t np = 0;
+    lock_module_list();
+    for (module_ctx_t *c = module_created_ctxs; c != NULL; c = c->next) {
+        int seen = c->dev == skip;
+        for (size_t i = 0; i < n && !seen; i++) {
+            seen = out[i].dev == c->dev;
+        }
+        if (!seen && n < max) {
+            out[n++] = (module_live_ctx_t){c->dev, c->ctx, c->id};
+        }
+    }
+    for (CUdevice d = 0; d < CUDA_DEVICE_MAX_COUNT; d++) {
+        if (module_primary_ctx[d] != NULL && d != skip) {
+            primaries[np++] = (module_live_ctx_t){d, module_primary_ctx[d],
+                                                  module_primary_ctx_id[d]};
+        }
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    for (size_t p = 0; p < np && n < max; p++) {
+        int seen = 0;
+        for (size_t i = 0; i < n && !seen; i++) {
+            seen = out[i].dev == primaries[p].dev;
+        }
+        unsigned int flags = 0;
+        int active = 0;
+        if (!seen && CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxGetState) != NULL &&
+            CUDA_OVERRIDE_CALL(cuda_library_entry, cuDevicePrimaryCtxGetState,
+                               primaries[p].dev, &flags, &active) == CUDA_SUCCESS && active) {
+            out[n++] = primaries[p];
+        }
+    }
+    return n;
+}
+
+/* The part of an eager library one context on dev receives.  A device the
+ * load did not reach (it had no context then) gets the part measured on
+ * another device: each context holds the same code and globals.  Called with
+ * module_list_mutex.  first is set if e is the library's first entry, so each
+ * library is counted once. */
+static size_t eager_part_locked(const module_eager_lib_t *e, CUdevice dev, int *first) {
+    *first = 1;
+    for (const module_eager_lib_t *p = module_eager_libs; p != e; p = p->next) {
+        if (p->handle == e->handle) {
+            *first = 0;
+            break;
+        }
+    }
+    size_t part = 0;
+    for (const module_eager_lib_t *p = module_eager_libs; p != NULL; p = p->next) {
+        if (p->handle != e->handle) {
+            continue;
+        }
+        if (p->dev == dev) {
+            return p->part;
+        }
+        if (part == 0) {
+            part = p->part;
+        }
+    }
+    return part;
+}
+
+/* Records for the eager libraries a new context on dev will receive, taken
+ * before it is created so its charge can always be refunded.  With eager
+ * loading the caller holds module_load_lock from here until
+ * module_context_placed, so no library is loaded or unloaded in between.
+ * Returns 0 if they cannot be allocated. */
+int module_context_reserve(CUdevice dev, void **records) {
+    *records = NULL;
+    size_t count = 0;
+    lock_module_list();
+    for (module_eager_lib_t *e = module_eager_libs; e != NULL; e = e->next) {
+        int first;
+        size_t part = eager_part_locked(e, dev, &first);
+        count += first && part > 0;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    module_alloc_entry_t *list = NULL;
+    for (size_t i = 0; i < count; i++) {
+        module_alloc_entry_t *entry = malloc(sizeof(*entry));
+        if (entry == NULL) {
+            module_context_unreserve(list);
+            return 0;
+        }
+        entry->next = list;
+        list = entry;
+    }
+    *records = list;
+    return 1;
+}
+
+void module_context_unreserve(void *records) {
+    module_alloc_entry_t *list = records;
+    while (list != NULL) {
+        module_alloc_entry_t *next = list->next;
+        free(list);
+        list = next;
+    }
+}
+
+/* A context created on dev receives every eager library already loaded
+ * there.  The memory is in place, so each library's part is charged even
+ * past the limit, under the new context so its teardown refunds it.  Uses
+ * and frees records from module_context_reserve. */
+void module_context_placed(CUcontext ctx, cuuint64_t id, CUdevice dev, void *records) {
+    module_alloc_entry_t *spare = records;
+    if (ctx == NULL) {
+        module_context_unreserve(spare);
+        return;
+    }
+    no_cancel_enter();
+    lock_module_list();
+    for (module_eager_lib_t *e = module_eager_libs; e != NULL; e = e->next) {
+        int first;
+        size_t part = eager_part_locked(e, dev, &first);
+        if (!first || part == 0) {
+            continue;
+        }
+        module_alloc_entry_t *entry = spare;
+        if (entry == NULL) {
+            /* module_context_reserve counted under the same load lock, so
+             * this is not reached; never charge without a record. */
+            LOG_WARN("no reserved record for a library placed in a new context on dev=%d", dev);
+            continue;
+        }
+        spare = entry->next;
+        charge_resident(dev, part);
+        entry->handle = e->handle;
+        entry->ctx = ctx;
+        entry->ctx_id = id;
+        entry->dev = dev;
+        entry->size = part;
+        entry->next = module_alloc_list;
+        module_alloc_list = entry;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    no_cancel_leave();
+    module_context_unreserve(spare);
+}
+
+void module_pending_set(CUdevice dev, CUmodule handle, const void *kernel, CUcontext ctx,
+                        cuuint64_t ctx_id, int every_context, int64_t before, void *record) {
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT || handle == NULL) {
+        free(record);
+        return;
+    }
+    lock_module_list();
+    module_alloc_entry_t *old = module_pending[dev].record;
+    module_pending[dev] = (module_pending_t){1, handle, kernel, ctx, ctx_id, every_context,
+                                             before, (module_alloc_entry_t *)record};
+    pthread_mutex_unlock(&module_list_mutex);
+    free(old);
+}
+
+size_t module_pending_resolve(CUdevice dev, int64_t now) {
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        return 0;
+    }
+    lock_module_list();
+    module_pending_t p = module_pending[dev];
+    memset(&module_pending[dev], 0, sizeof(module_pending[dev]));
+    pthread_mutex_unlock(&module_list_mutex);
+    if (!p.active) {
+        return 0;
+    }
+    size_t size = now > p.before ? (size_t)(now - p.before) : 0;
+    if (size > 0 && p.every_context) {
+        if (p.ctx == NULL) {
+            /* The context the load ran in is gone; charge through another. */
+            module_live_ctx_t live[CUDA_DEVICE_MAX_COUNT];
+            size_t n = module_live_contexts(-1, live, CUDA_DEVICE_MAX_COUNT);
+            for (size_t i = 0; i < n && p.ctx == NULL; i++) {
+                if (live[i].dev == dev) {
+                    p.ctx = live[i].ctx;
+                    p.ctx_id = live[i].id;
+                }
+            }
+        }
+        if (p.ctx == NULL ||
+            module_charge_library_resident(p.handle, p.ctx, p.ctx_id, dev, size) != CUDA_SUCCESS) {
+            size = 0;
+        }
+    } else if (size > 0) {
+        if (module_record(p.handle, p.ctx, p.ctx_id, dev, size, 1, p.record) != CUDA_SUCCESS) {
+            size = 0;
+        }
+        p.record = NULL;
+    }
+    free(p.record);
+    if (size == 0 && now > p.before) {
+        LOG_WARN("cannot record %zu bytes placed earlier on dev=%d",
+                 (size_t)(now - p.before), dev);
+    }
+    if (p.kernel != NULL) {
+        module_kernel_mark_used(p.kernel, p.ctx);
+    }
+    return size;
+}
+
+/* Drops the pending placement of handle, or of a context that is gone.
+ * Called with module_list_mutex; returns the record to free. */
+static module_alloc_entry_t *drop_pending_locked(CUmodule handle, CUcontext ctx,
+                                                 cuuint64_t ctx_id) {
+    module_alloc_entry_t *freed = NULL;
+    for (int d = 0; d < CUDA_DEVICE_MAX_COUNT; d++) {
+        module_pending_t *p = &module_pending[d];
+        if (!p->active) {
+            continue;
+        }
+        if (handle != NULL && p->handle == handle) {
+            p->active = 0;
+        } else if (ctx != NULL && p->ctx == ctx && p->ctx_id == ctx_id) {
+            if (p->every_context) {
+                /* The library is still in the device's other contexts. */
+                p->ctx = NULL;
+                continue;
+            }
+            p->active = 0;
+        } else {
+            continue;
+        }
+        if (p->record != NULL) {
+            p->record->next = freed;
+            freed = p->record;
+            p->record = NULL;
+        }
+    }
+    return freed;
+}
+
+static void free_records(module_alloc_entry_t *list) {
+    while (list != NULL) {
+        module_alloc_entry_t *next = list->next;
+        free(list);
+        list = next;
+    }
+}
+
+/* Refunds every charge recorded under handle.  A module has one; a library
+ * has one for its load, or one per context for an eager load, plus one per
+ * context it was lazily placed in. */
+
 int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
     if (ctx == NULL || dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
         return 0;
@@ -2965,26 +3513,216 @@ void module_release_unloaded(CUmodule handle) {
     if (handle == NULL) {
         return;
     }
-    module_alloc_entry_t *victim = NULL;
+    module_alloc_entry_t *detached = NULL;
     /* An unlinked entry must reach its refund in lock_shrreg. */
     no_cancel_enter();
     lock_module_list();
+    module_alloc_entry_t *dropped = drop_pending_locked(handle, NULL, 0);
+    for (module_eager_lib_t **ep = &module_eager_libs; *ep != NULL;) {
+        module_eager_lib_t *e = *ep;
+        if (e->handle == handle) {
+            *ep = e->next;
+            free(e);
+        } else {
+            ep = &e->next;
+        }
+    }
     module_alloc_entry_t **pp = &module_alloc_list;
     while (*pp != NULL) {
-        if ((*pp)->handle == handle) {
-            victim = *pp;
-            *pp = victim->next;
-            break;
+        module_alloc_entry_t *cur = *pp;
+        if (cur->handle == handle) {
+            *pp = cur->next;
+            cur->next = detached;
+            detached = cur;
+        } else {
+            pp = &cur->next;
         }
-        pp = &(*pp)->next;
     }
     pthread_mutex_unlock(&module_list_mutex);
+    free_records(dropped);
 
-    if (victim != NULL) {
-        release_entry_memory(victim);
-        free(victim);
+    while (detached != NULL) {
+        module_alloc_entry_t *next = detached->next;
+        release_entry_memory(detached);
+        free(detached);
+        detached = next;
     }
     no_cancel_leave();
+}
+
+/* Returns 0 if kernel is not tracked because its entry cannot be allocated. */
+int module_kernel_register(const void *kernel, const void *library) {
+    if (kernel == NULL || library == NULL) {
+        return 0;
+    }
+    module_kernel_entry_t *fresh = malloc(sizeof(*fresh));
+    if (fresh != NULL) {
+        memset(fresh, 0, sizeof(*fresh));
+    }
+    int tracked = 1;
+    lock_module_list();
+    module_kernel_entry_t **head = &module_kernels[module_kernel_bucket(kernel)];
+    module_kernel_entry_t *cur = *head;
+    while (cur != NULL && cur->kernel != kernel) {
+        cur = cur->next;
+    }
+    if (cur != NULL) {
+        if (cur->library != library) {
+            cur->library = library;
+            atomic_fetch_add(&module_kernel_gen, 1);
+        }
+    } else if (fresh != NULL) {
+        fresh->kernel = kernel;
+        fresh->library = library;
+        fresh->next = *head;
+        *head = fresh;
+        fresh = NULL;
+        atomic_fetch_add(&module_kernel_count, 1);
+        atomic_fetch_add(&module_kernel_gen, 1);
+    } else {
+        tracked = 0;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    free(fresh);
+    return tracked;
+}
+
+int module_kernels_tracked(void) {
+    return atomic_load(&module_kernel_count) != 0;
+}
+
+uint64_t module_kernel_generation(void) {
+    return atomic_load(&module_kernel_gen);
+}
+
+/* Returns 0 if kernel was used in ctx, 1 if not or if its use still waits
+ * for the sample that charges it. */
+int module_kernel_unused(const void *kernel, CUcontext ctx, const void **library) {
+    if (kernel == NULL || ctx == NULL || atomic_load(&module_kernel_count) == 0) {
+        return 0;
+    }
+    int unused = 0;
+    lock_module_list();
+    module_kernel_entry_t *cur = module_kernels[module_kernel_bucket(kernel)];
+    while (cur != NULL && cur->kernel != kernel) {
+        cur = cur->next;
+    }
+    if (cur != NULL) {
+        module_kernel_use_t *use = cur->used;
+        while (use != NULL && use->ctx != ctx) {
+            use = use->next;
+        }
+        if (use == NULL || use->pending) {
+            unused = 1;
+            if (library != NULL) {
+                *library = cur->library;
+            }
+        }
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    return unused;
+}
+
+static void mark_kernel_use(const void *kernel, CUcontext ctx, int pending) {
+    if (kernel == NULL || ctx == NULL) {
+        return;
+    }
+    module_kernel_use_t *use = malloc(sizeof(*use));
+    lock_module_list();
+    module_kernel_entry_t *cur = module_kernels[module_kernel_bucket(kernel)];
+    while (cur != NULL && cur->kernel != kernel) {
+        cur = cur->next;
+    }
+    if (cur != NULL) {
+        module_kernel_use_t *old = cur->used;
+        while (old != NULL && old->ctx != ctx) {
+            old = old->next;
+        }
+        if (old != NULL) {
+            old->pending = pending;
+        } else if (use != NULL) {
+            use->ctx = ctx;
+            use->pending = pending;
+            use->next = cur->used;
+            cur->used = use;
+            use = NULL;
+        }
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    free(use);
+}
+
+void module_kernel_mark_used(const void *kernel, CUcontext ctx) {
+    mark_kernel_use(kernel, ctx, 0);
+}
+
+void module_kernel_mark_pending(const void *kernel, CUcontext ctx) {
+    mark_kernel_use(kernel, ctx, 1);
+}
+
+void module_library_unloaded(const void *library) {
+    if (library == NULL) {
+        return;
+    }
+    lock_module_list();
+    for (size_t i = 0; i < MODULE_KERNEL_BUCKETS; i++) {
+        module_kernel_entry_t **pp = &module_kernels[i];
+        while (*pp != NULL) {
+            module_kernel_entry_t *cur = *pp;
+            if (cur->library == library) {
+                *pp = cur->next;
+                free_kernel_entry(cur);
+                atomic_fetch_sub(&module_kernel_count, 1);
+            } else {
+                pp = &cur->next;
+            }
+        }
+    }
+    atomic_fetch_add(&module_kernel_gen, 1);
+    pthread_mutex_unlock(&module_list_mutex);
+    module_release_unloaded((CUmodule)library);
+}
+
+/* A destroyed context loses everything placed in it, so the next use of a
+ * kernel in a new context at the same address is a first use again. */
+static void forget_kernel_uses_locked(CUcontext ctx) {
+    atomic_fetch_add(&module_kernel_gen, 1);
+    if (atomic_load(&module_kernel_count) == 0) {
+        return;
+    }
+    for (size_t i = 0; i < MODULE_KERNEL_BUCKETS; i++) {
+        for (module_kernel_entry_t *cur = module_kernels[i]; cur != NULL; cur = cur->next) {
+            module_kernel_use_t **pp = &cur->used;
+            while (*pp != NULL) {
+                module_kernel_use_t *use = *pp;
+                if (use->ctx == ctx) {
+                    *pp = use->next;
+                    free(use);
+                } else {
+                    pp = &use->next;
+                }
+            }
+        }
+    }
+}
+
+void module_context_created(CUcontext ctx, CUdevice dev) {
+    if (ctx == NULL) {
+        return;
+    }
+    module_ctx_t *entry = malloc(sizeof(*entry));
+    if (entry == NULL) {
+        /* An eager load then charges this context's part to the context
+         * it ran in, which only refunds it later. */
+        return;
+    }
+    entry->ctx = ctx;
+    entry->id = graph_context_id(ctx);
+    entry->dev = dev;
+    lock_module_list();
+    entry->next = module_created_ctxs;
+    module_created_ctxs = entry;
+    pthread_mutex_unlock(&module_list_mutex);
 }
 
 void module_context_destroyed(CUcontext ctx, cuuint64_t id) {
@@ -2994,6 +3732,15 @@ void module_context_destroyed(CUcontext ctx, cuuint64_t id) {
     module_alloc_entry_t *detached = NULL;
     no_cancel_enter();
     lock_module_list();
+    for (module_ctx_t **cp = &module_created_ctxs; *cp != NULL;) {
+        module_ctx_t *c = *cp;
+        if (c->ctx == ctx && c->id == id) {
+            *cp = c->next;
+            free(c);
+        } else {
+            cp = &c->next;
+        }
+    }
     module_alloc_entry_t **pp = &module_alloc_list;
     while (*pp != NULL) {
         module_alloc_entry_t *cur = *pp;
@@ -3005,7 +3752,10 @@ void module_context_destroyed(CUcontext ctx, cuuint64_t id) {
             pp = &cur->next;
         }
     }
+    forget_kernel_uses_locked(ctx);
+    module_alloc_entry_t *dropped = drop_pending_locked(NULL, ctx, id);
     pthread_mutex_unlock(&module_list_mutex);
+    free_records(dropped);
 
     while (detached != NULL) {
         module_alloc_entry_t *next = detached->next;

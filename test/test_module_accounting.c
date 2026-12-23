@@ -74,7 +74,10 @@ void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
     (void)blocks;
 }
 
+static _Atomic int ensure_hostpid_calls;
+
 void ensure_hostpid(void) {
+    ensure_hostpid_calls++;
     shrreg_proc_slot_t *slot = find_proc_by_hostpid(getpid());
     if (slot != NULL) {
         atomic_store_explicit(&slot->hostpid, getpid(), memory_order_release);
@@ -131,7 +134,29 @@ typedef struct {
 static fake_module_t fake_modules[64];
 static uintptr_t next_mod_handle = 0x1000;
 static _Atomic uint64_t fake_nvml_used;
+static int nvml_sample_calls;
 static int fail_next_nvml_sample;
+/* NVML still shows what a destroyed context held until one sample later. */
+static int nvml_lag_ctx_free;
+static uint64_t nvml_lagged_free;
+
+/* Linked with --wrap=malloc: the code under test sees malloc_fail_in-th
+ * allocation from now fail, so every allocation failure point can be hit. */
+void *__real_malloc(size_t size);
+static _Atomic int malloc_fail_in;
+void *__wrap_malloc(size_t size) {
+    if (atomic_load(&malloc_fail_in) > 0 && atomic_fetch_sub(&malloc_fail_in, 1) == 1) {
+        return NULL;
+    }
+    return __real_malloc(size);
+}
+void *__real_calloc(size_t n, size_t size);
+void *__wrap_calloc(size_t n, size_t size) {
+    if (atomic_load(&malloc_fail_in) > 0 && atomic_fetch_sub(&malloc_fail_in, 1) == 1) {
+        return NULL;
+    }
+    return __real_calloc(n, size);
+}
 static size_t next_module_size;
 static size_t concurrent_data_alloc_during_load;
 static size_t spawn_inflight_during_load;
@@ -348,6 +373,9 @@ static CUcontext current_ctx;
 static CUcontext primary_ctx = (CUcontext)(uintptr_t)0xabc0;
 static cuuint64_t primary_ctx_gen = 10;
 static int primary_refcount;
+/* Contexts made with cuCtxCreate that are still alive. */
+static CUcontext fake_created_ctxs[96];
+static uintptr_t next_ctx_handle = 0x9000;
 
 /* The fake driver backs each stack byte per thread with 1 KiB of device
  * memory, as if 1024 threads were resident, per context; destroying a
@@ -394,6 +422,13 @@ int get_process_gpu_memory(pid_t hostpid, int cudadev, uint64_t *used) {
         return -1;
     }
     *used = fake_nvml_used;
+    if (nvml_lagged_free > 0) {
+        fake_nvml_used -= nvml_lagged_free;
+        nvml_lagged_free = 0;
+    }
+#if CUDA_VERSION >= 12000
+    nvml_sample_calls++;
+#endif
     pthread_mutex_lock(&inflight_gate);
     if (post_load_admit_wait) {
         post_load_nvml_calls++;
@@ -658,10 +693,61 @@ static CUresult stub_module_unload(CUmodule hmod) {
     return CUDA_ERROR_INVALID_HANDLE;
 }
 
+#if CUDA_VERSION >= 12000
+static void fake_context_gone(CUcontext ctx);
+static void fake_place_eager_libraries(CUcontext ctx);
+#endif
+/* Time a context create or destroy spends in the driver, as on a real GPU. */
+static int ctx_op_delay_us;
+/* cuCtxCreate leaves the current context alone, so threads creating contexts
+ * do not change the one other threads load into. */
+static int ctx_create_keeps_current;
+static CUresult stub_ctx_create(CUcontext *pctx, unsigned int flags, CUdevice dev) {
+    (void)flags;
+    if (ctx_op_delay_us > 0) {
+        usleep(ctx_op_delay_us);
+    }
+    if (dev != TEST_DEV) {
+        return CUDA_ERROR_INVALID_DEVICE;
+    }
+    for (size_t i = 0; i < sizeof(fake_created_ctxs) / sizeof(fake_created_ctxs[0]); i++) {
+        if (fake_created_ctxs[i] == NULL) {
+            fake_created_ctxs[i] = (CUcontext)next_ctx_handle;
+            next_ctx_handle += 0x100;
+            *pctx = fake_created_ctxs[i];
+            if (!ctx_create_keeps_current) {
+                current_ctx = *pctx;
+            }
+#if CUDA_VERSION >= 12000
+            fake_place_eager_libraries(*pctx);
+#endif
+            return CUDA_SUCCESS;
+        }
+    }
+    return CUDA_ERROR_OUT_OF_MEMORY;
+}
+
 static CUresult stub_ctx_destroy(CUcontext ctx) {
     if (ctx == NULL) {
         return CUDA_ERROR_INVALID_CONTEXT;
     }
+    if (ctx_op_delay_us > 0) {
+        usleep(ctx_op_delay_us);
+    }
+    for (size_t i = 0; i < sizeof(fake_created_ctxs) / sizeof(fake_created_ctxs[0]); i++) {
+        if (fake_created_ctxs[i] == ctx) {
+            fake_created_ctxs[i] = NULL;
+        }
+    }
+#if CUDA_VERSION >= 12000
+    uint64_t held = fake_nvml_used;
+    fake_context_gone(ctx);
+    if (nvml_lag_ctx_free) {
+        uint64_t freed = held - fake_nvml_used;
+        fake_nvml_used += freed;
+        nvml_lagged_free += freed;
+    }
+#endif
     for (int i = 0; i < FAKE_STACK_CTXS; i++) {
         if (fake_stack_ctx[i] == ctx) {
             fake_nvml_used = fake_nvml_used - fake_stack_val[i] * 1024;
@@ -682,6 +768,11 @@ static CUresult stub_primary_ctx_retain(CUcontext *pctx, CUdevice dev) {
     primary_refcount++;
     *pctx = primary_ctx;
     current_ctx = primary_ctx;
+#if CUDA_VERSION >= 12000
+    if (primary_refcount == 1) {
+        fake_place_eager_libraries(primary_ctx);
+    }
+#endif
     return CUDA_SUCCESS;
 }
 
@@ -706,19 +797,63 @@ static CUresult stub_primary_ctx_get_state(CUdevice dev, unsigned int *flags,
     return CUDA_SUCCESS;
 }
 
+static int v2_resets, legacy_resets;
+
 static CUresult stub_primary_ctx_reset(CUdevice dev) {
     if (dev != TEST_DEV) {
         return CUDA_ERROR_INVALID_DEVICE;
     }
     primary_ctx_gen++;
+    v2_resets++;
     return CUDA_SUCCESS;
+}
+
+/* The driver's pre-11.0 cuDevicePrimaryCtxReset, which cudaDeviceReset looks
+ * up through cuGetProcAddress. */
+static CUresult stub_legacy_primary_ctx_reset(CUdevice dev) {
+    if (dev != TEST_DEV) {
+        return CUDA_ERROR_INVALID_DEVICE;
+    }
+    primary_ctx_gen++;
+    legacy_resets++;
+    return CUDA_SUCCESS;
+}
+
+/* A stream created in another context, for launches that must run there. */
+#define OTHER_CTX_STREAM ((CUstream)(uintptr_t)0x6000)
+static CUcontext other_stream_ctx;
+static CUcontext pushed_ctx[8];
+static int pushed_depth;
+
+static CUcontext stream_ctx(CUstream stream) {
+    return stream == OTHER_CTX_STREAM ? other_stream_ctx : current_ctx;
 }
 
 static CUresult stub_stream_get_ctx(CUstream stream, CUcontext *pctx) {
     if (stream == (CUstream)(uintptr_t)0x3) {
         maybe_wait_on_shrreg();
     }
-    *pctx = current_ctx;
+    *pctx = stream_ctx(stream);
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_ctx_push(CUcontext ctx) {
+    if (ctx == NULL || pushed_depth == (int)(sizeof(pushed_ctx) / sizeof(pushed_ctx[0]))) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    pushed_ctx[pushed_depth++] = current_ctx;
+    current_ctx = ctx;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_ctx_pop(CUcontext *pctx) {
+    if (pushed_depth == 0) {
+        return CUDA_ERROR_INVALID_CONTEXT;
+    }
+    if (pctx != NULL) {
+        *pctx = current_ctx;
+    }
+    current_ctx = pushed_ctx[--pushed_depth];
     return CUDA_SUCCESS;
 }
 
@@ -1000,6 +1135,320 @@ static CUresult stub_stream_get_capture_info_v2(
     return CUDA_SUCCESS;
 }
 
+#if CUDA_VERSION >= 12000
+/* Fake CUlibrary driver for #442.  A load places lib_load_size at once; with
+ * fake_loading_mode eager it places that much in every live context instead,
+ * as the driver does.  The first use of a kernel in a context places
+ * lib_first_use_size there.  Everything a library placed goes away with
+ * cuLibraryUnload, and what it placed in a context goes away with that
+ * context. */
+typedef struct {
+    uintptr_t handle;
+    int live;
+    size_t placed;
+    int eager;
+} fake_library_t;
+
+typedef struct {
+    uintptr_t kernel;
+    CUcontext ctx;
+    size_t size;
+    int live;
+} fake_kernel_place_t;
+
+static fake_library_t fake_libraries[16];
+static fake_kernel_place_t fake_kernel_places[192];
+static uintptr_t next_lib_handle = 0x70000;
+static size_t lib_load_size;
+static size_t lib_first_use_size;
+static int lib_unload_calls;
+static _Atomic int launch_calls;
+static int kernel_get_function_calls;
+static CUresult next_launch_result = CUDA_SUCCESS;
+static int first_use_sleep_us;
+static CUmoduleLoadingMode fake_loading_mode = CU_MODULE_LAZY_LOADING;
+/* Placed by the first global lookup of a library in a context. */
+static size_t lib_global_size;
+/* The memory sample right after the next launch fails. */
+static int fail_sample_after_launch;
+/* The memory sample right after the next library load fails. */
+static int fail_sample_after_lib_load;
+/* The next cuLibraryUnload fails and leaves the library loaded. */
+static int fail_next_library_unload;
+/* While set, a library load waits inside the driver call. */
+static int lib_load_hold;
+static int lib_load_inside;
+/* The load waits after placing the library, as a real driver does. */
+static int lib_load_wait_after_place;
+static pthread_mutex_t lib_load_gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t lib_load_cond = PTHREAD_COND_INITIALIZER;
+
+
+#define KERNEL_OF(lib) ((CUkernel)((lib) + 0x100))
+#define FUNCTION_OF(kernel) ((CUfunction)((uintptr_t)(kernel) + 0x10))
+
+static fake_library_t *fake_library(uintptr_t handle) {
+    for (size_t i = 0; i < sizeof(fake_libraries) / sizeof(fake_libraries[0]); i++) {
+        if (fake_libraries[i].live && fake_libraries[i].handle == handle) {
+            return &fake_libraries[i];
+        }
+    }
+    return NULL;
+}
+
+/* Records size placed in ctx for owner, a library or a kernel. */
+static void fake_place(uintptr_t owner, CUcontext ctx, size_t size) {
+    for (size_t i = 0; i < sizeof(fake_kernel_places) / sizeof(fake_kernel_places[0]); i++) {
+        if (!fake_kernel_places[i].live) {
+            fake_kernel_places[i] = (fake_kernel_place_t){owner, ctx, size, 1};
+            fake_nvml_used += size;
+            return;
+        }
+    }
+}
+
+static void lib_load_wait(void) {
+    pthread_mutex_lock(&lib_load_gate);
+    lib_load_inside = 1;
+    pthread_cond_broadcast(&lib_load_cond);
+    while (lib_load_hold) {
+        pthread_cond_wait(&lib_load_cond, &lib_load_gate);
+    }
+    lib_load_inside = 0;
+    pthread_mutex_unlock(&lib_load_gate);
+}
+
+static CUresult fake_library_load(CUlibrary *library) {
+    if (!lib_load_wait_after_place) {
+        lib_load_wait();
+    }
+    if (fail_sample_after_lib_load) {
+        fail_sample_after_lib_load = 0;
+        fail_next_nvml_sample = 1;
+    }
+    for (size_t i = 0; i < sizeof(fake_libraries) / sizeof(fake_libraries[0]); i++) {
+        if (!fake_libraries[i].live) {
+            fake_libraries[i].handle = next_lib_handle;
+            next_lib_handle += 0x1000;
+            fake_libraries[i].live = 1;
+            fake_libraries[i].eager = fake_loading_mode == CU_MODULE_EAGER_LOADING;
+            if (fake_loading_mode == CU_MODULE_EAGER_LOADING) {
+                fake_libraries[i].placed = 0;
+                for (size_t c = 0; c < sizeof(fake_created_ctxs) / sizeof(fake_created_ctxs[0]);
+                     c++) {
+                    if (fake_created_ctxs[c] != NULL) {
+                        fake_place(fake_libraries[i].handle, fake_created_ctxs[c], lib_load_size);
+                    }
+                }
+                if (primary_refcount > 0) {
+                    fake_place(fake_libraries[i].handle, primary_ctx, lib_load_size);
+                }
+            } else {
+                fake_libraries[i].placed = lib_load_size;
+                fake_nvml_used += lib_load_size;
+            }
+            *library = (CUlibrary)fake_libraries[i].handle;
+            if (lib_load_wait_after_place) {
+                lib_load_wait();
+            }
+            return CUDA_SUCCESS;
+        }
+    }
+    return CUDA_ERROR_OUT_OF_MEMORY;
+}
+
+static CUresult stub_module_get_loading_mode(CUmoduleLoadingMode *mode) {
+    *mode = fake_loading_mode;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_library_load_data(CUlibrary *library, const void *code,
+                                       CUjit_option *jo, void **jv, unsigned int nj,
+                                       CUlibraryOption *lo, void **lv, unsigned int nl) {
+    (void)code; (void)jo; (void)jv; (void)nj; (void)lo; (void)lv; (void)nl;
+    return fake_library_load(library);
+}
+
+static CUresult stub_library_load_from_file(CUlibrary *library, const char *file,
+                                            CUjit_option *jo, void **jv, unsigned int nj,
+                                            CUlibraryOption *lo, void **lv, unsigned int nl) {
+    (void)file; (void)jo; (void)jv; (void)nj; (void)lo; (void)lv; (void)nl;
+    return fake_library_load(library);
+}
+
+static CUresult stub_library_unload(CUlibrary library) {
+    lib_unload_calls++;
+    if (fail_next_library_unload) {
+        fail_next_library_unload = 0;
+        return CUDA_ERROR_UNKNOWN;
+    }
+    fake_library_t *lib = fake_library((uintptr_t)library);
+    if (lib == NULL) {
+        return CUDA_ERROR_INVALID_HANDLE;
+    }
+    fake_nvml_used -= lib->placed;
+    lib->live = 0;
+    for (size_t i = 0; i < sizeof(fake_kernel_places) / sizeof(fake_kernel_places[0]); i++) {
+        if (fake_kernel_places[i].live &&
+            (fake_kernel_places[i].kernel == (uintptr_t)KERNEL_OF((uintptr_t)library) ||
+             fake_kernel_places[i].kernel == (uintptr_t)library)) {
+            fake_nvml_used -= fake_kernel_places[i].size;
+            fake_kernel_places[i].live = 0;
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
+/* The driver places every eager library in a context created after it. */
+static void fake_place_eager_libraries(CUcontext ctx) {
+    for (size_t i = 0; i < sizeof(fake_libraries) / sizeof(fake_libraries[0]); i++) {
+        if (fake_libraries[i].live && fake_libraries[i].eager) {
+            fake_place(fake_libraries[i].handle, ctx, lib_load_size);
+        }
+    }
+}
+
+static CUresult stub_library_get_global(CUdeviceptr *dptr, size_t *bytes, CUlibrary library,
+                                        const char *name) {
+    (void)name;
+    if (fake_library((uintptr_t)library) == NULL || current_ctx == NULL) {
+        return CUDA_ERROR_INVALID_HANDLE;
+    }
+    int placed = 0;
+    for (size_t i = 0; i < sizeof(fake_kernel_places) / sizeof(fake_kernel_places[0]); i++) {
+        placed |= fake_kernel_places[i].live &&
+                  fake_kernel_places[i].kernel == (uintptr_t)library &&
+                  fake_kernel_places[i].ctx == current_ctx;
+    }
+    if (!placed && lib_global_size > 0) {
+        fake_place((uintptr_t)library, current_ctx, lib_global_size);
+    }
+    if (dptr != NULL) *dptr = (CUdeviceptr)0x5000;
+    if (bytes != NULL) *bytes = 8;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_library_get_kernel(CUkernel *kernel, CUlibrary library, const char *name) {
+    (void)name;
+    if (fake_library((uintptr_t)library) == NULL) {
+        return CUDA_ERROR_INVALID_HANDLE;
+    }
+    *kernel = KERNEL_OF((uintptr_t)library);
+    return CUDA_SUCCESS;
+}
+
+#if CUDA_VERSION >= 12040
+/* A fake library has one kernel. Like the driver, enumeration fills only
+ * that entry and leaves the rest of a larger buffer as it was. */
+static CUresult stub_library_enumerate_kernels(CUkernel *kernels, unsigned int n,
+                                               CUlibrary library) {
+    if (fake_library((uintptr_t)library) == NULL || n == 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    kernels[0] = KERNEL_OF((uintptr_t)library);
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_library_get_kernel_count(unsigned int *count, CUlibrary library) {
+    if (fake_library((uintptr_t)library) == NULL) {
+        return CUDA_ERROR_INVALID_HANDLE;
+    }
+    *count = 1;
+    return CUDA_SUCCESS;
+}
+#endif
+
+/* The live library kernel behind handle, which may be the kernel itself or
+ * the function cuKernelGetFunction returned for it; 0 for anything else. */
+static uintptr_t fake_live_kernel(uintptr_t handle) {
+    for (size_t i = 0; i < sizeof(fake_libraries) / sizeof(fake_libraries[0]); i++) {
+        uintptr_t kernel = (uintptr_t)KERNEL_OF(fake_libraries[i].handle);
+        if (fake_libraries[i].live &&
+            (handle == kernel || handle == (uintptr_t)FUNCTION_OF(kernel))) {
+            return kernel;
+        }
+    }
+    return 0;
+}
+
+/* Lazy loading: the first use of a kernel in a context places it there. */
+static void fake_first_use(uintptr_t handle, CUcontext ctx) {
+    uintptr_t kernel = fake_live_kernel(handle);
+    if (ctx == NULL || kernel == 0 || lib_first_use_size == 0) {
+        return;
+    }
+    for (size_t i = 0; i < sizeof(fake_kernel_places) / sizeof(fake_kernel_places[0]); i++) {
+        if (fake_kernel_places[i].live && fake_kernel_places[i].kernel == kernel &&
+            fake_kernel_places[i].ctx == ctx) {
+            return;
+        }
+    }
+    for (size_t i = 0; i < sizeof(fake_kernel_places) / sizeof(fake_kernel_places[0]); i++) {
+        if (!fake_kernel_places[i].live) {
+            fake_kernel_places[i] = (fake_kernel_place_t){kernel, ctx, lib_first_use_size, 1};
+            fake_nvml_used += lib_first_use_size;
+            if (first_use_sleep_us > 0) {
+                usleep((useconds_t)first_use_sleep_us);
+            }
+            return;
+        }
+    }
+}
+
+static void fake_context_gone(CUcontext ctx) {
+    for (size_t i = 0; i < sizeof(fake_kernel_places) / sizeof(fake_kernel_places[0]); i++) {
+        if (fake_kernel_places[i].live && fake_kernel_places[i].ctx == ctx) {
+            fake_nvml_used -= fake_kernel_places[i].size;
+            fake_kernel_places[i].live = 0;
+        }
+    }
+}
+
+static CUresult stub_kernel_get_function(CUfunction *func, CUkernel kernel) {
+    kernel_get_function_calls++;
+    fake_first_use((uintptr_t)kernel, current_ctx);
+    *func = FUNCTION_OF(kernel);
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_launch_kernel(CUfunction f, unsigned int gx, unsigned int gy,
+                                   unsigned int gz, unsigned int bx, unsigned int by,
+                                   unsigned int bz, unsigned int shared, CUstream stream,
+                                   void **params, void **extra) {
+    (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
+    (void)shared; (void)params; (void)extra;
+    launch_calls++;
+    if (next_launch_result != CUDA_SUCCESS) {
+        return next_launch_result;
+    }
+    fake_first_use((uintptr_t)f, stream_ctx(stream));
+    if (fail_sample_after_launch) {
+        fail_sample_after_launch = 0;
+        fail_next_nvml_sample = 1;
+    }
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_launch_kernel_ex(const CUlaunchConfig *config, CUfunction f,
+                                      void **params, void **extra) {
+    (void)params; (void)extra;
+    launch_calls++;
+    fake_first_use((uintptr_t)f, stream_ctx(config->hStream));
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_launch_cooperative(CUfunction f, unsigned int gx, unsigned int gy,
+                                        unsigned int gz, unsigned int bx, unsigned int by,
+                                        unsigned int bz, unsigned int shared, CUstream stream,
+                                        void **params) {
+    (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
+    (void)shared; (void)params;
+    launch_calls++;
+    fake_first_use((uintptr_t)f, stream_ctx(stream));
+    return CUDA_SUCCESS;
+}
+#endif
+
 static uint64_t current_module_size(void) {
     shrreg_proc_slot_t *slot = find_proc_by_hostpid(getpid());
     if (slot == NULL) {
@@ -1096,6 +1545,8 @@ static void init_stub_table(void) {
         (void *)stub_module_unload;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxDestroy_v2)].fn_ptr =
         (void *)stub_ctx_destroy;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxCreate_v2)].fn_ptr =
+        (void *)stub_ctx_create;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxRetain)].fn_ptr =
         (void *)stub_primary_ctx_retain;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxRelease_v2)].fn_ptr =
@@ -1106,6 +1557,8 @@ static void init_stub_table(void) {
         (void *)stub_primary_ctx_reset;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuStreamGetCtx)].fn_ptr =
         (void *)stub_stream_get_ctx;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxPushCurrent_v2)].fn_ptr = (void *)stub_ctx_push;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxPopCurrent_v2)].fn_ptr = (void *)stub_ctx_pop;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuStreamSynchronize)].fn_ptr =
         (void *)stub_stream_synchronize;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxSynchronize)].fn_ptr =
@@ -1164,6 +1617,34 @@ static void init_stub_table(void) {
         (void *)stub_graph_destroy;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphExecDestroy)].fn_ptr =
         (void *)stub_graph_exec_destroy;
+#if CUDA_VERSION >= 12000
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLibraryLoadData)].fn_ptr =
+        (void *)stub_library_load_data;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuModuleGetLoadingMode)].fn_ptr =
+        (void *)stub_module_get_loading_mode;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLibraryLoadFromFile)].fn_ptr =
+        (void *)stub_library_load_from_file;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLibraryUnload)].fn_ptr =
+        (void *)stub_library_unload;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLibraryGetKernel)].fn_ptr =
+        (void *)stub_library_get_kernel;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuKernelGetFunction)].fn_ptr =
+        (void *)stub_kernel_get_function;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLaunchKernel)].fn_ptr =
+        (void *)stub_launch_kernel;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLaunchKernelEx)].fn_ptr =
+        (void *)stub_launch_kernel_ex;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLaunchCooperativeKernel)].fn_ptr =
+        (void *)stub_launch_cooperative;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLibraryGetGlobal)].fn_ptr =
+        (void *)stub_library_get_global;
+#if CUDA_VERSION >= 12040
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLibraryEnumerateKernels)].fn_ptr =
+        (void *)stub_library_enumerate_kernels;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuLibraryGetKernelCount)].fn_ptr =
+        (void *)stub_library_get_kernel_count;
+#endif
+#endif
 }
 
 static int run_canceled_sync(void *(*sync_worker)(void *)) {
@@ -1813,6 +2294,1132 @@ static int check_pre_load_sample(int fail, int expected_warnings) {
     return 0;
 }
 
+#if CUDA_VERSION >= 12000
+static size_t library_charge(void) {
+    return (size_t)current_module_size();
+}
+
+static void reset_fake_libraries(void) {
+    lib_load_size = 0;
+    lib_first_use_size = 0;
+    lib_unload_calls = 0;
+    lib_global_size = 0;
+    fail_sample_after_launch = 0;
+    fail_sample_after_lib_load = 0;
+    fail_next_library_unload = 0;
+    launch_calls = 0;
+    kernel_get_function_calls = 0;
+    next_launch_result = CUDA_SUCCESS;
+    nvml_sample_calls = 0;
+    first_use_sleep_us = 0;
+}
+
+/* L1: eager cuLibraryLoadData / cuLibraryLoadFromFile charge what they place
+ * and cuLibraryUnload gives it back. */
+static int test_l1_eager_library_load(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    CUlibrary a = NULL, b = NULL;
+    lib_load_size = 64 * MIB;
+    REQUIRE(cuLibraryLoadData(&a, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    lib_load_size = 32 * MIB;
+    REQUIRE(cuLibraryLoadFromFile(&b, "k.cubin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(a != NULL && b != NULL);
+    REQUIRE(library_charge() == 96 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 96 * MIB);
+    REQUIRE(cuLibraryUnload(a) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 32 * MIB);
+    REQUIRE(cuLibraryUnload(b) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    /* A failed unload refunds nothing. */
+    REQUIRE(cuLibraryUnload(a) == CUDA_ERROR_INVALID_HANDLE);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    return 0;
+}
+
+/* L2: an eager load past the limit is undone and reported as OOM, like a
+ * module load. */
+static int test_l2_eager_library_over_limit(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    CUlibrary lib = (CUlibrary)(uintptr_t)0xdead;
+    lib_load_size = 600 * MIB;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) ==
+            CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(lib == NULL);
+    REQUIRE(lib_unload_calls == 1);
+    REQUIRE(fake_nvml_used == 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    return 0;
+}
+
+/* L3: with lazy loading nothing is placed at load; the first launch of the
+ * kernel in a context places the library there and is charged once.  Later
+ * launches are not sampled again. */
+static int test_l3_lazy_first_launch(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+
+    lib_first_use_size = 96 * MIB;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 96 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 96 * MIB);
+
+    int samples = nvml_sample_calls;
+    for (int i = 0; i < 100; i++) {
+        REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) ==
+                CUDA_SUCCESS);
+    }
+    REQUIRE(nvml_sample_calls == samples);
+    REQUIRE(launch_calls == 101);
+    REQUIRE(library_charge() == 96 * MIB);
+
+    /* The charge now counts against the limit. */
+    REQUIRE(reserve_device_memory(TEST_DEV, 450 * MIB) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(reserve_device_memory(TEST_DEV, 400 * MIB) == 0);
+    release_device_memory(TEST_DEV, 400 * MIB);
+
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    REQUIRE(fake_nvml_used == 0);
+    return 0;
+}
+
+/* L4: cuLaunchKernelEx and cuLaunchCooperativeKernel take the same path, and
+ * so does a per-thread-stream launch. */
+static int test_l4_other_launch_entry_points(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    CUlibrary l1 = NULL, l2 = NULL, l3 = NULL;
+    CUkernel k1 = NULL, k2 = NULL, k3 = NULL;
+    REQUIRE(cuLibraryLoadData(&l1, "a", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryLoadData(&l2, "b", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryLoadData(&l3, "c", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k1, l1, "k") == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k2, l2, "k") == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k3, l3, "k") == CUDA_SUCCESS);
+    lib_first_use_size = 16 * MIB;
+    CUlaunchConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.gridDimX = cfg.gridDimY = cfg.gridDimZ = 1;
+    cfg.blockDimX = cfg.blockDimY = cfg.blockDimZ = 1;
+    REQUIRE(cuLaunchKernelEx(&cfg, (CUfunction)k1, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 16 * MIB);
+    REQUIRE(cuLaunchCooperativeKernel((CUfunction)k2, 1, 1, 1, 1, 1, 1, 0, NULL, NULL) ==
+            CUDA_SUCCESS);
+    REQUIRE(library_charge() == 32 * MIB);
+    REQUIRE(cuLaunchKernel_ptsz((CUfunction)k3, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) ==
+            CUDA_SUCCESS);
+    REQUIRE(library_charge() == 48 * MIB);
+    REQUIRE(cuLibraryUnload(l1) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryUnload(l2) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryUnload(l3) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    return 0;
+}
+
+/* L5: the driver API path places the library at cuKernelGetFunction; the
+ * returned CUfunction is then an ordinary function, not sampled again. */
+static int test_l5_kernel_get_function(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    CUfunction f = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 128 * MIB;
+    REQUIRE(cuKernelGetFunction(&f, k) == CUDA_SUCCESS && f == FUNCTION_OF(k));
+    REQUIRE(library_charge() == 128 * MIB);
+    int samples = nvml_sample_calls;
+    REQUIRE(cuLaunchKernel(f, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(cuKernelGetFunction(&f, k) == CUDA_SUCCESS);
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(nvml_sample_calls == samples);
+    REQUIRE(library_charge() == 128 * MIB);
+    REQUIRE(fake_nvml_used == 128 * MIB);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    REQUIRE(fake_nvml_used == 0);
+    return 0;
+}
+
+/* L6: memory placed lazily past the limit cannot be taken back, so the launch
+ * still succeeds, the memory is charged, and the next allocation is refused. */
+static int test_l6_lazy_past_limit_is_charged(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    REQUIRE(reserve_device_memory(TEST_DEV, 400 * MIB) == 0);
+    fake_nvml_used += 400 * MIB;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 200 * MIB;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(lib_unload_calls == 0);
+    REQUIRE(library_charge() == 200 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 600 * MIB);
+    REQUIRE(reserve_device_memory(TEST_DEV, 1 * MIB) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 400 * MIB);
+    release_device_memory(TEST_DEV, 400 * MIB);
+    fake_nvml_used -= 400 * MIB;
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    return 0;
+}
+
+/* L7: each context gets its own first use and charge; destroying a context
+ * refunds what was placed in it, and unload refunds the rest. */
+static int test_l7_per_context_and_teardown(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    CUcontext ctx_a = (CUcontext)(uintptr_t)0x100;
+    CUcontext ctx_b = (CUcontext)(uintptr_t)0x200;
+    current_ctx = ctx_a;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 64 * MIB;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    current_ctx = ctx_b;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    /* A repeat launch puts the use in this thread's cache of uses seen. */
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 128 * MIB);
+
+    REQUIRE(cuCtxDestroy_v2(ctx_b) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 64 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 64 * MIB);
+
+    /* A new context at the same address is a first use again. */
+    current_ctx = ctx_b;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 128 * MIB);
+
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    REQUIRE(fake_nvml_used == 0);
+
+    /* After unload the kernel handle is forgotten: a launch of a stale handle
+     * is passed through and never sampled. */
+    current_ctx = (CUcontext)(uintptr_t)0x300;
+    int samples = nvml_sample_calls;
+    (void)cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL);
+    REQUIRE(nvml_sample_calls == samples);
+    return 0;
+}
+
+/* L8: a failed launch is not marked used and charges nothing; the next
+ * successful one is the first use.  Launches of ordinary functions and of
+ * launches with no current context are never sampled. */
+static int test_l8_failed_and_unrelated_launches(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 32 * MIB;
+    next_launch_result = CUDA_ERROR_INVALID_VALUE;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) ==
+            CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(library_charge() == 0);
+    next_launch_result = CUDA_SUCCESS;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 32 * MIB);
+
+    int samples = nvml_sample_calls;
+    REQUIRE(cuLaunchKernel((CUfunction)(uintptr_t)0x5000, 1, 1, 1, 1, 1, 1, 0, NULL, NULL,
+                           NULL) == CUDA_SUCCESS);
+    current_ctx = NULL;
+    (void)cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL);
+    REQUIRE(nvml_sample_calls == samples);
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    return 0;
+}
+
+typedef struct {
+    CUkernel kernel;
+    int rc;
+} lazy_race_arg_t;
+
+static void *lazy_race_worker(void *arg) {
+    lazy_race_arg_t *a = (lazy_race_arg_t *)arg;
+    for (int i = 0; i < 200; i++) {
+        if (cuLaunchKernel((CUfunction)a->kernel, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) !=
+            CUDA_SUCCESS) {
+            a->rc = 1;
+        }
+    }
+    return NULL;
+}
+
+/* L9: many threads racing on the first launch charge the kernel exactly once. */
+static int test_l9_concurrent_first_launch(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 48 * MIB;
+    /* The first placement is slow, so the other threads are already waiting
+     * for the load lock when it finishes; they must not sample again. */
+    first_use_sleep_us = 50000;
+    int samples = nvml_sample_calls;
+    pthread_t threads[8];
+    lazy_race_arg_t args[8];
+    for (int i = 0; i < 8; i++) {
+        args[i] = (lazy_race_arg_t){k, 0};
+        REQUIRE(pthread_create(&threads[i], NULL, lazy_race_worker, &args[i]) == 0);
+    }
+    for (int i = 0; i < 8; i++) {
+        REQUIRE(pthread_join(threads[i], NULL) == 0);
+        REQUIRE(args[i].rc == 0);
+    }
+    REQUIRE(nvml_sample_calls == samples + 2);
+    REQUIRE(library_charge() == 48 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 48 * MIB);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    return 0;
+}
+
+/* L10: eager load into a context, then the kernel's first launch there finds
+ * nothing new to place and adds no second charge. */
+static int test_l10_eager_then_launch_no_double_charge(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    lib_load_size = 80 * MIB;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 80 * MIB);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    return 0;
+}
+
+/* L12: a CUkernel launched on a stream runs in the stream's context, so its
+ * first use there is charged to that context even when another context, or
+ * none, is current. */
+static int test_l12_launch_uses_stream_context(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    CUcontext ctx_a = (CUcontext)(uintptr_t)0x100;
+    CUcontext ctx_b = (CUcontext)(uintptr_t)0x200;
+    current_ctx = ctx_a;
+    other_stream_ctx = ctx_b;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 64 * MIB;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 64 * MIB);
+
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, OTHER_CTX_STREAM, NULL, NULL) ==
+            CUDA_SUCCESS);
+    REQUIRE(library_charge() == 128 * MIB);
+    REQUIRE(fake_nvml_used == 128 * MIB);
+    REQUIRE(current_ctx == ctx_a && pushed_depth == 0);
+    int samples = nvml_sample_calls;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, OTHER_CTX_STREAM, NULL, NULL) ==
+            CUDA_SUCCESS);
+    REQUIRE(nvml_sample_calls == samples);
+
+    /* With no current context the stream still names one. */
+    REQUIRE(cuCtxDestroy_v2(ctx_b) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 64 * MIB);
+    current_ctx = NULL;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, OTHER_CTX_STREAM, NULL, NULL) ==
+            CUDA_SUCCESS);
+    REQUIRE(library_charge() == 128 * MIB);
+    REQUIRE(current_ctx == NULL && pushed_depth == 0);
+
+    current_ctx = ctx_a;
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    REQUIRE(fake_nvml_used == 0);
+    return 0;
+}
+
+#if CUDA_VERSION >= 12040
+/* L13: kernels found with cuLibraryEnumerateKernels are accounted like those
+ * from cuLibraryGetKernel. */
+static int test_l13_enumerated_kernels(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryEnumerateKernels(&k, 1, lib) == CUDA_SUCCESS);
+    lib_first_use_size = 64 * MIB;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 64 * MIB);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    REQUIRE(fake_nvml_used == 0);
+
+    /* A buffer larger than B's kernel count still holds A's kernel after B
+     * is enumerated into it. That entry stays A's, so the memory its first
+     * use places is refunded when A is unloaded. */
+    CUlibrary a = NULL, b = NULL;
+    CUkernel buf[2] = {NULL, NULL};
+    REQUIRE(cuLibraryLoadData(&a, "a", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryLoadData(&b, "b", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryEnumerateKernels(&buf[1], 1, a) == CUDA_SUCCESS);
+    CUkernel saved = buf[1];
+    REQUIRE(cuLibraryEnumerateKernels(buf, 2, b) == CUDA_SUCCESS);
+    REQUIRE(buf[1] == saved);
+    REQUIRE(cuLaunchKernel((CUfunction)saved, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) ==
+            CUDA_SUCCESS);
+    REQUIRE(library_charge() == 64 * MIB);
+    REQUIRE(cuLibraryUnload(a) == CUDA_SUCCESS);
+    REQUIRE(fake_nvml_used == 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    REQUIRE(cuLibraryUnload(b) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    return 0;
+}
+#endif
+
+/* L14: an eager load is placed in every context of the device and charged
+ * to each in equal parts, so destroying one context gives back only its part
+ * and the memory it freed can be allocated again. */
+static int test_l14_eager_load_split_among_contexts(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 1536 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext a = NULL, b = NULL;
+    REQUIRE(cuCtxCreate_v2(&a, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(cuCtxCreate_v2(&b, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(current_ctx == b);
+
+    CUlibrary lib = NULL;
+    lib_load_size = 512 * MIB;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(fake_nvml_used == 1024 * MIB);
+    REQUIRE(library_charge() == 1024 * MIB);
+
+    REQUIRE(cuCtxDestroy_v2(a) == CUDA_SUCCESS);
+    REQUIRE(fake_nvml_used == 512 * MIB);
+    REQUIRE(library_charge() == 512 * MIB);
+    current_ctx = b;
+    CUmodule mod = NULL;
+    next_module_size = 640 * MIB;
+    REQUIRE(cuModuleLoad(&mod, "after.cubin") == CUDA_SUCCESS && mod != NULL);
+    REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
+
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(fake_nvml_used == 0);
+
+    /* A is gone, so a later load is placed in B alone and B holds all of it. */
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 512 * MIB);
+    REQUIRE(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(fake_nvml_used == 0);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    return 0;
+}
+
+/* L15: destroying the context the load ran in gives back only its part too,
+ * and an active primary context gets a part like any other. */
+static int test_l15_eager_load_destroy_loading_context(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 2048 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext p = NULL, a = NULL, b = NULL;
+    REQUIRE(cuDevicePrimaryCtxRetain(&p, TEST_DEV) == CUDA_SUCCESS && p == primary_ctx);
+    REQUIRE(cuCtxCreate_v2(&a, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(cuCtxCreate_v2(&b, 0, TEST_DEV) == CUDA_SUCCESS);
+
+    CUlibrary lib = NULL;
+    lib_load_size = 256 * MIB;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(fake_nvml_used == 768 * MIB);
+    REQUIRE(library_charge() == 768 * MIB);
+    REQUIRE(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 512 * MIB);
+    REQUIRE(cuCtxDestroy_v2(a) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 256 * MIB);
+    REQUIRE(fake_nvml_used == library_charge());
+    current_ctx = p;
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(fake_nvml_used == 0);
+    return 0;
+}
+
+/* L16: with lazy loading a load is not split: what it placed stays charged to
+ * its own context when another context goes away. */
+static int test_l16_lazy_load_not_split(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 1024 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_LAZY_LOADING;
+    CUcontext a = NULL, b = NULL;
+    REQUIRE(cuCtxCreate_v2(&a, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(cuCtxCreate_v2(&b, 0, TEST_DEV) == CUDA_SUCCESS);
+    CUlibrary lib = NULL;
+    lib_load_size = 64 * MIB;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 64 * MIB);
+    REQUIRE(cuCtxDestroy_v2(a) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 64 * MIB);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    return 0;
+}
+
+/* Runs fn in a fresh process for n = 1..max; fn arms malloc_fail_in with
+ * sweep_n, so each run fails a different allocation. */
+static int sweep_n;
+static int sweep_alloc_failures(int (*fn)(void), int max, const char *name) {
+    int fails = 0;
+    for (sweep_n = 1; sweep_n <= max; sweep_n++) {
+        char label[96];
+        snprintf(label, sizeof(label), "%s (allocation %d fails)", name, sweep_n);
+        fails += run_isolated_case(fn, label);
+    }
+    return fails;
+}
+
+/* L17: whichever allocation fails during an eager load into two contexts,
+ * the load is either charged with each context holding its own part, or
+ * refused and rolled back with nothing left charged. */
+static int eager_split_alloc_case(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 2048 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext a = NULL, b = NULL;
+    REQUIRE(cuCtxCreate_v2(&a, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(cuCtxCreate_v2(&b, 0, TEST_DEV) == CUDA_SUCCESS);
+    CUlibrary lib = NULL;
+    lib_load_size = 256 * MIB;
+    atomic_store(&malloc_fail_in, sweep_n);
+    CUresult res = cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0);
+    atomic_store(&malloc_fail_in, 0);
+    if (res != CUDA_SUCCESS) {
+        REQUIRE(lib == NULL);
+        REQUIRE(library_charge() == 0);
+        REQUIRE(fake_nvml_used == 0);
+        return 0;
+    }
+    REQUIRE(library_charge() == 512 * MIB);
+    REQUIRE(cuCtxDestroy_v2(a) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 256 * MIB);
+    REQUIRE(fake_nvml_used == 256 * MIB);
+    current_ctx = b;
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    return 0;
+}
+
+/* L18: an eager load with no current context is still placed in the
+ * contexts that exist, so it is charged to them. */
+static int test_l18_eager_load_without_current_context(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 1024 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext a = NULL, b = NULL;
+    REQUIRE(cuCtxCreate_v2(&a, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(cuCtxCreate_v2(&b, 0, TEST_DEV) == CUDA_SUCCESS);
+    current_ctx = NULL;
+    CUlibrary lib = NULL;
+    lib_load_size = 128 * MIB;
+    REQUIRE(cuLibraryLoadFromFile(&lib, "k.cubin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(fake_nvml_used == 256 * MIB);
+    REQUIRE(library_charge() == 256 * MIB);
+    REQUIRE(cuCtxDestroy_v2(a) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 128 * MIB);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(fake_nvml_used == 0);
+    REQUIRE(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    return 0;
+}
+
+/* L19: a context created after an eager load receives the library too, and
+ * is charged its part, which its teardown or the unload gives back. */
+static int test_l19_eager_library_in_later_context(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 1024 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext a = NULL, b = NULL, c = NULL;
+    REQUIRE(cuCtxCreate_v2(&a, 0, TEST_DEV) == CUDA_SUCCESS);
+    CUlibrary lib = NULL;
+    lib_load_size = 256 * MIB;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 256 * MIB);
+    REQUIRE(cuCtxCreate_v2(&b, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(fake_nvml_used == 512 * MIB);
+    REQUIRE(library_charge() == 512 * MIB);
+    REQUIRE(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 256 * MIB);
+    REQUIRE(cuCtxCreate_v2(&c, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 512 * MIB);
+    REQUIRE(cuCtxDestroy_v2(a) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 256 * MIB);
+    REQUIRE(fake_nvml_used == library_charge());
+    current_ctx = c;
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(fake_nvml_used == 0);
+    /* An unloaded library is not charged to contexts created later. */
+    REQUIRE(cuCtxCreate_v2(&b, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    REQUIRE(cuCtxDestroy_v2(c) == CUDA_SUCCESS);
+    return 0;
+}
+
+/* L20: if the sample after a first launch fails, the use keeps its baseline
+ * and the next launch charges what the first one placed.  A failed sample
+ * before the launch leaves nothing to measure from, so it is not retried. */
+static int test_l20_failed_sample_after_first_use(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 96 * MIB;
+    fail_sample_after_launch = 1;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 96 * MIB);
+    int samples = nvml_sample_calls;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(nvml_sample_calls == samples);
+
+    current_ctx = (CUcontext)(uintptr_t)0x200;
+    fail_next_nvml_sample = 1;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    samples = nvml_sample_calls;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(nvml_sample_calls == samples);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    return 0;
+}
+
+/* L21: whichever allocation fails around a first launch, what the launch
+ * placed is either charged and refunded at unload, or the launch is refused
+ * before anything is placed. */
+static int first_use_alloc_case(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 64 * MIB;
+    atomic_store(&malloc_fail_in, sweep_n);
+    CUresult res = cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL);
+    atomic_store(&malloc_fail_in, 0);
+    if (res != CUDA_SUCCESS) {
+        REQUIRE(res == CUDA_ERROR_OUT_OF_MEMORY);
+        REQUIRE(launch_calls == 0);
+        REQUIRE(fake_nvml_used == 0);
+        REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) ==
+                CUDA_SUCCESS);
+    }
+    REQUIRE(library_charge() == 64 * MIB);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    return 0;
+}
+
+/* L22: with lazy loading the first global lookup of a library in a context
+ * places its globals there; it is charged once per context, a later kernel
+ * launch is not charged for it again, and unload gives it back. */
+static int test_l22_library_global_lookup(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    CUcontext a = (CUcontext)(uintptr_t)0x100, b = (CUcontext)(uintptr_t)0x200;
+    current_ctx = a;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    CUdeviceptr ptr = 0;
+    size_t bytes = 0;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    lib_global_size = 32 * MIB;
+    REQUIRE(cuLibraryGetGlobal(&ptr, &bytes, lib, "g") == CUDA_SUCCESS && ptr != 0);
+    REQUIRE(library_charge() == 32 * MIB);
+    int samples = nvml_sample_calls;
+    REQUIRE(cuLibraryGetGlobal(&ptr, &bytes, lib, "g") == CUDA_SUCCESS);
+    REQUIRE(nvml_sample_calls == samples);
+
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 64 * MIB;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 96 * MIB);
+
+    current_ctx = b;
+    REQUIRE(cuLibraryGetGlobal(&ptr, &bytes, lib, "g") == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 128 * MIB);
+    REQUIRE(fake_nvml_used == library_charge());
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(fake_nvml_used == 0);
+    return 0;
+}
+
+static uint64_t module_size_on(int dev) {
+    shrreg_proc_slot_t *slot = find_proc_by_hostpid(getpid());
+    return slot == NULL ? UINT64_MAX
+                        : atomic_load_explicit(&slot->used[dev].module_size, memory_order_acquire);
+}
+
+/* L23: an eager load into more than 64 contexts gives each its own part, so
+ * destroying all but the loading context leaves exactly one part. */
+static int test_l23_eager_load_many_contexts(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 4096 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext ctx[70];
+    for (int i = 0; i < 70; i++) {
+        REQUIRE(cuCtxCreate_v2(&ctx[i], 0, TEST_DEV) == CUDA_SUCCESS);
+    }
+    CUlibrary lib = NULL;
+    lib_load_size = 1 * MIB;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 70 * MIB);
+    for (int i = 0; i < 69; i++) {
+        REQUIRE(cuCtxDestroy_v2(ctx[i]) == CUDA_SUCCESS);
+    }
+    REQUIRE(library_charge() == 1 * MIB);
+    REQUIRE(fake_nvml_used == 1 * MIB);
+    current_ctx = ctx[69];
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    return 0;
+}
+
+/* L24: a context created on a device the eager load did not reach (it had
+ * no context then) receives the library too, and is charged the part
+ * measured on the other device until it or the library goes away. */
+static int test_l24_eager_library_on_other_device(void) {
+    REQUIRE(set_current_device_memory_limit(0, 1024 * MIB) == 0);
+    REQUIRE(set_current_device_memory_limit(1, 1024 * MIB) == 0);
+    CUmodule lib = (CUmodule)(uintptr_t)0x7a000;
+    CUcontext a = (CUcontext)(uintptr_t)0xa100, b = (CUcontext)(uintptr_t)0xb100;
+    REQUIRE(module_admit_library_load(lib, a, 1, 0, 64 * MIB) == CUDA_SUCCESS);
+    REQUIRE(module_size_on(0) == 64 * MIB);
+    void *records = NULL;
+    REQUIRE(module_context_reserve(1, &records) && records != NULL);
+    module_context_placed(b, 2, 1, records);
+    REQUIRE(module_size_on(1) == 64 * MIB);
+    module_context_destroyed(b, 2);
+    REQUIRE(module_size_on(1) == 0);
+    REQUIRE(module_size_on(0) == 64 * MIB);
+    REQUIRE(module_context_reserve(1, &records));
+    module_context_placed(b, 3, 1, records);
+    REQUIRE(module_size_on(1) == 64 * MIB);
+    module_release_unloaded(lib);
+    REQUIRE(module_size_on(0) == 0);
+    REQUIRE(module_size_on(1) == 0);
+    return 0;
+}
+
+/* L25: with eager loading a context is not created while a library load is
+ * inside the driver, so its library records match what it receives. */
+static void *eager_load_thread(void *arg) {
+    current_ctx = (CUcontext)arg;
+    CUlibrary lib = NULL;
+    CUresult res = cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0);
+    return res == CUDA_SUCCESS ? (void *)lib : NULL;
+}
+
+static _Atomic int ctx_created_during_load;
+static void *create_ctx_thread(void *arg) {
+    CUcontext *out = arg;
+    CUresult res = cuCtxCreate_v2(out, 0, TEST_DEV);
+    atomic_store(&ctx_created_during_load, res == CUDA_SUCCESS ? 1 : -1);
+    return NULL;
+}
+
+static int test_l25_context_waits_for_eager_load(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 2048 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext a = NULL, b = NULL;
+    REQUIRE(cuCtxCreate_v2(&a, 0, TEST_DEV) == CUDA_SUCCESS);
+    lib_load_size = 128 * MIB;
+    pthread_mutex_lock(&lib_load_gate);
+    lib_load_hold = 1;
+    pthread_mutex_unlock(&lib_load_gate);
+    pthread_t loader, creator;
+    REQUIRE(pthread_create(&loader, NULL, eager_load_thread, a) == 0);
+    pthread_mutex_lock(&lib_load_gate);
+    while (!lib_load_inside) {
+        pthread_cond_wait(&lib_load_cond, &lib_load_gate);
+    }
+    pthread_mutex_unlock(&lib_load_gate);
+    atomic_store(&ctx_created_during_load, 0);
+    REQUIRE(pthread_create(&creator, NULL, create_ctx_thread, &b) == 0);
+    usleep(100000);
+    int early = atomic_load(&ctx_created_during_load);
+    pthread_mutex_lock(&lib_load_gate);
+    lib_load_hold = 0;
+    pthread_cond_broadcast(&lib_load_cond);
+    pthread_mutex_unlock(&lib_load_gate);
+    void *lib = NULL;
+    REQUIRE(pthread_join(loader, &lib) == 0 && lib != NULL);
+    REQUIRE(pthread_join(creator, NULL) == 0);
+    REQUIRE(early == 0);
+    REQUIRE(atomic_load(&ctx_created_during_load) == 1);
+    REQUIRE(fake_nvml_used == 256 * MIB);
+    REQUIRE(library_charge() == 256 * MIB);
+    REQUIRE(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 128 * MIB);
+    current_ctx = a;
+    REQUIRE(cuLibraryUnload((CUlibrary)lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    return 0;
+}
+
+/* L26: whichever allocation fails while the primary context is created
+ * after an eager load, a refused retain charges nothing and a successful one
+ * charges the library part it received. */
+static int primary_retain_alloc_case(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 2048 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext a = NULL, p = NULL;
+    REQUIRE(cuCtxCreate_v2(&a, 0, TEST_DEV) == CUDA_SUCCESS);
+    CUlibrary lib = NULL;
+    lib_load_size = 128 * MIB;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    /* A known context size, so a wrong context charge shows in the usage. */
+    extern size_t context_size;
+    context_size = 64 * MIB;
+    uint64_t before = get_gpu_memory_usage(TEST_DEV);
+    atomic_store(&malloc_fail_in, sweep_n);
+    CUresult res = cuDevicePrimaryCtxRetain(&p, TEST_DEV);
+    atomic_store(&malloc_fail_in, 0);
+    if (res != CUDA_SUCCESS) {
+        REQUIRE(primary_refcount == 0);
+        REQUIRE(get_gpu_memory_usage(TEST_DEV) == before);
+        return 0;
+    }
+    REQUIRE(library_charge() == 256 * MIB);
+    REQUIRE(fake_nvml_used == 256 * MIB);
+    return 0;
+}
+
+/* L27: two first uses on one device whose samples after the launch both
+ * fail are each charged to their own context, so destroying one gives back
+ * only its own part. */
+static int test_l27_pending_uses_on_one_device(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 1024 * MIB) == 0);
+    reset_fake_libraries();
+    CUcontext a = (CUcontext)(uintptr_t)0x100, b = (CUcontext)(uintptr_t)0x200;
+    current_ctx = a;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 96 * MIB;
+    fail_sample_after_launch = 1;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    current_ctx = b;
+    fail_sample_after_launch = 1;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 96 * MIB);
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 192 * MIB);
+    REQUIRE(fake_nvml_used == 192 * MIB);
+    REQUIRE(cuCtxDestroy_v2(a) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 96 * MIB);
+    REQUIRE(fake_nvml_used == 96 * MIB);
+    current_ctx = b;
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    return 0;
+}
+
+/* L28: an eager load whose sample after the load fails is charged by the
+ * next sample on the device, and split among its contexts as usual. */
+static int test_l28_eager_load_failed_sample(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 2048 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext a = NULL, b = NULL;
+    REQUIRE(cuCtxCreate_v2(&a, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(cuCtxCreate_v2(&b, 0, TEST_DEV) == CUDA_SUCCESS);
+    CUlibrary lib = NULL;
+    lib_load_size = 128 * MIB;
+    fail_sample_after_lib_load = 1;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    CUmodule mod = NULL;
+    next_module_size = 32 * MIB;
+    REQUIRE(cuModuleLoad(&mod, "next.cubin") == CUDA_SUCCESS && mod != NULL);
+    REQUIRE(library_charge() == 288 * MIB);
+    REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 256 * MIB);
+    REQUIRE(cuCtxDestroy_v2(a) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 128 * MIB);
+    current_ctx = b;
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(fake_nvml_used == 0);
+    return 0;
+}
+
+/* L29: a load refused by the limit whose rollback unload fails stays loaded:
+ * the caller keeps the handle and the memory stays charged until it unloads
+ * it, for an eager and a lazy load alike. */
+static int test_l29_failed_rollback_keeps_library(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 256 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext a = NULL, b = NULL;
+    REQUIRE(cuCtxCreate_v2(&a, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(cuCtxCreate_v2(&b, 0, TEST_DEV) == CUDA_SUCCESS);
+    CUlibrary lib = NULL;
+    lib_load_size = 192 * MIB;
+    fail_next_library_unload = 1;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(lib != NULL);
+    REQUIRE(library_charge() == 384 * MIB);
+    REQUIRE(library_charge() == fake_nvml_used);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+
+    fake_loading_mode = CU_MODULE_LAZY_LOADING;
+    lib = NULL;
+    lib_load_size = 300 * MIB;
+    fail_next_library_unload = 1;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(lib != NULL);
+    REQUIRE(library_charge() == 300 * MIB);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(fake_nvml_used == 0);
+    return 0;
+}
+
+/* L30: whichever allocation fails around the first global lookup, either
+ * the lookup is refused before the driver places anything, or what it
+ * placed is charged. */
+static int global_lookup_alloc_case(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    CUlibrary lib = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    lib_global_size = 32 * MIB;
+    CUdeviceptr ptr = 0;
+    size_t bytes = 0;
+    atomic_store(&malloc_fail_in, sweep_n);
+    CUresult res = cuLibraryGetGlobal(&ptr, &bytes, lib, "g");
+    atomic_store(&malloc_fail_in, 0);
+    if (res != CUDA_SUCCESS) {
+        REQUIRE(res == CUDA_ERROR_OUT_OF_MEMORY);
+        REQUIRE(fake_nvml_used == 0);
+        REQUIRE(cuLibraryGetGlobal(&ptr, &bytes, lib, "g") == CUDA_SUCCESS);
+    }
+    REQUIRE(library_charge() == 32 * MIB);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    return 0;
+}
+
+/* L31: with eager loading a context is not destroyed while a library load is
+ * inside the driver, so the load's split covers exactly the contexts that
+ * hold the library. */
+static _Atomic int ctx_destroyed_during_load;
+static void *destroy_ctx_thread(void *arg) {
+    CUresult res = cuCtxDestroy_v2((CUcontext)arg);
+    atomic_store(&ctx_destroyed_during_load, res == CUDA_SUCCESS ? 1 : -1);
+    return NULL;
+}
+
+static int test_l31_context_destroy_waits_for_eager_load(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 2560 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext a = NULL, b = NULL, c = NULL, d = NULL;
+    REQUIRE(cuCtxCreate_v2(&a, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(cuCtxCreate_v2(&b, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(cuCtxCreate_v2(&c, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(cuCtxCreate_v2(&d, 0, TEST_DEV) == CUDA_SUCCESS);
+    lib_load_size = 256 * MIB;
+    lib_load_wait_after_place = 1;
+    nvml_lag_ctx_free = 1;
+    pthread_mutex_lock(&lib_load_gate);
+    lib_load_hold = 1;
+    pthread_mutex_unlock(&lib_load_gate);
+    pthread_t loader, destroyer;
+    REQUIRE(pthread_create(&loader, NULL, eager_load_thread, a) == 0);
+    pthread_mutex_lock(&lib_load_gate);
+    while (!lib_load_inside) {
+        pthread_cond_wait(&lib_load_cond, &lib_load_gate);
+    }
+    pthread_mutex_unlock(&lib_load_gate);
+    atomic_store(&ctx_destroyed_during_load, 0);
+    REQUIRE(pthread_create(&destroyer, NULL, destroy_ctx_thread, d) == 0);
+    usleep(100000);
+    int early = atomic_load(&ctx_destroyed_during_load);
+    pthread_mutex_lock(&lib_load_gate);
+    lib_load_hold = 0;
+    pthread_cond_broadcast(&lib_load_cond);
+    pthread_mutex_unlock(&lib_load_gate);
+    void *lib = NULL;
+    REQUIRE(pthread_join(loader, &lib) == 0 && lib != NULL);
+    REQUIRE(pthread_join(destroyer, NULL) == 0);
+    REQUIRE(atomic_load(&ctx_destroyed_during_load) == 1);
+    nvml_lag_ctx_free = 0;
+    fake_nvml_used -= nvml_lagged_free;
+    nvml_lagged_free = 0;
+    LOG_WARN("l31: charge=%zu MiB real=%zu MiB destroyed_during_load=%d",
+             (size_t)(library_charge() / MIB), (size_t)(fake_nvml_used / MIB), early);
+    REQUIRE(library_charge() == fake_nvml_used);
+    REQUIRE(library_charge() == 768 * MIB);
+    /* What the limit leaves is what the GPU really has free. */
+    REQUIRE(reserve_device_memory(TEST_DEV, 1664 * MIB) == CUDA_SUCCESS);
+    REQUIRE(early == 0);
+    REQUIRE(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    REQUIRE(cuCtxDestroy_v2(c) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 256 * MIB);
+    current_ctx = a;
+    REQUIRE(cuLibraryUnload((CUlibrary)lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    return 0;
+}
+
+/* L32: with eager loading, loads and context churn take turns: two threads
+ * creating and destroying contexts nonstop do not starve a thread loading
+ * libraries. */
+static _Atomic int churn_stop;
+static _Atomic int churn_loads, churn_pairs;
+static void *churn_loader(void *arg) {
+    while (!atomic_load(&churn_stop)) {
+        CUlibrary lib = NULL;
+        if (cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) != CUDA_SUCCESS ||
+            cuLibraryUnload(lib) != CUDA_SUCCESS) {
+            return NULL;
+        }
+        atomic_fetch_add(&churn_loads, 1);
+    }
+    return arg;
+}
+
+static void *churn_contexts(void *arg) {
+    (void)arg;
+    while (!atomic_load(&churn_stop)) {
+        CUcontext c = NULL;
+        if (cuCtxCreate_v2(&c, 0, TEST_DEV) != CUDA_SUCCESS || cuCtxDestroy_v2(c) != CUDA_SUCCESS) {
+            return NULL;
+        }
+        atomic_fetch_add(&churn_pairs, 1);
+    }
+    return (void *)1;
+}
+
+static int test_l32_loads_not_starved_by_context_churn(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 4096 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    lib_load_size = 1 * MIB;
+    CUcontext a = NULL;
+    REQUIRE(cuCtxCreate_v2(&a, 0, TEST_DEV) == CUDA_SUCCESS);
+    ctx_op_delay_us = 200;
+    ctx_create_keeps_current = 1;
+    current_ctx = a;
+    atomic_store(&churn_stop, 0);
+    atomic_store(&churn_loads, 0);
+    atomic_store(&churn_pairs, 0);
+    pthread_t l, c1, c2;
+    REQUIRE(pthread_create(&c1, NULL, churn_contexts, NULL) == 0);
+    REQUIRE(pthread_create(&c2, NULL, churn_contexts, NULL) == 0);
+    REQUIRE(pthread_create(&l, NULL, churn_loader, a) == 0);
+    usleep(500000);
+    atomic_store(&churn_stop, 1);
+    void *rl = NULL, *r1 = NULL, *r2 = NULL;
+    REQUIRE(pthread_join(l, &rl) == 0 && pthread_join(c1, &r1) == 0 && pthread_join(c2, &r2) == 0);
+    REQUIRE(rl != NULL && r1 != NULL && r2 != NULL);
+    ctx_op_delay_us = 0;
+    ctx_create_keeps_current = 0;
+    int loads = atomic_load(&churn_loads), pairs = atomic_load(&churn_pairs);
+    LOG_WARN("l32: %d loads, %d context pairs", loads, pairs);
+    /* Each load waits for at most the two churn threads' turns, so loads keep
+     * pace with a sizeable fraction of the pairs. */
+    REQUIRE(loads * 4 >= pairs);
+    current_ctx = a;
+    REQUIRE(library_charge() == 0);
+    REQUIRE(fake_nvml_used == 0);
+    return 0;
+}
+
+/* L11: a load with no current context (a runtime loading before its context
+ * exists) has nothing to sample and charges nothing here.  It must not start
+ * HAMi either: host PID detection sizes the context, and the library the
+ * context creation places has to be in that size. */
+static int test_l11_load_without_context(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = NULL;
+    CUlibrary lib = NULL;
+    int hostpid_calls = ensure_hostpid_calls;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryLoadFromFile(&lib, "k.cubin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(ensure_hostpid_calls == hostpid_calls);
+    REQUIRE(nvml_sample_calls == 0);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    return 0;
+}
+#endif
+
 /* Raising the stack limit is charged to the context as context memory,
  * lowering it refunds, a change over quota is undone, a change that cannot be
  * measured never fails the call, is not charged and keeps earlier charges, and
@@ -2283,6 +3890,21 @@ static int run_tests(void) {
     REQUIRE(cuDevicePrimaryCtxReset_v2(TEST_DEV) == CUDA_SUCCESS);
     REQUIRE(current_module_size() == 0);
 
+    /* A reset through the legacy entry point cuGetProcAddress hands
+     * cudaDeviceReset calls the driver's legacy reset and refunds too. */
+    next_module_size = 70 * MIB;
+    REQUIRE(cuModuleLoadData(&m1, "legacy_reset_mod") == CUDA_SUCCESS);
+    REQUIRE(current_module_size() == 70 * MIB);
+    fake_nvml_used -= 70 * MIB;
+    CUresult (*legacy_reset)(CUdevice) =
+        (CUresult (*)(CUdevice))primary_context_reset_legacy(
+            (void *)stub_legacy_primary_ctx_reset);
+    REQUIRE(legacy_reset != NULL);
+    v2_resets = legacy_resets = 0;
+    REQUIRE(legacy_reset(TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(legacy_resets == 1 && v2_resets == 0);
+    REQUIRE(current_module_size() == 0);
+
     next_module_size = 90 * MIB;
     REQUIRE(cuModuleLoadData(&m1, "post_reset_mod") == CUDA_SUCCESS);
     REQUIRE(current_module_size() == 90 * MIB);
@@ -2386,6 +4008,65 @@ static int run_tests(void) {
 #endif
     extra_fails += run_isolated_case(test_b6_check_oom_trim_atomic,
                                      "b6_check_oom_trim_atomic");
+#if CUDA_VERSION >= 12000
+    extra_fails += run_isolated_case(test_l1_eager_library_load, "l1_eager_library_load");
+    extra_fails += run_isolated_case(test_l2_eager_library_over_limit,
+                                     "l2_eager_library_over_limit");
+    extra_fails += run_isolated_case(test_l3_lazy_first_launch, "l3_lazy_first_launch");
+    extra_fails += run_isolated_case(test_l4_other_launch_entry_points,
+                                     "l4_other_launch_entry_points");
+    extra_fails += run_isolated_case(test_l5_kernel_get_function, "l5_kernel_get_function");
+    extra_fails += run_isolated_case(test_l6_lazy_past_limit_is_charged,
+                                     "l6_lazy_past_limit_is_charged");
+    extra_fails += run_isolated_case(test_l7_per_context_and_teardown,
+                                     "l7_per_context_and_teardown");
+    extra_fails += run_isolated_case(test_l8_failed_and_unrelated_launches,
+                                     "l8_failed_and_unrelated_launches");
+    extra_fails += run_isolated_case(test_l9_concurrent_first_launch,
+                                     "l9_concurrent_first_launch");
+    extra_fails += run_isolated_case(test_l10_eager_then_launch_no_double_charge,
+                                     "l10_eager_then_launch_no_double_charge");
+    extra_fails += run_isolated_case(test_l11_load_without_context,
+                                     "l11_load_without_context");
+    extra_fails += run_isolated_case(test_l12_launch_uses_stream_context,
+                                     "l12_launch_uses_stream_context");
+    extra_fails += run_isolated_case(test_l14_eager_load_split_among_contexts,
+                                     "l14_eager_load_split_among_contexts");
+    extra_fails += run_isolated_case(test_l15_eager_load_destroy_loading_context,
+                                     "l15_eager_load_destroy_loading_context");
+    extra_fails += run_isolated_case(test_l16_lazy_load_not_split, "l16_lazy_load_not_split");
+    extra_fails += sweep_alloc_failures(eager_split_alloc_case, 12, "l17_eager_split_alloc");
+    extra_fails += run_isolated_case(test_l18_eager_load_without_current_context,
+                                     "l18_eager_load_without_current_context");
+    extra_fails += run_isolated_case(test_l19_eager_library_in_later_context,
+                                     "l19_eager_library_in_later_context");
+    extra_fails += run_isolated_case(test_l20_failed_sample_after_first_use,
+                                     "l20_failed_sample_after_first_use");
+    extra_fails += sweep_alloc_failures(first_use_alloc_case, 8, "l21_first_use_alloc");
+    extra_fails += run_isolated_case(test_l22_library_global_lookup,
+                                     "l22_library_global_lookup");
+    extra_fails += run_isolated_case(test_l23_eager_load_many_contexts,
+                                     "l23_eager_load_many_contexts");
+    extra_fails += run_isolated_case(test_l24_eager_library_on_other_device,
+                                     "l24_eager_library_on_other_device");
+    extra_fails += run_isolated_case(test_l25_context_waits_for_eager_load,
+                                     "l25_context_waits_for_eager_load");
+    extra_fails += sweep_alloc_failures(primary_retain_alloc_case, 10, "l26_primary_retain_alloc");
+    extra_fails += run_isolated_case(test_l27_pending_uses_on_one_device,
+                                     "l27_pending_uses_on_one_device");
+    extra_fails += run_isolated_case(test_l28_eager_load_failed_sample,
+                                     "l28_eager_load_failed_sample");
+    extra_fails += run_isolated_case(test_l29_failed_rollback_keeps_library,
+                                     "l29_failed_rollback_keeps_library");
+    extra_fails += sweep_alloc_failures(global_lookup_alloc_case, 8, "l30_global_lookup_alloc");
+    extra_fails += run_isolated_case(test_l31_context_destroy_waits_for_eager_load,
+                                     "l31_context_destroy_waits_for_eager_load");
+    extra_fails += run_isolated_case(test_l32_loads_not_starved_by_context_churn,
+                                     "l32_loads_not_starved_by_context_churn");
+#if CUDA_VERSION >= 12040
+    extra_fails += run_isolated_case(test_l13_enumerated_kernels, "l13_enumerated_kernels");
+#endif
+#endif
     extra_fails += run_isolated_case(test_ctx_set_limit_charge,
                                      "ctx_set_limit_charge");
     extra_fails += run_isolated_case(test_ctx_set_limit_teardown_overlap,

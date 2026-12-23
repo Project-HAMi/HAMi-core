@@ -312,8 +312,9 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             ENV_OVERRIDE_FILE=\"${CMAKE_CURRENT_BINARY_DIR}/override_env.absent\")
         target_compile_options(${TEST_TARGET_NAME} PRIVATE
             -ffunction-sections -fdata-sections)
+        # --wrap=malloc,calloc lets the test fail any allocation of the code under test.
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
-            LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections")
+            LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections,--wrap=malloc,--wrap=calloc")
     elseif (TEST_TARGET_NAME STREQUAL "test_sm_limiter_step"
             OR TEST_TARGET_NAME STREQUAL "test_utilization_watcher_interval")
         # Includes the watcher source to reach its static helpers and stubs
