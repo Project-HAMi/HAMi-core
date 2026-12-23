@@ -1,10 +1,7 @@
 /*
  * Copyright 2026 Project-HAMi Authors.
  *
- * GPU-free tests for the Vulkan submit delay (#461). The utilization watcher
- * raises a per-device wait before vkQueueSubmit while the pod is above its SM
- * limit and lowers it while below. The watcher source is included to reach
- * its static state; the shared region is stubbed below.
+ * GPU-free tests for the Vulkan submit delay (#461).
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -35,10 +32,7 @@ static void check(int ok, const char *what) {
     }
 }
 
-/* One queue kept busy: each submit runs work_us on the GPU and the next one
- * waits for the delay first. NVML reports the mean over the last second,
- * about 8 watcher ticks. Returns the largest distance from the limit over
- * the last 50 of 300 ticks. */
+/* Largest distance from the limit over the last 50 of 300 ticks, NVML averaging 1 s. */
 #define TICKS_PER_SECOND 8
 static int settled_error(uint32_t work_us, int limit) {
     int window[TICKS_PER_SECOND] = {0};

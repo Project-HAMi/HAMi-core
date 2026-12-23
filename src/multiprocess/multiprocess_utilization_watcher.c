@@ -36,8 +36,7 @@ static int cached_sm_limit[CUDA_DEVICE_MAX_COUNT] = {0};
 static _Atomic int cached_util_switch;
 /* Chosen at init, before the watcher thread starts. */
 static struct timespec watcher_interval;
-/* Set once the watcher has been started (or found unnecessary); the CUDA
- * path and the Vulkan layer may both ask for it. */
+/* Set once started or found unnecessary, by the CUDA path or the Vulkan layer. */
 static int watcher_started = 0;
 
 /* No watcher runs after a failed start; let a later caller try again. */
@@ -45,12 +44,8 @@ static void watcher_start_failed(void) {
   __atomic_store_n(&watcher_started, 0, __ATOMIC_RELEASE);
 }
 
-/* Vulkan submits carry no grid size to charge, so the layer instead waits
- * before each vkQueueSubmit. The watcher raises this per-device wait while
- * the pod is above its SM limit and lowers it while below, with the same
- * measured pod utilization the CUDA token bucket uses. */
-/* Up to 1 s, enough to hold a 10% limit for submits of about 110 ms of GPU
- * work each. */
+/* Per-device wait before vkQueueSubmit, set by the watcher from pod SM utilization.
+ * 1 s holds a 10% limit for submits of up to about 110 ms. */
 #define VK_SUBMIT_DELAY_MAX_US 1000000
 static volatile uint32_t g_vk_submit_delay_us[CUDA_DEVICE_MAX_COUNT] = {0};
 static volatile int g_vk_active[CUDA_DEVICE_MAX_COUNT] = {0};
@@ -106,14 +101,10 @@ CHECK:
   } while (!CAS(&g_cur_cuda_cores[device_id], before_cuda_cores, after_cuda_cores));
 }
 
-/* Next submit delay for a device: one step toward the limit per watcher
- * tick, larger when utilization is far from it. */
+/* One step toward the limit per watcher tick, larger when far from it. */
 static uint32_t vk_delay_step(int up_limit, int user_current, uint32_t cur) {
   int diff = abs(up_limit - user_current) < 5 ? 5 : abs(up_limit - user_current);
-  /* The step grows with the current delay: the delay that holds a given
-   * limit varies from a few ms to tens of ms between workloads. NVML
-   * reports utilization over the last second while the watcher ticks every
-   * 120 ms, so the gain is kept low to avoid overshoot. */
+  /* Gain scales with the delay and stays low: NVML averages 1 s, the watcher ticks every 120 ms. */
   int64_t step = ((int64_t)cur + 5000) * diff / 512;
   int64_t next = user_current > up_limit ? (int64_t)cur + step : (int64_t)cur - step;
   if (next < 0) next = 0;

@@ -1,9 +1,7 @@
 /*
  * Copyright 2026 Project-HAMi Authors.
  *
- * GPU-free tests for the host PID probe a Vulkan-only process runs around
- * vkCreateDevice (#461). The production probe is linked; CUDA, NVML and the
- * shared region are stubbed below.
+ * GPU-free tests for the vkCreateDevice host PID probe (#461).
  */
 #include <pthread.h>
 #include <stdio.h>

@@ -1,9 +1,7 @@
 /*
  * Copyright 2026 Project-HAMi Authors.
  *
- * Unit tests for the vkQueueSubmit hooks (#461): a submit waits for the
- * delay HAMi-core sets for the queue's GPU, then reaches the next layer
- * unchanged.
+ * Unit tests for the vkQueueSubmit hooks (#461).
  */
 #include <errno.h>
 #include <stdint.h>
@@ -37,8 +35,7 @@ uint32_t hami_core_vk_submit_delay_us(int dev) {
     return g_delay_us;
 }
 
-/* The layer's GPU lookup, asked again for a device created before its GPU
- * could be resolved, and HAMi-core's call for such a device. */
+/* GPU lookup for a device created before its GPU was resolved. */
 static int g_resolve_result = HAMI_VK_TRANSIENT;
 static int g_resolve_calls;
 int hami_vk_physdev_index(VkPhysicalDevice p) {
@@ -53,8 +50,7 @@ void hami_core_vk_device_resolved(int dev) {
     g_resolved_dev = dev;
 }
 
-/* The hook's wait is recorded, not slept, so no check depends on the
- * scheduler. g_interrupts calls return EINTR with half the time left. */
+/* Records the wait instead of sleeping; g_interrupts calls return EINTR. */
 static int g_sleeps;
 static int g_interrupts;
 static int64_t g_slept_us;
@@ -106,8 +102,7 @@ static PFN_vkVoidFunction VKAPI_CALL fake_gdpa(VkDevice d, const char *name) {
     return NULL;
 }
 
-/* A dispatchable handle starts with the loader's dispatch table pointer, and
- * a queue shares its device's. */
+/* A queue shares its device's loader dispatch pointer. */
 static void *dev_a[1] = {(void *)0xa0}, *queue_a[1] = {(void *)0xa0};
 static void *dev_b[1] = {(void *)0xb0}, *queue_b[1] = {(void *)0xb0};
 static void *dev_c[1] = {(void *)0xc0}, *queue_c[1] = {(void *)0xc0};
@@ -209,8 +204,7 @@ int main(void) {
     CHECK(g_resolve_calls == 2 && g_resolved_calls == 1 && g_delay_dev == 2,
           "a resolved GPU is not looked up again");
 
-    /* vkDestroyDevice frees the device in the next layer before the layer
-     * unregisters it; its memory may hold anything by then. */
+    /* The next layer frees the device before the layer unregisters it. */
     dev_g[0] = queue_f[0];
     reset(0);
     hami_vkQueueSubmit((VkQueue)queue_f, 1, &info, fence);

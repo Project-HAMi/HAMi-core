@@ -120,14 +120,10 @@ HAMI_EXPORT uint64_t hami_core_get_memory_limit(int dev) {
 extern int pidfound;
 void ensure_post_init(void);
 
-/* Host PID detection for a Vulkan-only process. NVML lists a Vulkan process
- * as a compute process from its first vkCreateDevice on, so the layer
- * brackets that call: the PID that appears on the device in between is this
- * process's host PID. The node-wide postinit lock serializes the probe with
- * other HAMi processes that probe at the same time. */
+/* Host PID of a Vulkan-only process: the PID NVML newly lists across vkCreateDevice. */
 static void format_cuda_uuid(const CUuuid *u, char out[48]);
 static pthread_mutex_t g_vk_probe_lock = PTHREAD_MUTEX_INITIALIZER;
-/* Set on the thread between a _begin that took g_vk_probe_lock and its _end. */
+/* Set while this thread holds g_vk_probe_lock. */
 static __thread int t_vk_probe_locked;
 static nvmlProcessInfo_v1_t g_vk_before[SHARED_REGION_MAX_PROCESS_NUM];
 static unsigned int g_vk_n_before;
@@ -135,8 +131,7 @@ static nvmlDevice_t g_vk_probe_dev;
 static int g_vk_probing;
 static int g_vk_postinit_locked;
 
-/* Another thread of the parent may have been inside a probe: the child has
- * no such thread, so it starts with the probe unlocked. */
+/* The child has no thread inside a probe. */
 static void vk_probe_after_fork_child(void) {
     pthread_mutex_init(&g_vk_probe_lock, NULL);
     t_vk_probe_locked = 0;
@@ -144,9 +139,6 @@ static void vk_probe_after_fork_child(void) {
     g_vk_postinit_locked = 0;
 }
 
-/* NVML reports the PID in this process's own namespace on newer drivers,
- * and with no PID namespace it is the same number: when our own PID is
- * listed, it is ours. */
 static int own_pid_listed(const nvmlProcessInfo_v1_t *list, unsigned int n) {
     for (unsigned int i = 0; i < n; i++) {
         if (list[i].pid == (unsigned int)getpid()) return 1;
@@ -172,8 +164,7 @@ HAMI_EXPORT void hami_core_vk_create_device_begin(int dev) {
     g_vk_probing = 0;
     if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) == 1) return;  /* unlocked in _end */
     if (vk_nvml_device(dev, &g_vk_probe_dev) != 0) return;
-    /* Without the node-wide lock another process may probe at the same time
-     * and its PID could be taken; skip, as the CUDA path does. */
+    /* Without the node-wide lock another PID could be taken, so skip as the CUDA path does. */
     g_vk_postinit_locked = lock_postinit();
     if (!g_vk_postinit_locked) {
         LOG_WARN("host pid from vkCreateDevice: postinit lock failed, not probing");
@@ -210,9 +201,7 @@ HAMI_EXPORT void hami_core_vk_create_device_end(int dev, int created) {
                 n_new++;
             }
         }
-        /* Our own PID, when listed, wins over a new one: a process that used
-         * CUDA first (Isaac Sim starts PhysX before its renderer) is listed
-         * before vkCreateDevice, and another process may appear in between. */
+        /* Our own PID wins: a CUDA-first process (Isaac Sim) is listed before vkCreateDevice. */
         if (own_pid_listed(after, n_after)) {
             found = (unsigned int)getpid();
             n_new = 1;
@@ -250,7 +239,7 @@ HAMI_EXPORT void hami_core_vk_device_resolved(int dev) {
 }
 
 HAMI_EXPORT uint32_t hami_core_vk_submit_delay_us(int dev) {
-    init_utilization_watcher();  /* retries a failed start; returns at once when running */
+    init_utilization_watcher();  /* retries a failed start */
     return vk_submit_delay_us(dev);
 }
 

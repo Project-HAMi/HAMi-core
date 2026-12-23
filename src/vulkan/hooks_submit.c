@@ -6,12 +6,7 @@
 #include "vulkan/dispatch.h"
 #include "vulkan/physdev_index.h"
 
-/* SM limit for Vulkan work (#461). A submit carries no grid size to charge
- * against the CUDA token bucket, so the layer waits before handing work to
- * the driver instead. HAMi-core's utilization watcher sets the wait per GPU
- * from the pod's measured SM utilization; it is 0 on a GPU without a limit.
- * One long submit cannot be cut short, so an application that puts a whole
- * frame in one submit is paced per frame. */
+/* SM limit for Vulkan (#461): wait before each submit, as long as the watcher sets. */
 
 static void wait_before_submit(int cuda_dev) {
     if (cuda_dev < 0) return;
@@ -22,9 +17,7 @@ static void wait_before_submit(int cuda_dev) {
     }
 }
 
-/* A device created while its GPU could not be resolved yet is resolved again
- * on submit, so the limit applies once the GPU is known. Until then the
- * submit is not delayed. */
+/* A GPU not resolved at vkCreateDevice is resolved on submit; no wait until then. */
 static int submit_cuda_dev(const hami_device_dispatch_t *d) {
     if (d->cuda_dev != HAMI_VK_TRANSIENT) return d->cuda_dev;
     int idx = hami_vk_physdev_index(d->physical);

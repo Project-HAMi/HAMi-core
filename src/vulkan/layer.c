@@ -294,8 +294,7 @@ hami_vkCreateDevice(VkPhysicalDevice physicalDevice,
 
     set_first_gipa(next_gipa);
     set_first_gdpa(next_gdpa);
-    /* The SM limit needs this process's host PID; a Vulkan-only process
-     * first appears in NVML's process list during vkCreateDevice. */
+    /* Finds the host PID the SM limit needs. */
     int cuda_dev = hami_vk_physdev_index(physicalDevice);
     if (cuda_dev >= 0) hami_core_vk_create_device_begin(cuda_dev);
     VkResult r = next_create(physicalDevice, pCreateInfo, pAllocator, pDevice);
@@ -519,8 +518,7 @@ hami_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
     HAMI_HOOK(AllocateMemory);
     HAMI_HOOK(FreeMemory);
     HAMI_HOOK(QueueSubmit);
-    /* vkQueueSubmit2 only when the next layer has it, as in
-     * vkGetDeviceProcAddr; otherwise the command must stay unavailable. */
+    /* Only when the next layer has it. */
     if (strcmp(pName, "vkQueueSubmit2") == 0 || strcmp(pName, "vkQueueSubmit2KHR") == 0) {
         return next_instance_proc(instance, pName) ? (PFN_vkVoidFunction)hami_vkQueueSubmit2 : NULL;
     }
@@ -581,8 +579,7 @@ hami_vkGetDeviceProcAddr(VkDevice device, const char *pName) {
 
     hami_device_dispatch_t d;
     int found = hami_device_snapshot(device, &d) == 0;
-    /* vkQueueSubmit2 only when the device has it (Vulkan 1.3 or
-     * VK_KHR_synchronization2); otherwise the command must stay unavailable. */
+    /* Only when the device has it (Vulkan 1.3 or VK_KHR_synchronization2). */
     if (found && d.QueueSubmit2 &&
         (strcmp(pName, "vkQueueSubmit2") == 0 || strcmp(pName, "vkQueueSubmit2KHR") == 0)) {
         return (PFN_vkVoidFunction)hami_vkQueueSubmit2;
