@@ -256,6 +256,25 @@ int main(void) {
     ensure_hostpid();
     expect(legacy, 0);
 
+    // The Vulkan layer found the host PID first: no NVML probe.
+    reset(NULL);
+    pidfound = 1;
+    ensure_hostpid();
+    expect("allocator map utilization watcher ", 1);
+
+    // The broker is still asked, so the primary context is sized later.
+    reset("1");
+    pidfound = 1;
+    ensure_hostpid();
+    expect(broker, 1);
+
+    // A broker that cannot answer does not undo the Vulkan result.
+    reset("1");
+    pidfound = 1;
+    broker_result = NVML_ERROR_UNKNOWN;
+    ensure_hostpid();
+    expect(broker, 1);
+
     reset("1");
     ensure_hostpid();
     events[0] = '\0';
