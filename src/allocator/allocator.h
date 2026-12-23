@@ -360,6 +360,8 @@ int remove_chunk_only(CUdeviceptr address);
 void chunk_context_destroyed(CUcontext ctx, cuuint64_t id);
 void chunk_primary_context(CUdevice dev, CUcontext ctx);
 void chunk_primary_context_released(CUdevice dev, int reset);
+int chunk_green_context(CUcontext ctx, cuuint64_t id, CUdevice dev);
+void chunk_green_context_destroyed(CUcontext ctx, cuuint64_t id);
 
 /* VMM accounting: the charge from cuMemCreate is dropped only after the
  * handle is fully released and all of its mappings are unmapped. */
