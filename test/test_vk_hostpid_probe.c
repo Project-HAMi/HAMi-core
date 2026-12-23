@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -104,6 +105,17 @@ static void *probe_thread(void *arg) {
     return NULL;
 }
 
+/* Holds a probe open until *arg is set. */
+static int g_hold_entered;
+static void *hold_thread(void *arg) {
+    struct timespec poll = {.tv_sec = 0, .tv_nsec = 1000 * 1000};
+    hami_core_vk_create_device_begin(0);
+    __atomic_store_n(&g_hold_entered, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n((int *)arg, __ATOMIC_ACQUIRE)) nanosleep(&poll, NULL);
+    hami_core_vk_create_device_end(0, 1);
+    return NULL;
+}
+
 int main(void) {
     const unsigned int self = (unsigned int)getpid();
 
@@ -174,6 +186,25 @@ int main(void) {
     hami_core_vk_create_device_end(0, 1);
     pthread_join(t, NULL);
     check(entered == 1, "the second probe runs after the first ends");
+
+    /* A child forked while another thread probes can still probe. */
+    reset();
+    pidfound = 1;
+    int release = 0;
+    pthread_t holder;
+    pthread_create(&holder, NULL, hold_thread, &release);
+    while (!__atomic_load_n(&g_hold_entered, __ATOMIC_ACQUIRE)) nanosleep(&wait, NULL);
+    pid_t child = fork();
+    if (child == 0) {
+        alarm(2);
+        probe(0, 1);
+        _exit(0);
+    }
+    int status = 0;
+    check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "a forked child does not inherit another thread's probe lock");
+    __atomic_store_n(&release, 1, __ATOMIC_RELEASE);
+    pthread_join(holder, NULL);
 
     printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;

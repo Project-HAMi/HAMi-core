@@ -32,8 +32,10 @@ static int g_core_ready = CORE_PENDING;
  * initializes again from scratch. CORE_NO_DEVICE is kept: the child has the
  * same environment, and calling cuInit in a child whose parent got
  * CUDA_ERROR_NO_DEVICE crashes inside the driver. */
+static void vk_probe_after_fork_child(void);
 static void core_after_fork_child(void) {
     pthread_mutex_init(&g_core_lock, NULL);
+    vk_probe_after_fork_child();
     if (__atomic_load_n(&g_core_ready, __ATOMIC_ACQUIRE) == CORE_READY) {
         __atomic_store_n(&g_core_ready, CORE_PENDING, __ATOMIC_RELEASE);
     }
@@ -132,6 +134,15 @@ static unsigned int g_vk_n_before;
 static nvmlDevice_t g_vk_probe_dev;
 static int g_vk_probing;
 static int g_vk_postinit_locked;
+
+/* Another thread of the parent may have been inside a probe: the child has
+ * no such thread, so it starts with the probe unlocked. */
+static void vk_probe_after_fork_child(void) {
+    pthread_mutex_init(&g_vk_probe_lock, NULL);
+    t_vk_probe_locked = 0;
+    g_vk_probing = 0;
+    g_vk_postinit_locked = 0;
+}
 
 static int vk_nvml_device(int dev, nvmlDevice_t *out) {
     CUdevice cu;
