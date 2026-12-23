@@ -171,6 +171,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections,--wrap=hostpid_broker_acquire_driver_admission_trusted")
     elseif (TEST_TARGET_NAME STREQUAL "test_cuda_memory_compat"
+            OR TEST_TARGET_NAME STREQUAL "test_vmm_locality_domain"
             OR TEST_TARGET_NAME STREQUAL "test_cuda_null_args"
             OR TEST_TARGET_NAME STREQUAL "test_cuda_ptsz_wrappers"
             OR TEST_TARGET_NAME STREQUAL "test_mem_create_device"
@@ -186,6 +187,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/graph.c
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/stream.c)
         elseif (TEST_TARGET_NAME STREQUAL "test_cuda_memory_compat"
+                OR TEST_TARGET_NAME STREQUAL "test_vmm_locality_domain"
                 OR TEST_TARGET_NAME STREQUAL "test_mem_create_device"
                 OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch"
                 OR TEST_TARGET_NAME STREQUAL "test_host_alloc_over_limit"
@@ -472,6 +474,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_utilization_nvml_index"
             OR TEST_TARGET_NAME STREQUAL "test_rate_limiter_recent_kernel"
             OR TEST_TARGET_NAME STREQUAL "test_cuda_memory_compat"
+            OR TEST_TARGET_NAME STREQUAL "test_vmm_locality_domain"
             OR TEST_TARGET_NAME STREQUAL "test_cuda_null_args"
             OR TEST_TARGET_NAME STREQUAL "test_mem_create_device"
             OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch"
@@ -803,6 +806,10 @@ add_test(NAME primary_context_charge COMMAND test_primary_context_charge)
 add_test(NAME created_context_charge COMMAND test_created_context_charge)
 add_test(NAME cuda_memory_compat COMMAND test_cuda_memory_compat)
 set_tests_properties(cuda_memory_compat PROPERTIES
+    ENVIRONMENT "LIBCUDA_LOG_LEVEL=4"
+    TIMEOUT 10)
+add_test(NAME vmm_locality_domain COMMAND test_vmm_locality_domain)
+set_tests_properties(vmm_locality_domain PROPERTIES
     ENVIRONMENT "LIBCUDA_LOG_LEVEL=4"
     TIMEOUT 10)
 
