@@ -167,17 +167,20 @@ HAMI_EXPORT void hami_core_vk_create_device_end(int dev, int created) {
     t_vk_probe_locked = 0;
     if (g_vk_probing) {
         nvmlProcessInfo_v1_t after[SHARED_REGION_MAX_PROCESS_NUM];
-        unsigned int n_after = SHARED_REGION_MAX_PROCESS_NUM, found = 0, n_new = 0;
-        if (created &&
-            nvmlDeviceGetComputeRunningProcesses(g_vk_probe_dev, &n_after, after) == NVML_SUCCESS) {
-            for (unsigned int i = 0; i < n_after; i++) {
-                int seen = 0;
-                for (unsigned int j = 0; j < g_vk_n_before && !seen; j++)
-                    seen = after[i].pid == g_vk_before[j].pid;
-                if (!seen) {
-                    found = after[i].pid;
-                    n_new++;
-                }
+        unsigned int n_after = 0, found = 0, n_new = 0;
+        if (created) {
+            n_after = SHARED_REGION_MAX_PROCESS_NUM;
+            /* Only a successful query fills the list. */
+            if (nvmlDeviceGetComputeRunningProcesses(g_vk_probe_dev, &n_after, after) != NVML_SUCCESS)
+                n_after = 0;
+        }
+        for (unsigned int i = 0; i < n_after; i++) {
+            int seen = 0;
+            for (unsigned int j = 0; j < g_vk_n_before && !seen; j++)
+                seen = after[i].pid == g_vk_before[j].pid;
+            if (!seen) {
+                found = after[i].pid;
+                n_new++;
             }
         }
         /* A process that used CUDA first (Isaac Sim starts PhysX before its

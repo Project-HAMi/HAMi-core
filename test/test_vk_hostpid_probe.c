@@ -1,0 +1,180 @@
+/*
+ * Copyright 2026 Project-HAMi Authors.
+ *
+ * GPU-free tests for the host PID probe a Vulkan-only process runs around
+ * vkCreateDevice (#461). The production probe is linked; CUDA, NVML and the
+ * shared region are stubbed below.
+ */
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "include/hami_core_export.h"
+#include "include/libcuda_hook.h"
+#include "include/libvgpu.h"
+#include "multiprocess/multiprocess_memory_limit.h"
+#include "multiprocess/multiprocess_utilization_watcher.h"
+
+int pidfound;
+
+int cuda_driver_loaded(void) { return 1; }
+CUresult cuInit(unsigned int flags) {
+    (void)flags;
+    return CUDA_SUCCESS;
+}
+CUresult cuDeviceGet(CUdevice *device, int ordinal) {
+    *device = ordinal;
+    return CUDA_SUCCESS;
+}
+CUresult cuDeviceGetUuid(CUuuid *uuid, CUdevice dev) {
+    memset(uuid, 0, sizeof(*uuid));
+    uuid->bytes[0] = (char)(0x10 + dev);
+    return CUDA_SUCCESS;
+}
+
+static char g_uuid_asked[96];
+nvmlReturn_t nvmlDeviceGetHandleByUUID(const char *uuid, nvmlDevice_t *device) {
+    snprintf(g_uuid_asked, sizeof(g_uuid_asked), "%s", uuid);
+    *device = (nvmlDevice_t)0x1234;
+    return NVML_SUCCESS;
+}
+
+/* NVML's process list: the first query answers g_before, the second g_after. */
+static unsigned int g_before[4], g_n_before, g_after[4], g_n_after;
+static nvmlReturn_t g_before_result, g_after_result;
+static int g_queries;
+nvmlReturn_t nvmlDeviceGetComputeRunningProcesses(nvmlDevice_t device, unsigned int *count,
+                                                  nvmlProcessInfo_v1_t *infos) {
+    const unsigned int *pids = g_queries == 0 ? g_before : g_after;
+    unsigned int n = g_queries == 0 ? g_n_before : g_n_after;
+    nvmlReturn_t result = g_queries == 0 ? g_before_result : g_after_result;
+    (void)device;
+    g_queries++;
+    for (unsigned int i = 0; i < n; i++) infos[i].pid = pids[i];
+    *count = n;
+    return result;
+}
+
+void ensure_post_init(void) {}
+static int g_postinit_locks, g_postinit_unlocks;
+int lock_postinit(void) {
+    g_postinit_locks++;
+    return 1;
+}
+void unlock_postinit(void) { g_postinit_unlocks++; }
+static int g_host_pid, g_set_calls;
+int set_host_pid(int hostpid) {
+    g_host_pid = hostpid;
+    g_set_calls++;
+    return 0;
+}
+static int g_watcher_starts;
+void init_utilization_watcher(void) { g_watcher_starts++; }
+
+static int failures;
+
+static void check(int ok, const char *what) {
+    printf("%-4s %s\n", ok ? "OK" : "FAIL", what);
+    if (!ok) {
+        failures++;
+    }
+}
+
+static void reset(void) {
+    pidfound = 0;
+    g_n_before = g_n_after = 0;
+    g_before_result = g_after_result = NVML_SUCCESS;
+    g_queries = g_postinit_locks = g_postinit_unlocks = 0;
+    g_host_pid = g_set_calls = g_watcher_starts = 0;
+    g_uuid_asked[0] = 0;
+}
+
+static void probe(int dev, int created) {
+    hami_core_vk_create_device_begin(dev);
+    hami_core_vk_create_device_end(dev, created);
+}
+
+static void *probe_thread(void *arg) {
+    hami_core_vk_create_device_begin(0);
+    __atomic_store_n((int *)arg, 1, __ATOMIC_RELEASE);
+    hami_core_vk_create_device_end(0, 1);
+    return NULL;
+}
+
+int main(void) {
+    const unsigned int self = (unsigned int)getpid();
+
+    reset();
+    g_n_before = 1;
+    g_before[0] = 100;
+    g_n_after = 2;
+    g_after[0] = 100;
+    g_after[1] = 4242;
+    probe(1, 1);
+    check(strncmp(g_uuid_asked, "GPU-11000000-", 13) == 0, "NVML is asked about the device's GPU");
+    check(g_host_pid == 4242 && pidfound == 1, "the PID that appears in vkCreateDevice is the host PID");
+    check(g_watcher_starts == 1, "the watcher starts once the device exists");
+    check(g_postinit_locks == 1 && g_postinit_unlocks == 1, "the postinit lock is released");
+
+    reset();
+    g_n_before = g_n_after = 1;
+    g_before[0] = g_after[0] = self;
+    probe(0, 1);
+    check(g_host_pid == (int)self && pidfound == 1, "already listed (CUDA first): our own PID");
+
+    reset();
+    g_n_after = 2;
+    g_after[0] = 7;
+    g_after[1] = 8;
+    probe(0, 1);
+    check(g_set_calls == 0 && pidfound == 0, "two new PIDs: no host PID");
+    check(g_watcher_starts == 1, "the watcher still starts");
+
+    reset();
+    g_n_before = 1;
+    g_before[0] = self;
+    probe(0, 0);
+    check(g_set_calls == 0 && g_queries == 1, "a failed vkCreateDevice sets nothing");
+    check(g_watcher_starts == 0, "a failed vkCreateDevice starts no watcher");
+    check(g_postinit_locks == g_postinit_unlocks, "the postinit lock is released after a failure");
+
+    /* Whatever a failed query left in the buffer is not a process list. */
+    reset();
+    g_after_result = NVML_ERROR_INSUFFICIENT_SIZE;
+    g_n_after = 1;
+    g_after[0] = self;
+    probe(0, 1);
+    check(g_set_calls == 0 && pidfound == 0, "a failed query after vkCreateDevice sets nothing");
+
+    reset();
+    g_before_result = NVML_ERROR_UNKNOWN;
+    probe(0, 1);
+    check(g_queries == 1 && g_set_calls == 0, "a failed query before vkCreateDevice skips the probe");
+    check(g_postinit_locks == 1 && g_postinit_unlocks == 1, "the postinit lock is released when skipping");
+
+    reset();
+    pidfound = 1;
+    probe(0, 1);
+    check(g_queries == 0 && g_postinit_locks == 0, "a known host PID is not probed again");
+    check(g_watcher_starts == 1, "the watcher still starts with a known host PID");
+
+    /* A second probe waits until the first one ends. */
+    reset();
+    pidfound = 1;
+    int entered = 0;
+    pthread_t t;
+    hami_core_vk_create_device_begin(0);
+    pthread_create(&t, NULL, probe_thread, &entered);
+    struct timespec wait = {.tv_sec = 0, .tv_nsec = 50 * 1000 * 1000};
+    nanosleep(&wait, NULL);
+    check(__atomic_load_n(&entered, __ATOMIC_ACQUIRE) == 0, "probes on two threads are serialized");
+    hami_core_vk_create_device_end(0, 1);
+    pthread_join(t, NULL);
+    check(entered == 1, "the second probe runs after the first ends");
+
+    printf("%s\n", failures == 0 ? "PASS" : "FAIL");
+    return failures == 0 ? 0 : 1;
+}
