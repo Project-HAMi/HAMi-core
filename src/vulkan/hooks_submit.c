@@ -17,7 +17,7 @@ static void wait_before_submit(int cuda_dev) {
     if (cuda_dev < 0) return;
     uint32_t us = hami_core_vk_submit_delay_us(cuda_dev);
     if (us == 0) return;
-    struct timespec ts = {.tv_sec = us / 1000000, .tv_nsec = (long)(us % 1000000) * 1000};
+    struct timespec ts = {.tv_sec = us / 1000000, .tv_nsec = us % 1000000 * 1000};
     while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
     }
 }
