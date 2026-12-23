@@ -69,6 +69,21 @@ void graph_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)
 void module_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; }
 void module_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)reset; }
 void module_context_destroyed(CUcontext ctx, cuuint64_t id) { (void)ctx; (void)id; }
+void module_context_created(CUcontext ctx, CUdevice dev) { (void)ctx; (void)dev; }
+/* Eager library placement in new contexts is the allocator's (not linked). */
+int module_context_reserve(CUdevice dev, void **records) {
+    (void)dev;
+    *records = NULL;
+    return 1;
+}
+void module_context_unreserve(void *records) { (void)records; }
+/* No eager loading here, so contexts never wait for module loads. */
+int module_eager_loading(void) { return 0; }
+void module_load_lock(void) {}
+void module_load_unlock(void) {}
+void module_context_placed(CUcontext ctx, cuuint64_t id, CUdevice dev, void *records) {
+    (void)ctx; (void)id; (void)dev; (void)records;
+}
 void module_teardown_begin(void) {}
 void module_teardown_end(void) {}
 void array_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; }

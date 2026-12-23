@@ -1003,6 +1003,42 @@ static int kernel_charged(CUstream stream) {
     return graph_capture_info(stream, &cap, &id, &graph) != CUDA_SUCCESS || cap == CU_STREAM_CAPTURE_STATUS_NONE;
 }
 
+/* A CUDA 12+ runtime launches a library kernel by passing its CUkernel as the
+ * CUfunction, and with lazy loading the first such launch in a context is
+ * where the driver places the kernel's library (see module_kernel_first_use). */
+typedef struct {
+    CUfunction f;
+    unsigned int gx, gy, gz, bx, by, bz, shared;
+    CUstream stream;
+    void **params;
+    void **extra;
+} launch_kernel_args_t;
+
+static CUresult launch_kernel_native(void *arg) {
+    launch_kernel_args_t *a = (launch_kernel_args_t *)arg;
+    return CUDA_OVERRIDE_CALL(cuda_library_entry, cuLaunchKernel, a->f, a->gx, a->gy, a->gz,
+                              a->bx, a->by, a->bz, a->shared, a->stream, a->params, a->extra);
+}
+
+static CUresult launch_cooperative_native(void *arg) {
+    launch_kernel_args_t *a = (launch_kernel_args_t *)arg;
+    return CUDA_OVERRIDE_CALL(cuda_library_entry, cuLaunchCooperativeKernel, a->f, a->gx, a->gy,
+                              a->gz, a->bx, a->by, a->bz, a->shared, a->stream, a->params);
+}
+
+typedef struct {
+    const CUlaunchConfig *config;
+    CUfunction f;
+    void **params;
+    void **extra;
+} launch_kernel_ex_args_t;
+
+static CUresult launch_kernel_ex_native(void *arg) {
+    launch_kernel_ex_args_t *a = (launch_kernel_ex_args_t *)arg;
+    return CUDA_OVERRIDE_CALL(cuda_library_entry, cuLaunchKernelEx, a->config, a->f, a->params,
+                              a->extra);
+}
+
 CUresult cuLaunchKernel ( CUfunction f, unsigned int  gridDimX, unsigned int  gridDimY, unsigned int  gridDimZ, unsigned int  blockDimX, unsigned int  blockDimY, unsigned int  blockDimZ, unsigned int  sharedMemBytes, CUstream hStream, void** kernelParams, void** extra ){
     ENSURE_RUNNING();
     pre_launch_kernel();
@@ -1010,8 +1046,9 @@ CUresult cuLaunchKernel ( CUfunction f, unsigned int  gridDimX, unsigned int  gr
         rate_limiter((int64_t)gridDimX * gridDimY * gridDimZ,
                    (int64_t)blockDimX * blockDimY * blockDimZ, hStream);
     }
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuLaunchKernel,f,gridDimX,gridDimY,gridDimZ,blockDimX,blockDimY,blockDimZ,sharedMemBytes,hStream,kernelParams,extra);
-    return res;
+    launch_kernel_args_t args = {f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
+                                 blockDimZ, sharedMemBytes, hStream, kernelParams, extra};
+    return module_kernel_first_use(f, hStream, launch_kernel_native, &args);
 }
 
 CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **kernelParams, void **extra) {
@@ -1027,8 +1064,8 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **ker
         rate_limiter((int64_t)config->gridDimX * config->gridDimY * config->gridDimZ,
                    (int64_t)config->blockDimX * config->blockDimY * config->blockDimZ, config->hStream);
     }
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuLaunchKernelEx,config,f,kernelParams,extra);
-    return res;
+    launch_kernel_ex_args_t args = {config, f, kernelParams, extra};
+    return module_kernel_first_use(f, config->hStream, launch_kernel_ex_native, &args);
 }
 
 CUresult cuLaunchCooperativeKernel ( CUfunction f, unsigned int  gridDimX, unsigned int  gridDimY, unsigned int  gridDimZ, unsigned int  blockDimX, unsigned int  blockDimY, unsigned int  blockDimZ, unsigned int  sharedMemBytes, CUstream hStream, void** kernelParams ){
@@ -1038,8 +1075,9 @@ CUresult cuLaunchCooperativeKernel ( CUfunction f, unsigned int  gridDimX, unsig
         rate_limiter((int64_t)gridDimX * gridDimY * gridDimZ,
                    (int64_t)blockDimX * blockDimY * blockDimZ, hStream);
     }
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuLaunchCooperativeKernel,f,gridDimX,gridDimY,gridDimZ,blockDimX,blockDimY,blockDimZ,sharedMemBytes,hStream,kernelParams);
-    return res;
+    launch_kernel_args_t args = {f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
+                                 blockDimZ, sharedMemBytes, hStream, kernelParams, NULL};
+    return module_kernel_first_use(f, hStream, launch_cooperative_native, &args);
 }
 
 CUresult cuMemoryFree(CUdeviceptr dptr) {
@@ -1051,7 +1089,9 @@ CUresult cuMemAddressReserve(CUdeviceptr* ptr, size_t size,
     size_t alignment, CUdeviceptr addr, unsigned long long flags ) {
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,
         cuMemAddressReserve, ptr, size, alignment, addr, flags);
-    LOG_INFO("cuMemAddressReserve:%lx %llx", size, *ptr);
+    if (res == CUDA_SUCCESS && ptr != NULL) {
+        LOG_INFO("cuMemAddressReserve:%lx %llx", size, *ptr);
+    }
     return res;
 }
 

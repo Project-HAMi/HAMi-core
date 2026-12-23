@@ -229,10 +229,12 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             target_sources(${TEST_TARGET_NAME} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/stream.c)
         endif()
-    elseif (TEST_TARGET_NAME STREQUAL "test_device_total_mem"
+    elseif (TEST_TARGET_NAME STREQUAL "test_device_get_count_error"
+            OR TEST_TARGET_NAME STREQUAL "test_device_total_mem"
             OR TEST_TARGET_NAME STREQUAL "test_primary_context_charge"
             OR TEST_TARGET_NAME STREQUAL "test_created_context_charge")
-        if (TEST_TARGET_NAME STREQUAL "test_device_total_mem")
+        if (TEST_TARGET_NAME STREQUAL "test_device_get_count_error"
+                OR TEST_TARGET_NAME STREQUAL "test_device_total_mem")
             set(HOOK_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/device.c)
         else()
             set(HOOK_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/context.c)
@@ -259,7 +261,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             -ffunction-sections -fdata-sections)
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections")
-    elseif (TEST_TARGET_NAME STREQUAL "test_memory_index_map")
+    elseif (TEST_TARGET_NAME STREQUAL "test_memory_index_map"
+            OR TEST_TARGET_NAME STREQUAL "test_memory_limit_refusals")
         # Links the production oom_check and shared region, stubs the driver
         # bits it needs, so it needs no driver and no GPU.
         add_executable(${TEST_TARGET_NAME}
@@ -268,7 +271,9 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_memory_limit.c
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
         target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
-            _GNU_SOURCE)
+            _GNU_SOURCE
+            # A file nothing creates, so no override can move the cache path.
+            ENV_OVERRIDE_FILE=\"${CMAKE_CURRENT_BINARY_DIR}/override_env.absent\")
         target_compile_options(${TEST_TARGET_NAME} PRIVATE
             -ffunction-sections -fdata-sections)
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
@@ -302,11 +307,14 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_memory_limit.c
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
         target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
-            _GNU_SOURCE)
+            _GNU_SOURCE
+            # A file nothing creates, so no override can move the cache path.
+            ENV_OVERRIDE_FILE=\"${CMAKE_CURRENT_BINARY_DIR}/override_env.absent\")
         target_compile_options(${TEST_TARGET_NAME} PRIVATE
             -ffunction-sections -fdata-sections)
+        # --wrap=malloc,calloc lets the test fail any allocation of the code under test.
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
-            LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections")
+            LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections,--wrap=malloc,--wrap=calloc")
     elseif (TEST_TARGET_NAME STREQUAL "test_sm_limiter_step"
             OR TEST_TARGET_NAME STREQUAL "test_utilization_watcher_interval")
         # Includes the watcher source to reach its static helpers and stubs
@@ -469,6 +477,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_mem_alloc_pitch"
             OR TEST_TARGET_NAME STREQUAL "test_host_alloc_over_limit"
             OR TEST_TARGET_NAME STREQUAL "test_async_alloc_cleanup"
+            OR TEST_TARGET_NAME STREQUAL "test_device_get_count_error"
             OR TEST_TARGET_NAME STREQUAL "test_device_total_mem"
             OR TEST_TARGET_NAME STREQUAL "test_primary_context_charge"
             OR TEST_TARGET_NAME STREQUAL "test_created_context_charge"
@@ -482,6 +491,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_utilization_watcher_interval")
         target_link_libraries(${TEST_TARGET_NAME} -lpthread)
     elseif (TEST_TARGET_NAME STREQUAL "test_memory_index_map"
+            OR TEST_TARGET_NAME STREQUAL "test_memory_limit_refusals"
             OR TEST_TARGET_NAME STREQUAL "test_meminfo_null_out"
             OR TEST_TARGET_NAME STREQUAL "test_module_accounting"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_mapping"
@@ -556,6 +566,11 @@ set_tests_properties(shrreg_debug PROPERTIES TIMEOUT 20)
 add_test(NAME memory_index_map
     COMMAND test_memory_index_map)
 set_tests_properties(memory_index_map PROPERTIES TIMEOUT 20)
+
+# Refusals are counted once per refused call, per device (issue #477).
+add_test(NAME memory_limit_refusals
+    COMMAND test_memory_limit_refusals)
+set_tests_properties(memory_limit_refusals PROPERTIES TIMEOUT 20)
 
 # A refused limit is no limit, so the parser has to accept the usual spellings.
 add_test(NAME limit_env_parsing
@@ -782,6 +797,7 @@ set_tests_properties(hostpid_race PROPERTIES
 add_custom_target(python_test ALL
     COMMAND cp -r ${CMAKE_CURRENT_SOURCE_DIR}/python ${CMAKE_CURRENT_BINARY_DIR})
 
+add_test(NAME device_get_count_error COMMAND test_device_get_count_error)
 add_test(NAME device_total_mem COMMAND test_device_total_mem)
 add_test(NAME primary_context_charge COMMAND test_primary_context_charge)
 add_test(NAME created_context_charge COMMAND test_created_context_charge)
@@ -823,7 +839,8 @@ add_test(NAME cuda_ptsz_wrappers COMMAND test_cuda_ptsz_wrappers)
 set_tests_properties(cuda_ptsz_wrappers PROPERTIES TIMEOUT 10)
 
 add_test(NAME cuda_null_args COMMAND test_cuda_null_args)
-set_tests_properties(cuda_null_args PROPERTIES TIMEOUT 10)
+set_tests_properties(cuda_null_args PROPERTIES TIMEOUT 10
+    FAIL_REGULAR_EXPRESSION "cuMemAddressReserve:1000 12345678")
 
 add_test(NAME mem_create_device COMMAND test_mem_create_device)
 set_tests_properties(mem_create_device PROPERTIES TIMEOUT 10)

@@ -60,7 +60,7 @@ void SHRREG_SEQUENCE_POINT_CALLBACK(int sequence);
 #define FACTOR 32
 
 #define MAJOR_VERSION 1
-#define MINOR_VERSION 2
+#define MINOR_VERSION 3
 
 typedef struct {
     _Atomic uint64_t context_size;
@@ -109,6 +109,10 @@ typedef struct {
     int priority;
     _Atomic uint64_t last_kernel_time;
     sem_t sem_postinit;  // Retained for shared-region layout compatibility
+    /* Libraries before 1.3 write one byte here when they attach. */
+    uint64_t reserved_tail;
+    /* Allocations refused by the memory limit, NVML indexed. Since 1.3. */
+    _Atomic uint64_t limit_refusals[CUDA_DEVICE_MAX_COUNT];
 } shared_region_t;
 
 typedef struct {
@@ -185,4 +189,5 @@ int shared_region_device_count(void);
 int nvml_index_for_device_uuid(const uint8_t raw_uuid[16]);
 
 int clear_proc_slot_nolock(int);
+void count_memory_refusal(int cudadev);
 #endif  // __MULTIPROCESS_MEMORY_LIMIT_H__

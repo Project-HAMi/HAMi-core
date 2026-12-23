@@ -5,6 +5,14 @@
 
 #include "test/graph_accounting_fixture.h"
 
+/* memory.c routes launches through event.c's first-use accounting (#442). */
+CUresult module_kernel_first_use(const void *kernel, CUstream stream,
+                                 CUresult (*call)(void *), void *arg) {
+    (void)kernel;
+    (void)stream;
+    return call(arg);
+}
+
 /** Add a kernel node with the given launch size to a simulated graph. */
 static void add_kernel(CUgraph graph, unsigned int grid, unsigned int block) {
     graph_nodes[++serial].graph = graph;

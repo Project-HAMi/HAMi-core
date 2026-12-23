@@ -156,6 +156,8 @@ unsigned int cuda_to_nvml_map(unsigned int dev) {
     return dev;
 }
 
+void count_memory_refusal(int cudadev) { (void)cudadev; }
+
 uint64_t get_current_device_memory_limit(const int dev) {
     if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
         fprintf(stderr, "FAIL get_current_device_memory_limit: OOB dev=%d\n", dev);

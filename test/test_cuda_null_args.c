@@ -1,10 +1,10 @@
 /*
  * Copyright 2026 Project-HAMi Authors.
  *
- * GPU-free regression test for NULL pointer handling in cuLaunchKernelEx()
- * and cuMemCreate().
+ * GPU-free regression test for NULL pointer handling in cuLaunchKernelEx(),
+ * cuMemCreate() and cuMemAddressReserve().
  *
- * Both hooks must forward NULL config/prop/handle calls directly to the
+ * These hooks must forward calls with NULL arguments directly to the
  * underlying CUDA driver without dereferencing those pointers or invoking
  * accounting/rate-limiting paths, while leaving normal non-NULL calls intact.
  */
@@ -18,6 +18,15 @@
 #include "multiprocess/multiprocess_memory_limit.h"
 
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
+
+/* memory.c routes launches through event.c's first-use accounting (#442). */
+CUresult module_kernel_first_use(const void *kernel, CUstream stream,
+                                 CUresult (*call)(void *), void *arg) {
+    (void)kernel;
+    (void)stream;
+    return call(arg);
+}
+
 int pidfound = 1;
 
 static int failures;
@@ -136,6 +145,19 @@ static CUresult stub_cuMemCreate(CUmemGenericAllocationHandle *handle,
         *handle = 0x1234ULL;
     }
     return g_mem_create_driver_result;
+}
+
+static CUresult stub_cuMemAddressReserve(CUdeviceptr *ptr, size_t size,
+                                         size_t alignment, CUdeviceptr addr,
+                                         cuuint64_t flags) {
+    (void)size;
+    (void)addr;
+    (void)flags;
+    if (ptr == NULL || alignment == 3) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    *ptr = 0x400000;
+    return CUDA_SUCCESS;
 }
 
 static void check_eq(const char *what, int64_t got, int64_t want) {
@@ -260,7 +282,19 @@ int main(void) {
     check_eq("cuMemCreate(valid) add_chunk calls", g_add_chunk_calls, 1);
     check_eq("cuMemCreate(valid) vmm_created calls", g_vmm_created_calls, 1);
 
-    /* 8. A missing cuMemAdvise_v2 or cuMemPrefetchAsync_v2 entry reports
+    /* 8. INFO logging must only read the output of a successful reservation. */
+    g_log_level = 3;
+    cuda_library_entry[OVERRIDE_cuMemAddressReserve].fn_ptr = stub_cuMemAddressReserve;
+    CUdeviceptr address = 0x12345678;  /* CTest rejects this stale value in the log. */
+    res = cuMemAddressReserve(&address, 4096, 3, 0, 0);
+    check_eq("cuMemAddressReserve(invalid alignment)", res, CUDA_ERROR_INVALID_VALUE);
+    res = cuMemAddressReserve(NULL, 4096, 0, 0, 0);
+    check_eq("cuMemAddressReserve(NULL)", res, CUDA_ERROR_INVALID_VALUE);
+    res = cuMemAddressReserve(&address, 4096, 0, 0, 0);
+    check_eq("cuMemAddressReserve(valid)", res, CUDA_SUCCESS);
+    check_eq("cuMemAddressReserve(valid) address", address, 0x400000);
+
+    /* 9. A missing cuMemAdvise_v2 or cuMemPrefetchAsync_v2 entry reports
      * NOT_SUPPORTED instead of calling a NULL pointer. */
     CUmemLocation location = {0};
     res = cuMemAdvise_v2(0x1000, 4096, CU_MEM_ADVISE_SET_READ_MOSTLY, location);

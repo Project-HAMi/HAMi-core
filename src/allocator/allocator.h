@@ -230,7 +230,51 @@ void module_load_lock(void);
 void module_load_unlock(void);
 CUresult module_admit_loaded(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
                              CUdevice dev, size_t size);
+/* A record for module_charge_resident, reserved before the driver places
+ * anything so the charge can always be refunded. */
+void *module_record_reserve(void);
+void module_record_discard(void *record);
+/* Charge memory the driver has already placed, even past the limit.
+ * Consumes record. */
+void module_charge_resident(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
+                            CUdevice dev, size_t size, void *record);
+/* Admit an eager library load, which the driver places in every context of
+ * the device: the charge is split among them (src/allocator/allocator.c). */
+CUresult module_admit_library_load(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
+                                   CUdevice dev, size_t size);
+CUresult module_charge_library_resident(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
+                                        CUdevice dev, size_t size);
 void module_release_unloaded(CUmodule handle);
+/* A placement whose post-call sample failed, charged by the next sample on
+ * its device; resolve returns what it charged (src/allocator/allocator.c). */
+void module_pending_set(CUdevice dev, CUmodule handle, const void *kernel, CUcontext ctx,
+                        cuuint64_t ctx_id, int every_context, int64_t before, void *record);
+size_t module_pending_resolve(CUdevice dev, int64_t now);
+/* Whether the driver loads modules eagerly (src/cuda/event.c). */
+int module_eager_loading(void);
+typedef struct {
+    CUdevice dev;
+    CUcontext ctx;
+    cuuint64_t id;
+} module_live_ctx_t;
+size_t module_live_contexts(CUdevice skip, module_live_ctx_t *out, size_t max);
+/* Eager libraries are placed in contexts created after them too. */
+int module_context_reserve(CUdevice dev, void **records);
+void module_context_unreserve(void *records);
+void module_context_placed(CUcontext ctx, cuuint64_t id, CUdevice dev, void *records);
+/* CUlibrary kernels: first use per context is when lazy loading places them. */
+int module_kernel_register(const void *kernel, const void *library);
+int module_kernels_tracked(void);
+uint64_t module_kernel_generation(void);
+int module_kernel_unused(const void *kernel, CUcontext ctx, const void **library);
+void module_kernel_mark_used(const void *kernel, CUcontext ctx);
+void module_kernel_mark_pending(const void *kernel, CUcontext ctx);
+void module_library_unloaded(const void *library);
+/* Runs call; if it is the first use of a library kernel in the current
+ * context, charges what the driver places for it (src/cuda/event.c). */
+CUresult module_kernel_first_use(const void *kernel, CUstream stream,
+                                 CUresult (*call)(void *), void *arg);
+void module_context_created(CUcontext ctx, CUdevice dev);
 /* Charge (delta > 0) or refund (delta < 0) device memory that a context
  * limit holds; context teardown refunds what is left. force charges even
  * over quota, for memory the driver already holds and cannot give back. */

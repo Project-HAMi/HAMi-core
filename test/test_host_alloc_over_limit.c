@@ -57,6 +57,8 @@ int clear_proc_slot_nolock(int force) {
     return 0;
 }
 
+void count_memory_refusal(int cudadev) { (void)cudadev; }
+
 unsigned int cuda_to_nvml_map(unsigned int dev) {
     if (dev >= CUDA_DEVICE_MAX_COUNT) {
         return CUDA_DEVICE_MAX_COUNT;

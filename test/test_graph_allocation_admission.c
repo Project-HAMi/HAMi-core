@@ -31,6 +31,7 @@ static allocated_list async_list;
 static CUcontext current_context = (CUcontext)1, saved_context;
 static CUresult context_device_result;
 static CUdevice accounting_device;
+static int refusals;
 
 void *__real_calloc(size_t count, size_t size);
 
@@ -51,6 +52,7 @@ unsigned int cuda_to_nvml_map(unsigned int dev) { return dev; }
 uint64_t get_current_device_memory_limit(const int dev) { REQUIRE(dev == accounting_device); return 1024 * MIB; }
 size_t get_gpu_memory_usage(const int dev) { REQUIRE(dev == accounting_device); return used; }
 int clear_proc_slot_nolock(int force) { (void)force; return 0; }
+void count_memory_refusal(int dev) { REQUIRE(dev == accounting_device); refusals++; }
 CUresult cuCtxGetDevice(CUdevice *dev) {
     if (current_context == NULL) return CUDA_ERROR_INVALID_CONTEXT;
     if (context_device_result != CUDA_SUCCESS) return context_device_result;
@@ -307,13 +309,15 @@ static void check_admission(int kind) {
     if (kind == 1 || kind == 2)
         REQUIRE(cuStreamBeginCapture_v2((CUstream)3, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
     CUdeviceptr ptr = 99;
-    native_calls = nodes = undo_calls = 0;
+    native_calls = nodes = undo_calls = refusals = 0;
     REQUIRE(allocate(kind, 900 * MIB, &ptr) == CUDA_ERROR_OUT_OF_MEMORY);
     REQUIRE(ptr == 99 && native_calls == 0 && nodes == 0 && used == 256 * MIB);
+    REQUIRE(refusals == 1);
 
     fail_calloc = 1;
     REQUIRE(allocate(kind, 400 * MIB, &ptr) == CUDA_ERROR_OUT_OF_MEMORY);
     REQUIRE(native_calls == 0 && nodes == 0 && undo_calls == 0 && used == 256 * MIB);
+    REQUIRE(refusals == 1);
 
     native_result = CUDA_ERROR_INVALID_VALUE;
     REQUIRE(allocate(kind, 400 * MIB, &ptr) == native_result);
@@ -322,7 +326,7 @@ static void check_admission(int kind) {
 
     compete = 1;
     REQUIRE(allocate(kind, 500 * MIB, &ptr) == CUDA_SUCCESS);
-    REQUIRE(competing_result == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(competing_result == CUDA_ERROR_OUT_OF_MEMORY && refusals == 2);
     REQUIRE(nodes == 1 && used == 756 * MIB);
     compete = 0;
     if (kind >= 3) {
