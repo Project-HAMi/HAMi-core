@@ -40,6 +40,11 @@ static struct timespec watcher_interval;
  * path and the Vulkan layer may both ask for it. */
 static int watcher_started = 0;
 
+/* No watcher runs after a failed start; let a later caller try again. */
+static void watcher_start_failed(void) {
+  __atomic_store_n(&watcher_started, 0, __ATOMIC_RELEASE);
+}
+
 /* Vulkan submits carry no grid size to charge, so the layer instead waits
  * before each vkQueueSubmit. The watcher raises this per-device wait while
  * the pod is above its SM limit and lowers it while below, with the same
@@ -359,6 +364,7 @@ void* utilization_watcher() {
     if (nvmlDeviceGetCount(&device_count) != NVML_SUCCESS) {
         cached_util_switch = 0;
         LOG_WARN("Cannot query devices in utilization watcher, disabling throttling");
+        watcher_start_failed();
         return NULL;
     }
 
@@ -429,7 +435,7 @@ void init_utilization_watcher() {
     }
     if (nvmlDeviceGetCount(&device_count) != NVML_SUCCESS) {
         LOG_WARN("nvmlDeviceGetCount failed");
-        __atomic_store_n(&watcher_started, 0, __ATOMIC_RELEASE);
+        watcher_start_failed();
         return;
     }
 
@@ -437,12 +443,14 @@ void init_utilization_watcher() {
 
     // Initialize cached_sm_limit for each device
     int has_limit = 0;
+    int unsized = 0;
     for (unsigned int dev = 0; dev < device_count && dev < CUDA_DEVICE_MAX_COUNT; dev++) {
         cached_sm_limit[dev] = get_current_device_sm_limit(dev);
         /* A device that setspec could not size cannot repay a token debit. */
         if (cached_sm_limit[dev] > 0 && cached_sm_limit[dev] < 100 && g_total_cuda_cores[dev] == 0) {
             LOG_WARN("device %u: no token capacity, disabling throttling", dev);
             cached_sm_limit[dev] = 0;
+            unsized = 1;
         }
         LOG_INFO("device %d: core utilization limit = %d", dev, cached_sm_limit[dev]);
         if (cached_sm_limit[dev] > 0 && cached_sm_limit[dev] <= 100) {
@@ -464,6 +472,9 @@ void init_utilization_watcher() {
         if (err != 0) {
             cached_util_switch = 0;
             LOG_WARN("Cannot start utilization watcher (%d), disabling throttling", err);
+            watcher_start_failed();
         }
+    } else if (unsized) {
+        watcher_start_failed();
     }
 }

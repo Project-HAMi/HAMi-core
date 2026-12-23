@@ -80,6 +80,8 @@ int main(void) {
     init_utilization_watcher();
     check(cached_sm_limit[0] == 0, "no throttling when device capacity is unavailable");
     attribute_result = CUDA_SUCCESS;
+    init_utilization_watcher();
+    check(cached_sm_limit[0] == 50, "a start that could not size the device is tried again");
     watcher_started = 0;
     init_utilization_watcher();
     check(cached_util_switch == 1, "enforcement enabled before the first poll");
@@ -92,6 +94,12 @@ int main(void) {
     watcher_started = 0;
     init_utilization_watcher();
     check(cached_util_switch == 0, "failed watcher startup cannot block launches on missing refills");
+    thread_result = 0;
+    init_utilization_watcher();
+    check(cached_util_switch == 1, "a later caller starts the watcher after a failed start");
+    thread_result = EAGAIN;
+    init_utilization_watcher();
+    check(cached_util_switch == 1, "a running watcher is not started twice");
 
     printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
