@@ -373,7 +373,9 @@ void load_cuda_libraries() {
                 /* Older spellings of these take other arguments; leave the slot empty instead. */
                 if (i == OVERRIDE_cuStreamGetCtx_v2 ||
                     i == OVERRIDE_cuGraphAddNode_v2 || i == OVERRIDE_cuGraphAddNode_v3 ||
-                    i == OVERRIDE_cuGraphExecUpdate_v2 || i == OVERRIDE_cuGraphExecKernelNodeSetParams_v2)
+                    i == OVERRIDE_cuGraphExecUpdate_v2 || i == OVERRIDE_cuGraphExecKernelNodeSetParams_v2 ||
+                    i == OVERRIDE_cuCtxCreate_v3 || i == OVERRIDE_cuCtxCreate_v4 ||
+                    i == OVERRIDE_cuMemAdvise_v2 || i == OVERRIDE_cuMemPrefetchAsync_v2)
                     continue;
                 snprintf(tmpfunc, sizeof(tmpfunc), "%s", cuda_library_entry[i].name);
                 while (prior_function(tmpfunc)) {

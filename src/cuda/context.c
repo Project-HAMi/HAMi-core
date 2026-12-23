@@ -577,6 +577,7 @@ CUresult cuCtxCreate_v2 ( CUcontext* pctx, unsigned int  flags, CUdevice dev ){
 
 /** Create a context with affinity parameters while guarding legacy handle reuse. */
 CUresult cuCtxCreate_v3 ( CUcontext* pctx, CUexecAffinityParam* paramsArray, int  numParams, unsigned int  flags, CUdevice dev ){
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxCreate_v3) == NULL) return CUDA_ERROR_NOT_SUPPORTED;
     ensure_hostpid();
     created_context_t *entry = malloc(sizeof(*entry));
     /* Without a record its charge could never be refunded. */
@@ -782,6 +783,7 @@ CUresult cuGreenCtxDestroy(CUgreenCtx green) {
 
 /** Create a context with creation parameters while guarding legacy handle reuse. */
 CUresult cuCtxCreate_v4(CUcontext* pctx, CUctxCreateParams* ctxCreateParams, unsigned int flags, CUdevice dev) {
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxCreate_v4) == NULL) return CUDA_ERROR_NOT_SUPPORTED;
     ensure_hostpid();
     created_context_t *entry = malloc(sizeof(*entry));
     /* Without a record its charge could never be refunded. */

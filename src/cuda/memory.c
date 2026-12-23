@@ -907,6 +907,7 @@ CUresult cuMemAdvise( CUdeviceptr devPtr, size_t count, CUmem_advise advice, CUd
    On CUDA 12 and below, both symbols exist separately and this is the explicit v2 wrapper. */
 CUresult cuMemAdvise_v2(CUdeviceptr devPtr, size_t count, CUmem_advise advice, CUmemLocation location) {
     LOG_DEBUG("cuMemAdvise_v2 devPtr=%llx count=%lx", devPtr, count);
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemAdvise_v2) == NULL) return CUDA_ERROR_NOT_SUPPORTED;
     ENSURE_RUNNING();
     return CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemAdvise_v2, devPtr, count, advice, location);
 }
@@ -1517,6 +1518,7 @@ CUresult cuMemPrefetchAsync(CUdeviceptr devPtr, size_t count, CUdevice dstDevice
 CUresult cuMemPrefetchAsync_v2(CUdeviceptr devPtr, size_t count, CUmemLocation location, unsigned int flags,
                                CUstream hStream) {
     LOG_DEBUG("cuMemPrefetchAsync_v2");
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemPrefetchAsync_v2) == NULL) return CUDA_ERROR_NOT_SUPPORTED;
     return CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPrefetchAsync_v2, devPtr, count, location, flags, hStream);
 }
 

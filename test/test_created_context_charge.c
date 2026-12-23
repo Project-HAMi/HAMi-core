@@ -476,6 +476,14 @@ int main(void) {
     EXPECT(cuCtxDestroy_v2(created_during_destroy) == CUDA_SUCCESS);
     EXPECT(charged_dev[0] == 0 && charged_dev[1] == 0);
 
+    /* a driver without cuCtxCreate_v3 or _v4 reports NOT_SUPPORTED and
+     * charges nothing */
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxCreate_v3)].fn_ptr = NULL;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxCreate_v4)].fn_ptr = NULL;
+    EXPECT(cuCtxCreate_v3(&d, NULL, 0, 0, 0) == CUDA_ERROR_NOT_SUPPORTED);
+    EXPECT(cuCtxCreate_v4(&d, NULL, 0, 0) == CUDA_ERROR_NOT_SUPPORTED);
+    EXPECT(charged_dev[0] == 0 && charged_dev[1] == 0);
+
     if (failures) return 1;
     puts("created context charge tests passed");
     return 0;
