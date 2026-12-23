@@ -1168,6 +1168,11 @@ void childReinitPostInit() {
     __atomic_store_n(&cuinit_succeeded, 0, __ATOMIC_RELAXED);
 }
 
+int cuda_driver_loaded(void) {
+    pthread_once(&pre_cuinit_flag, (void (*)(void))preInit);
+    return CUDA_FIND_ENTRY(cuda_library_entry, cuInit) != NULL;
+}
+
 void ensure_post_init() {
     pthread_once(&post_cuinit_flag, (void(*) (void))postInit);
 }

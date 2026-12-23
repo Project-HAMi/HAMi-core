@@ -59,7 +59,11 @@ HAMI_EXPORT int hami_core_init(void) {
      * handler so a cancellation does not leave g_core_lock held forever. */
     pthread_mutex_lock(&g_core_lock);
     pthread_cleanup_push((void (*)(void *))pthread_mutex_unlock, &g_core_lock);
-    if (g_core_ready == CORE_PENDING) {
+    /* Without libcuda.so.1 there is no CUDA device, and the driver is not
+     * loaded again later. */
+    if (g_core_ready == CORE_PENDING && !cuda_driver_loaded()) {
+        __atomic_store_n(&g_core_ready, CORE_NO_DEVICE, __ATOMIC_RELEASE);
+    } else if (g_core_ready == CORE_PENDING) {
         CUresult res = cuInit(0);
         if (res == CUDA_SUCCESS) {
             __atomic_store_n(&g_core_ready, CORE_READY, __ATOMIC_RELEASE);

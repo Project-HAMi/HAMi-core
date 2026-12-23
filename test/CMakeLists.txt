@@ -72,7 +72,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_init"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_concurrency"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_mapping"
-            OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry")
+            OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry"
+            OR TEST_TARGET_NAME STREQUAL "test_core_nocuda")
         # Focused regression tests built against the production sources they
         # exercise; section GC drops unrelated GPU-facing production functions.
         # PID lookup lives in utils.c, init routing in libvgpu.c, and the
@@ -113,6 +114,12 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
             target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
                 HOSTPID_FALLBACK_LOCK_TESTING)
+        elseif (TEST_TARGET_NAME STREQUAL "test_core_nocuda")
+            add_executable(${TEST_TARGET_NAME}
+                ${TEST_SCRIPT}
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/hami_core_export.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_memory_limit.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
         elseif (TEST_TARGET_NAME STREQUAL "test_hostpid_broker_init")
             add_executable(${TEST_TARGET_NAME}
                 ${TEST_SCRIPT}
@@ -499,7 +506,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_module_accounting"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_mapping"
             OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry"
-            OR TEST_TARGET_NAME STREQUAL "test_driver_admission_cancel")
+            OR TEST_TARGET_NAME STREQUAL "test_driver_admission_cancel"
+            OR TEST_TARGET_NAME STREQUAL "test_core_nocuda")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -lpthread -ldl)
     elseif (TEST_TARGET_NAME STREQUAL "test_cuda_version_map"
             OR TEST_TARGET_NAME STREQUAL "test_library_loader_null")
@@ -720,6 +728,11 @@ set_tests_properties(nvml_map_restore_retry nvml_map_restore_populated
     PROPERTIES TIMEOUT 10
     ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:nvml_retry_fixture>")
 
+# Without libcuda.so.1 (a graphics-only container) HAMi-core reports no CUDA
+# device and never calls the CUDA driver.
+add_test(NAME core_nocuda COMMAND test_core_nocuda)
+set_tests_properties(core_nocuda PROPERTIES TIMEOUT 10)
+
 add_test(NAME hostpid_broker
     COMMAND test_hostpid_broker)
 set_tests_properties(hostpid_broker PROPERTIES TIMEOUT 20)
@@ -753,6 +766,9 @@ add_test(NAME rate_limiter_recent_kernel
     COMMAND test_rate_limiter_recent_kernel)
 set_tests_properties(rate_limiter_recent_kernel PROPERTIES TIMEOUT 20)
 if (TARGET vgpu)
+    add_test(NAME vgpu_needed
+        COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vgpu_needed.sh $<TARGET_FILE:vgpu>)
+    set_tests_properties(vgpu_needed PROPERTIES TIMEOUT 10)
     add_test(NAME dlsym_rtld_next_preloaded
         COMMAND test_dlsym_rtld_next)
     add_test(NAME dlsym_hook_exports COMMAND test_dlsym_rtld_next hooks)
