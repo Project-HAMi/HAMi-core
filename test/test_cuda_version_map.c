@@ -117,6 +117,21 @@ static int check_symbol_status(void) {
         printf("FAIL symbolStatus: left unwritten on the hooked path\n");
         return 1;
     }
+    /* cuMemCreate did not exist in CUDA 10.0. The driver returns success
+     * with a NULL pointer, even when the optional status is omitted. */
+    g_present[0] = "cuMemCreate";
+    lookup_pointer = NULL;
+    lookup_status = CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT;
+    res = cuGetProcAddress_v2("cuMemCreate", &pfn, 10000, 0, &status);
+    void *direct = pfn;
+    CUresult indirect = _cuGetProcAddress_v2("cuMemCreate", &pfn, 10000, 0, NULL);
+    lookup_pointer = (void *)"native";
+    lookup_status = CU_GET_PROC_ADDRESS_SUCCESS;
+    if (res != CUDA_SUCCESS || indirect != CUDA_SUCCESS || direct || pfn ||
+        status != CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT) {
+        printf("FAIL unavailable cuMemCreate: direct=%p indirect=%p\n", direct, pfn);
+        return 1;
+    }
     printf("ok   symbolStatus: written on the hooked path\n");
     return 0;
 }
