@@ -11,10 +11,11 @@
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
 #include "allocator/allocator.h"
+#include "multiprocess/multiprocess_memory_limit.h"
 
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
 size_t context_size = 4096;
-int ctx_activate[16];
+int ctx_activate[CUDA_DEVICE_MAX_COUNT];
 static long charged;
 static long charged_dev[2];
 static int failures;

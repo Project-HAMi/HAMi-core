@@ -11,10 +11,11 @@
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
 #include "allocator/allocator.h"
+#include "multiprocess/multiprocess_memory_limit.h"
 
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
 size_t context_size = 4096;
-int ctx_activate[16];
+int ctx_activate[CUDA_DEVICE_MAX_COUNT];
 static long charged;
 static int references;
 static CUresult release_result = CUDA_SUCCESS;
@@ -303,6 +304,14 @@ int main(void) {
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxRetain)].fn_ptr = driver_retain;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxRelease_v2)].fn_ptr = driver_release;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxGetState)].fn_ptr = driver_get_state;
+
+    /* The driver may support more devices than HAMi tracks. Run with
+     * -fsanitize=bounds to catch even a zero-valued out-of-range access. */
+    CUcontext untracked;
+    EXPECT(cuDevicePrimaryCtxRetain(&untracked, CUDA_DEVICE_MAX_COUNT) == CUDA_SUCCESS);
+    EXPECT(references == 1 && charged == 0);
+    EXPECT(cuDevicePrimaryCtxRelease_v2(CUDA_DEVICE_MAX_COUNT) == CUDA_SUCCESS);
+    EXPECT(references == 0 && charged == 0);
 
     retain();
     retain();
