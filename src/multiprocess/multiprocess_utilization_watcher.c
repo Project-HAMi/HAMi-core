@@ -50,6 +50,24 @@ static void watcher_start_failed(void) {
 static volatile uint32_t g_vk_submit_delay_us[CUDA_DEVICE_MAX_COUNT] = {0};
 static volatile int g_vk_active[CUDA_DEVICE_MAX_COUNT] = {0};
 
+/* Asked to find the host PID again while it is unknown (the Vulkan layer). */
+static void (*g_hostpid_retry)(void);
+
+void watcher_set_hostpid_retry(void (*retry)(void)) {
+  __atomic_store_n(&g_hostpid_retry, retry, __ATOMIC_RELEASE);
+}
+
+/* At most once a second: a retry may ask the broker, which can take 500 ms. */
+static void retry_host_pid(void) {
+  static struct timespec last;
+  struct timespec now;
+  void (*retry)(void) = __atomic_load_n(&g_hostpid_retry, __ATOMIC_ACQUIRE);
+  if (!retry || clock_gettime(CLOCK_MONOTONIC, &now) != 0) return;
+  if (last.tv_sec != 0 && now.tv_sec - last.tv_sec < 1) return;
+  last = now;
+  retry();
+}
+
 void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
   CUdevice device_id;
   /* An explicit stream can be valid even without a current context. */
@@ -369,6 +387,8 @@ void* utilization_watcher() {
         nanosleep(&watcher_interval, NULL);
         if (pidfound==0) {
           update_host_pid();
+          if (pidfound == 0)
+            retry_host_pid();
           if (pidfound==0)
             continue;
         }

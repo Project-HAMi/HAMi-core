@@ -134,6 +134,8 @@ static int g_vk_probing;
 static int g_vk_postinit_locked;
 /* This process held a context on the GPU before vkCreateDevice, so NVML listed it already. */
 static int g_vk_listed;
+/* Bit per CUDA ordinal with a Vulkan device of this process. */
+static uint32_t g_vk_devs;
 
 /* The child has no thread inside a probe. */
 static void vk_probe_after_fork_child(void) {
@@ -142,6 +144,7 @@ static void vk_probe_after_fork_child(void) {
     g_vk_probing = 0;
     g_vk_postinit_locked = 0;
     g_vk_listed = 0;
+    g_vk_devs = 0;
 }
 
 /* NVML lists host PIDs: our own PID is one only in the initial PID namespace. */
@@ -192,6 +195,45 @@ static int has_cuda_context(int dev) {
            created_context_on(cu);
 }
 
+static int own_pid_on(int dev) {
+    nvmlDevice_t nd;
+    nvmlProcessInfo_v1_t list[SHARED_REGION_MAX_PROCESS_NUM];
+    unsigned int n = SHARED_REGION_MAX_PROCESS_NUM;
+    return in_init_pid_ns() && vk_nvml_device(dev, &nd) == 0 &&
+           nvmlDeviceGetComputeRunningProcesses(nd, &n, list) == NVML_SUCCESS && own_pid_listed(list, n);
+}
+
+/* After vkCreateDevice: the broker, or our own PID if NVML lists it on a GPU in `devs`. */
+static void find_host_pid_late(uint32_t devs) {
+    if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) == 1 || host_pid_from_broker()) return;
+    for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
+        if ((devs & (1u << dev)) && own_pid_on(dev) && set_host_pid((int)getpid()) == 0) {
+            LOG_INFO("hostPid=%d: own pid is listed", getpid());
+            __atomic_store_n(&pidfound, 1, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+/* The watcher's retry while the host PID is unknown: the broker or NVML may answer now. */
+static void vk_retry_host_pid(void) {
+    uint32_t devs = __atomic_load_n(&g_vk_devs, __ATOMIC_ACQUIRE);
+    int cancel_state;
+    if (!devs) return;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    if (pthread_mutex_trylock(&g_vk_probe_lock) == 0) {
+        find_host_pid_late(devs);
+        pthread_mutex_unlock(&g_vk_probe_lock);
+    }
+    pthread_setcancelstate(cancel_state, NULL);
+}
+
+static void vk_device_ready(int dev) {
+    if (dev < CUDA_DEVICE_MAX_COUNT) __atomic_or_fetch(&g_vk_devs, 1u << dev, __ATOMIC_RELEASE);
+    watcher_set_hostpid_retry(vk_retry_host_pid);
+    init_utilization_watcher();
+}
+
 HAMI_EXPORT void hami_core_vk_create_device_begin(int dev, int has_device) {
     if (hami_core_init() != 0 || dev < 0) return;
     ensure_post_init();
@@ -224,7 +266,6 @@ HAMI_EXPORT void hami_core_vk_create_device_begin(int dev, int has_device) {
 }
 
 HAMI_EXPORT void hami_core_vk_create_device_end(int dev, int created) {
-    (void)dev;
     if (!t_vk_probe_locked) return;
     t_vk_probe_locked = 0;
     if (g_vk_probing) {
@@ -265,7 +306,7 @@ HAMI_EXPORT void hami_core_vk_create_device_end(int dev, int created) {
     }
     pthread_mutex_unlock(&g_vk_probe_lock);
     pthread_setcancelstate(t_vk_cancel_state, NULL);
-    if (created) init_utilization_watcher();
+    if (created) vk_device_ready(dev);
 }
 
 HAMI_EXPORT void hami_core_vk_device_resolved(int dev) {
@@ -274,18 +315,10 @@ HAMI_EXPORT void hami_core_vk_device_resolved(int dev) {
     int cancel_state;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
     pthread_mutex_lock(&g_vk_probe_lock);
-    nvmlDevice_t nd;
-    nvmlProcessInfo_v1_t list[SHARED_REGION_MAX_PROCESS_NUM];
-    unsigned int n = SHARED_REGION_MAX_PROCESS_NUM;
-    if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) != 1 && !host_pid_from_broker() && vk_nvml_device(dev, &nd) == 0 &&
-        nvmlDeviceGetComputeRunningProcesses(nd, &n, list) == NVML_SUCCESS &&
-        own_pid_listed(list, n) && set_host_pid((int)getpid()) == 0) {
-        LOG_INFO("hostPid=%d from a device resolved late", getpid());
-        __atomic_store_n(&pidfound, 1, __ATOMIC_RELEASE);
-    }
+    find_host_pid_late(dev < CUDA_DEVICE_MAX_COUNT ? 1u << dev : 0);
     pthread_mutex_unlock(&g_vk_probe_lock);
     pthread_setcancelstate(cancel_state, NULL);
-    init_utilization_watcher();
+    vk_device_ready(dev);
 }
 
 HAMI_EXPORT uint32_t hami_core_vk_submit_delay_us(int dev) {

@@ -104,6 +104,8 @@ ssize_t readlink(const char *path, char *buf, size_t size) {
     return (ssize_t)n;
 }
 uint32_t vk_submit_delay_us(int device_id) { return (uint32_t)device_id; }
+static void (*g_retry)(void);
+void watcher_set_hostpid_retry(void (*retry)(void)) { g_retry = retry; }
 
 static int failures;
 static int g_has_device;  /* a Vulkan device of ours is already on the GPU */
@@ -337,6 +339,45 @@ int main(void) {
     pidfound = 1;
     hami_core_vk_device_resolved(0);
     check(g_queries == 0 && g_watcher_starts == 1, "a known host PID is kept for a device resolved late");
+
+    /* The watcher retries while the host PID is unknown. */
+    reset();
+    g_after_result = NVML_ERROR_UNKNOWN;
+    g_n_after = 1;
+    g_after[0] = self;
+    probe(0, 1);
+    g_after_result = NVML_SUCCESS;
+    check(g_retry != NULL && pidfound == 0, "a failed probe leaves a retry to the watcher");
+    g_retry();
+    check(g_host_pid == (int)self && pidfound == 1, "the retry takes our own PID once NVML lists it");
+
+    reset();
+    g_pid_ns = "pid:[4026532123]";
+    g_broker_on = 1;
+    g_n_after = 2;
+    g_after[0] = 7;
+    g_after[1] = 8;
+    probe(0, 1);
+    g_broker_pid = 5150;
+    g_retry();
+    check(g_host_pid == 5150 && pidfound == 1, "the retry asks the broker again");
+
+    reset();
+    g_pid_ns = "pid:[4026532123]";
+    g_n_after = 2;
+    g_after[0] = 7;
+    g_after[1] = 8;
+    probe(0, 1);
+    int queries = g_queries;
+    g_retry();
+    check(pidfound == 0 && g_queries == queries, "in a PID namespace without a broker the retry asks NVML nothing");
+
+    reset();
+    pidfound = 1;
+    g_broker_on = 1;
+    g_broker_pid = 5150;
+    g_retry();
+    check(g_broker_asks == 0 && g_set_calls == 0, "the retry keeps a known host PID");
 
     reset();
     check(hami_core_vk_submit_delay_us(3) == 3 && g_watcher_starts == 1,

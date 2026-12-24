@@ -28,4 +28,6 @@ void rate_limiter(int64_t grids, int64_t blocks, CUstream stream);
 void init_utilization_watcher();
 /* Microseconds the Vulkan layer waits before a submit on CUDA device `device_id`. */
 uint32_t vk_submit_delay_us(int device_id);
+/* Called by the watcher, at most once a second, while the host PID is unknown. */
+void watcher_set_hostpid_retry(void (*retry)(void));
 void* utilization_watcher();
