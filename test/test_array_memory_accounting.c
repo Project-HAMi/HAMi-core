@@ -169,13 +169,15 @@ static CUresult driver_mipmapped_destroy(CUmipmappedArray handle) {
     return destroy_result;
 }
 
+static size_t requirement_alignment = 512;
+
 static CUresult driver_array_requirements(CUDA_ARRAY_MEMORY_REQUIREMENTS *req, CUarray arr,
                                           CUdevice device) {
     (void)arr;
     requirement_calls++;
     requirement_device = device;
     req->size = requirement_size;
-    req->alignment = 512;
+    req->alignment = requirement_alignment;
     return requirement_result;
 }
 
@@ -651,8 +653,9 @@ static void test_driver_padded_size(void) {
     expect_accounting(32, 1, 0);
     EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
 
-    /* An array the driver sizes at one or two alignment units (512 here) is
-     * charged the full size, as some drivers give it the whole units. */
+    /* An array the driver sizes at one alignment unit (512 here) is charged
+     * its tiles (64-byte rows, 16 rows: 1 KiB for this 4 x 2 array) up to the
+     * unit; larger arrays are charged the driver's full size. */
     reset_calls();
     requirement_size = 512;
     EXPECT_CREATED(cuArray3DCreate_v2(&array, &desc3d));
@@ -668,6 +671,48 @@ static void test_driver_padded_size(void) {
     EXPECT_CREATED(cuArray3DCreate_v2(&array, &desc3d));
     expect_accounting(1536, 1, 0);
     EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+
+    /* With 64 KiB units, as on real GPUs: a 64 x 64 RGBA8 texture takes
+     * 16 KiB, a 1 x 1024 float array a whole unit, a 1 x 1 array one 1 KiB
+     * tile; two units and mipmapped arrays are charged in full. */
+    {
+        CUDA_ARRAY3D_DESCRIPTOR rgba = {64, 64, 0, CU_AD_FORMAT_UNSIGNED_INT8, 4, 0};
+        CUDA_ARRAY3D_DESCRIPTOR row1024 = {1024, 1, 0, CU_AD_FORMAT_FLOAT, 1, 0};
+        CUDA_ARRAY3D_DESCRIPTOR texel = {1, 1, 0, CU_AD_FORMAT_FLOAT, 1, 0};
+        CUDA_ARRAY3D_DESCRIPTOR cube = {16, 16, 16, CU_AD_FORMAT_FLOAT, 1, 0};
+        requirement_alignment = 64 << 10;
+        reset_calls();
+        requirement_size = 64 << 10;
+        EXPECT_CREATED(cuArray3DCreate_v2(&array, &rgba));
+        expect_accounting(16 << 10, 1, 0);
+        EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+        reset_calls();
+        requirement_size = 64 << 10;
+        EXPECT_CREATED(cuArray3DCreate_v2(&array, &row1024));
+        expect_accounting(64 << 10, 1, 0);
+        EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+        reset_calls();
+        requirement_size = 64 << 10;
+        EXPECT_CREATED(cuArray3DCreate_v2(&array, &texel));
+        expect_accounting(1 << 10, 1, 0);
+        EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+        reset_calls();
+        requirement_size = 64 << 10;
+        EXPECT_CREATED(cuArray3DCreate_v2(&array, &cube));
+        expect_accounting(16 << 10, 1, 0);
+        EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+        reset_calls();
+        requirement_size = 128 << 10;
+        EXPECT_CREATED(cuArray3DCreate_v2(&array, &rgba));
+        expect_accounting(128 << 10, 1, 0);
+        EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+        reset_calls();
+        requirement_size = 64 << 10;
+        EXPECT(cuMipmappedArrayCreate(&mipmap, &rgba, 1) == CUDA_SUCCESS);
+        expect_accounting(64 << 10, 1, 0);
+        EXPECT(cuMipmappedArrayDestroy(mipmap) == CUDA_SUCCESS);
+        requirement_alignment = 512;
+    }
 
     /* Without deferred mapping the texel count is charged. */
     reset_calls();

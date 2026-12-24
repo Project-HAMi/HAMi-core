@@ -294,6 +294,44 @@ static CUresult compute_mipmapped_array_alloc_bytes_checked(const CUDA_ARRAY3D_D
 }
 
 /*
+ * What an array of one alignment unit takes. The driver lays it out in tiles
+ * 64 bytes wide: rows round up to 64 bytes, and the row count up to a tile
+ * height of 16 rows, growing to the next power of two up to 128 rows for
+ * taller arrays, and 3D depth up to a power of two up to 32. Measured on an
+ * RTX 4050 (a 64 x 64 RGBA8 array takes 16 KiB, 1 x 1024 float 32 KiB) and
+ * matching an RTX 3090 (16 KiB and 64 KiB); the 16-row minimum covers the
+ * larger of the two. 0 if the array cannot be sized here.
+ */
+static size_t small_array_tile_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc) {
+    size_t row = 0;
+    size_t height = desc->Height == 0 ? 1 : desc->Height;
+    size_t depth = desc->Depth == 0 ? 1 : desc->Depth;
+    size_t tile_rows = 16;
+    size_t tile_depth = 1;
+
+    if (array_alloc_bytes(desc->Format, desc->NumChannels, desc->Width, 1, 1, &row) !=
+            CUDA_SUCCESS || row == 0 || row > (1u << 20) || height > (1u << 20) ||
+        depth > (1u << 20)) {
+        return 0;
+    }
+    while (tile_rows < height && tile_rows < 128) {
+        tile_rows *= 2;
+    }
+    int layers = 0;  /* layered and cubemap arrays tile each layer alone */
+
+#ifdef CUDA_ARRAY3D_LAYERED
+    layers = (desc->Flags & (CUDA_ARRAY3D_LAYERED | CUDA_ARRAY3D_CUBEMAP)) != 0;
+#endif
+    while (!layers && tile_depth < depth && tile_depth < 32) {
+        tile_depth *= 2;
+    }
+    row = (row + 63) / 64 * 64;
+    height = (height + tile_rows - 1) / tile_rows * tile_rows;
+    depth = (depth + tile_depth - 1) / tile_depth * tile_depth;
+    return row * height * depth;
+}
+
+/*
  * The driver stores an array in a tiled layout padded well past its texels:
  * a 1 x 16384 float array takes 1 MiB, not 64 KiB. It reports that size only
  * for arrays created with CUDA_ARRAY3D_DEFERRED_MAPPING, which get no memory
@@ -301,10 +339,10 @@ static CUresult compute_mipmapped_array_alloc_bytes_checked(const CUDA_ARRAY3D_D
  * the driver's size. *bytes stays as computed when the twin cannot be made,
  * for example on a driver or device without deferred mapping.
  *
- * The size is given in whole alignment units (64 KiB). Some drivers pack a
- * small array into part of a unit (16 KiB for a 1 x 1024 float array on an
- * RTX 4050) while others give it the whole unit (an RTX 3090), so the full
- * size is charged: it is never less than what the array takes.
+ * The size is given in whole alignment units (64 KiB), and an array larger
+ * than one unit takes about that. An array the driver sizes at one unit is
+ * packed with others into far less, so it is charged small_array_tile_bytes
+ * instead, never more than the unit.
  */
 static void driver_array_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc, int mipmapped,
                                unsigned int levels, size_t *bytes) {
@@ -350,6 +388,12 @@ static void driver_array_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc, int mipmappe
     }
     if (res != CUDA_SUCCESS) {
         return;
+    }
+    if (!mipmapped && req.alignment != 0 && req.size <= req.alignment) {
+        size_t tiles = small_array_tile_bytes(desc);
+        if (tiles != 0 && tiles < req.size) {
+            req.size = tiles;
+        }
     }
     if (req.size > *bytes) {
         *bytes = req.size;
