@@ -296,7 +296,7 @@ hami_vkCreateDevice(VkPhysicalDevice physicalDevice,
     set_first_gdpa(next_gdpa);
     /* Finds the host PID the SM limit needs. */
     int cuda_dev = hami_vk_physdev_index(physicalDevice);
-    if (cuda_dev >= 0) hami_core_vk_create_device_begin(cuda_dev);
+    if (cuda_dev >= 0) hami_core_vk_create_device_begin(cuda_dev, hami_device_on_cuda_dev(cuda_dev));
     VkResult r = next_create(physicalDevice, pCreateInfo, pAllocator, pDevice);
     if (cuda_dev >= 0) hami_core_vk_create_device_end(cuda_dev, r == VK_SUCCESS);
     if (r != VK_SUCCESS) return r;

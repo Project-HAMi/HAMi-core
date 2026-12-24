@@ -34,6 +34,19 @@ CUresult cuDeviceGetUuid(CUuuid *uuid, CUdevice dev) {
     return CUDA_SUCCESS;
 }
 
+/* Contexts this process holds on the GPU, which put it in NVML's list. */
+static int g_primary_active, g_created_on;
+CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, int *active) {
+    (void)dev;
+    *flags = 0;
+    *active = g_primary_active;
+    return CUDA_SUCCESS;
+}
+int created_context_on(int dev) {
+    (void)dev;
+    return g_created_on;
+}
+
 static char g_uuid_asked[96];
 nvmlReturn_t nvmlDeviceGetHandleByUUID(const char *uuid, nvmlDevice_t *device) {
     snprintf(g_uuid_asked, sizeof(g_uuid_asked), "%s", uuid);
@@ -93,6 +106,7 @@ ssize_t readlink(const char *path, char *buf, size_t size) {
 uint32_t vk_submit_delay_us(int device_id) { return (uint32_t)device_id; }
 
 static int failures;
+static int g_has_device;  /* a Vulkan device of ours is already on the GPU */
 
 static void check(int ok, const char *what) {
     printf("%-4s %s\n", ok ? "OK" : "FAIL", what);
@@ -111,15 +125,16 @@ static void reset(void) {
     g_uuid_asked[0] = 0;
     g_pid_ns = "pid:[4026531836]";
     g_broker_on = g_broker_pid = g_broker_asks = 0;
+    g_has_device = g_primary_active = g_created_on = 0;
 }
 
 static void probe(int dev, int created) {
-    hami_core_vk_create_device_begin(dev);
+    hami_core_vk_create_device_begin(dev, g_has_device);
     hami_core_vk_create_device_end(dev, created);
 }
 
 static void *probe_thread(void *arg) {
-    hami_core_vk_create_device_begin(0);
+    hami_core_vk_create_device_begin(0, 0);
     __atomic_store_n((int *)arg, 1, __ATOMIC_RELEASE);
     hami_core_vk_create_device_end(0, 1);
     return NULL;
@@ -129,7 +144,7 @@ static void *probe_thread(void *arg) {
 static int g_cancel_go;
 static void *cancelled_thread(void *arg) {
     struct timespec poll = {.tv_sec = 0, .tv_nsec = 1000 * 1000};
-    hami_core_vk_create_device_begin(0);
+    hami_core_vk_create_device_begin(0, 0);
     __atomic_store_n((int *)arg, 1, __ATOMIC_RELEASE);
     while (!__atomic_load_n(&g_cancel_go, __ATOMIC_ACQUIRE)) nanosleep(&poll, NULL);
     hami_core_vk_create_device_end(0, 1);
@@ -141,7 +156,7 @@ static void *cancelled_thread(void *arg) {
 static int g_hold_entered;
 static void *hold_thread(void *arg) {
     struct timespec poll = {.tv_sec = 0, .tv_nsec = 1000 * 1000};
-    hami_core_vk_create_device_begin(0);
+    hami_core_vk_create_device_begin(0, 0);
     __atomic_store_n(&g_hold_entered, 1, __ATOMIC_RELEASE);
     while (!__atomic_load_n((int *)arg, __ATOMIC_ACQUIRE)) nanosleep(&poll, NULL);
     hami_core_vk_create_device_end(0, 1);
@@ -188,6 +203,46 @@ int main(void) {
     g_after[1] = 4242;
     probe(0, 1);
     check(g_host_pid == 4242, "in a PID namespace our own PID is not taken from NVML");
+
+    /* Already listed under a host PID we cannot see: the new PID belongs to someone else. */
+    for (int kind = 0; kind < 3; kind++) {
+        static const char *const what[] = {
+            "a process with a Vulkan device on the GPU takes no new PID in a PID namespace",
+            "a process with a CUDA primary context takes no new PID in a PID namespace",
+            "a process with a context from cuCtxCreate takes no new PID in a PID namespace"};
+        reset();
+        g_pid_ns = "pid:[4026532123]";
+        g_has_device = kind == 0;
+        g_primary_active = kind == 1;
+        g_created_on = kind == 2;
+        g_n_before = 1;
+        g_before[0] = 500;
+        g_n_after = 2;
+        g_after[0] = 500;
+        g_after[1] = 4242;
+        probe(0, 1);
+        check(g_set_calls == 0 && pidfound == 0 && g_queries == 0 && g_postinit_locks == 0, what[kind]);
+    }
+
+    reset();
+    g_has_device = 1;
+    g_n_before = 1;
+    g_before[0] = 500;
+    g_n_after = 2;
+    g_after[0] = 500;
+    g_after[1] = 4242;
+    probe(0, 1);
+    check(g_set_calls == 0 && pidfound == 0, "already listed without our own PID: a new PID is not taken");
+
+    reset();
+    g_has_device = 1;
+    g_n_before = 1;
+    g_before[0] = self;
+    g_n_after = 2;
+    g_after[0] = self;
+    g_after[1] = 4242;
+    probe(0, 1);
+    check(g_host_pid == (int)self && pidfound == 1, "already listed in the initial PID namespace: our own PID");
 
     reset();
     g_n_after = 2;
@@ -292,7 +347,7 @@ int main(void) {
     pidfound = 1;
     int entered = 0;
     pthread_t t;
-    hami_core_vk_create_device_begin(0);
+    hami_core_vk_create_device_begin(0, 0);
     pthread_create(&t, NULL, probe_thread, &entered);
     struct timespec wait = {.tv_sec = 0, .tv_nsec = 50 * 1000 * 1000};
     nanosleep(&wait, NULL);

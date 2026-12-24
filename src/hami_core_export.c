@@ -132,6 +132,8 @@ static unsigned int g_vk_n_before;
 static nvmlDevice_t g_vk_probe_dev;
 static int g_vk_probing;
 static int g_vk_postinit_locked;
+/* This process held a context on the GPU before vkCreateDevice, so NVML listed it already. */
+static int g_vk_listed;
 
 /* The child has no thread inside a probe. */
 static void vk_probe_after_fork_child(void) {
@@ -139,15 +141,20 @@ static void vk_probe_after_fork_child(void) {
     t_vk_probe_locked = 0;
     g_vk_probing = 0;
     g_vk_postinit_locked = 0;
+    g_vk_listed = 0;
 }
 
 /* NVML lists host PIDs: our own PID is one only in the initial PID namespace. */
-static int own_pid_listed(const nvmlProcessInfo_v1_t *list, unsigned int n) {
+static int in_init_pid_ns(void) {
     char ns[32];
     ssize_t len = readlink("/proc/self/ns/pid", ns, sizeof(ns) - 1);
     if (len <= 0) return 0;
     ns[len] = '\0';
-    if (strcmp(ns, "pid:[4026531836]") != 0) return 0;  /* PROC_PID_INIT_INO */
+    return strcmp(ns, "pid:[4026531836]") == 0;  /* PROC_PID_INIT_INO */
+}
+
+static int own_pid_listed(const nvmlProcessInfo_v1_t *list, unsigned int n) {
+    if (!in_init_pid_ns()) return 0;
     for (unsigned int i = 0; i < n; i++) {
         if (list[i].pid == (unsigned int)getpid()) return 1;
     }
@@ -176,15 +183,31 @@ static int vk_nvml_device(int dev, nvmlDevice_t *out) {
     return nvmlDeviceGetHandleByUUID(s, out) == NVML_SUCCESS ? 0 : -1;
 }
 
-HAMI_EXPORT void hami_core_vk_create_device_begin(int dev) {
+static int has_cuda_context(int dev) {
+    CUdevice cu;
+    unsigned int flags = 0;
+    int active = 0;
+    if (cuDeviceGet(&cu, dev) != CUDA_SUCCESS) return 0;
+    return (cuDevicePrimaryCtxGetState(cu, &flags, &active) == CUDA_SUCCESS && active) ||
+           created_context_on(cu);
+}
+
+HAMI_EXPORT void hami_core_vk_create_device_begin(int dev, int has_device) {
     if (hami_core_init() != 0 || dev < 0) return;
     ensure_post_init();
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &t_vk_cancel_state);
     pthread_mutex_lock(&g_vk_probe_lock);
     t_vk_probe_locked = 1;
     g_vk_probing = 0;
+    g_vk_listed = 0;
     if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) == 1) return;  /* unlocked in _end */
     if (host_pid_from_broker() || vk_nvml_device(dev, &g_vk_probe_dev) != 0) return;
+    /* Already listed: a PID new across the call is someone else's, so only our own PID can be taken. */
+    g_vk_listed = has_device || has_cuda_context(dev);
+    if (g_vk_listed && !in_init_pid_ns()) {
+        LOG_WARN("host pid from vkCreateDevice: already listed in a PID namespace, not probing");
+        return;
+    }
     /* Without the node-wide lock another PID could be taken, so skip as the CUDA path does. */
     g_vk_postinit_locked = lock_postinit();
     if (!g_vk_postinit_locked) {
@@ -227,6 +250,8 @@ HAMI_EXPORT void hami_core_vk_create_device_end(int dev, int created) {
             found = (unsigned int)getpid();
             n_new = 1;
             LOG_INFO("host pid from vkCreateDevice: own pid %u is listed", found);
+        } else if (g_vk_listed) {
+            n_new = 0;
         }
         if (n_new == 1 && set_host_pid((int)found) == 0) {
             LOG_INFO("hostPid=%u from vkCreateDevice", found);

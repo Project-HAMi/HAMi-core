@@ -290,6 +290,15 @@ static void created_context_add_ref(CUcontext ctx, cuuint64_t id, int delta) {
     pthread_mutex_unlock(&created_context_mutex);
 }
 
+int created_context_on(int dev) {
+    int found = 0;
+    pthread_mutex_lock(&created_context_mutex);
+    for (created_context_t *entry = created_contexts; entry != NULL && !found; entry = entry->next)
+        found = entry->dev == dev;
+    pthread_mutex_unlock(&created_context_mutex);
+    return found;
+}
+
 /* Successful retains minus releases through this hook, per device. */
 static int primary_context_retains[CUDA_DEVICE_MAX_COUNT];
 
