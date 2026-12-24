@@ -83,7 +83,8 @@ int main(void) {
     attribute_result = CUDA_ERROR_INVALID_DEVICE;
     watcher_started = 0;
     init_utilization_watcher();
-    check(cached_sm_limit[0] == 0 && !device_limited(0), "a device without capacity is not limited yet");
+    check(device_limited(0) && cached_sm_limit[0] == 0 && g_sm_limit[0] == 50,
+          "a device without capacity keeps its limit, but CUDA launches are not charged yet");
     check(thread_starts == 1, "the watcher starts to size it later");
     attribute_result = CUDA_SUCCESS;
     check(device_limited(0) && cached_sm_limit[0] == 50, "the watcher sizes the device once CUDA answers");
@@ -97,8 +98,8 @@ int main(void) {
     init_utilization_watcher();
     check(g_total_cuda_cores[0] > 0 && g_total_cuda_cores[1] == 0 && g_total_cuda_cores[2] > 0,
           "setspec sizes the devices after one it cannot size");
-    check(thread_starts == 1 && cached_sm_limit[1] == 0 && !device_limited(1),
-          "one watcher starts; the device CUDA cannot size is not limited yet");
+    check(thread_starts == 1 && device_limited(1) && cached_sm_limit[1] == 0,
+          "one watcher starts; the device CUDA cannot size takes no CUDA tokens yet");
     init_utilization_watcher();
     check(thread_starts == 1, "a later call does not start a second watcher");
     missing_dev = -1;

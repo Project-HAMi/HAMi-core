@@ -87,12 +87,12 @@ static void test_delay_for_device(void) {
           "no delay for a device out of range");
 
     g_vk_submit_delay_us[0] = 1234;
-    cached_sm_limit[0] = 0;
+    g_sm_limit[0] = 0;
     check(vk_submit_delay_us(0) == 0 && g_vk_active[0] == 0, "no limit: no delay, device left alone");
-    cached_sm_limit[0] = 100;
+    g_sm_limit[0] = 100;
     check(vk_submit_delay_us(0) == 0 && g_vk_active[0] == 0, "limit 100: no delay, device left alone");
 
-    cached_sm_limit[0] = 50;
+    g_sm_limit[0] = 50;
     cached_util_switch = 0;
     recent_kernel = 0;
     check(vk_submit_delay_us(0) == 0, "disabled policy: no delay");
@@ -101,6 +101,22 @@ static void test_delay_for_device(void) {
 
     cached_util_switch = 1;
     check(vk_submit_delay_us(0) == 1234, "the watcher's delay is returned");
+    check(cached_sm_limit[0] == 0, "also on a device without token capacity (no libcuda)");
+}
+
+static void test_unsized_device(void) {
+    int64_t share = 0;
+
+    g_sm_limit[1] = 50;
+    g_vk_active[1] = 1;
+    limit_device(1, 100, &share);
+    check(g_vk_submit_delay_us[1] > 0, "a device without token capacity still gets a Vulkan delay");
+    check(share == 0 && g_cur_cuda_cores[1] == 0, "a device without token capacity takes no token step");
+
+    cached_sm_limit[1] = 50;
+    g_total_cuda_cores[1] = 1000;
+    limit_device(1, 0, &share);
+    check(share > 0 && g_cur_cuda_cores[1] == share, "a sized device takes the token step");
 }
 
 static void test_fork(void) {
@@ -122,6 +138,7 @@ static void test_fork(void) {
 int main(void) {
     test_step();
     test_delay_for_device();
+    test_unsized_device();
     test_fork();
     printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
