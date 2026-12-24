@@ -579,10 +579,9 @@ hami_vkGetDeviceProcAddr(VkDevice device, const char *pName) {
 
     hami_device_dispatch_t d;
     int found = hami_device_snapshot(device, &d) == 0;
-    /* Only when the device has it (Vulkan 1.3 or VK_KHR_synchronization2). */
-    if (found && d.QueueSubmit2 &&
-        (strcmp(pName, "vkQueueSubmit2") == 0 || strcmp(pName, "vkQueueSubmit2KHR") == 0)) {
-        return (PFN_vkVoidFunction)hami_vkQueueSubmit2;
+    /* Each name only when the next layer has it: vkQueueSubmit2KHR needs VK_KHR_synchronization2 even on 1.3. */
+    if (found && (strcmp(pName, "vkQueueSubmit2") == 0 || strcmp(pName, "vkQueueSubmit2KHR") == 0)) {
+        return d.next_gdpa && d.next_gdpa(device, pName) ? (PFN_vkVoidFunction)hami_vkQueueSubmit2 : NULL;
     }
     /* Only when the device enabled VK_KHR_external_memory_fd; otherwise the
      * command must stay unavailable. */

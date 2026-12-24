@@ -87,6 +87,8 @@ static int fork_table;
 static fake_handle_t inst_fork = {&fork_table};
 static fake_handle_t dev_churn = {&churn_table};
 #define DEV_CHURN ((VkDevice)&dev_churn)
+static fake_handle_t dev_submit2 = {&table};
+#define DEV_SUBMIT2 ((VkDevice)&dev_submit2)
 
 static atomic_int g_churn_stop = 0;
 static atomic_int g_churn_cycles = 0;
@@ -146,6 +148,14 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL next_gipa_no_destroy(VkInstance 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL dummy_gdpa(VkDevice d, const char *name) {
     (void)d;
     (void)name;
+    return NULL;
+}
+
+/* Which name the next layer answers for vkQueueSubmit2 on a device, or NULL. */
+static const char *g_dev_submit2_name;
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL submit2_gdpa(VkDevice d, const char *name) {
+    (void)d;
+    if (g_dev_submit2_name && strcmp(name, g_dev_submit2_name) == 0) return (PFN_vkVoidFunction)dummy_gdpa;
     return NULL;
 }
 
@@ -233,6 +243,20 @@ int main(void) {
     CHECK(vkGetInstanceProcAddr(out, "vkQueueSubmit2KHR") == (PFN_vkVoidFunction)hami_vkQueueSubmit2,
           "vkQueueSubmit2KHR through the instance is hooked");
     g_submit2_name = NULL;
+
+    /* Vulkan 1.3 without VK_KHR_synchronization2: the device has vkQueueSubmit2 only. */
+    g_dev_submit2_name = "vkQueueSubmit2";
+    CHECK(hami_device_register(DEV_SUBMIT2, (VkPhysicalDevice)&inst, submit2_gdpa) != NULL, "register a device");
+    CHECK(vkGetDeviceProcAddr(DEV_SUBMIT2, "vkQueueSubmit2") == (PFN_vkVoidFunction)hami_vkQueueSubmit2,
+          "vkQueueSubmit2 of a device is hooked");
+    CHECK(vkGetDeviceProcAddr(DEV_SUBMIT2, "vkQueueSubmit2KHR") == NULL,
+          "vkQueueSubmit2KHR stays unavailable without VK_KHR_synchronization2");
+    g_dev_submit2_name = "vkQueueSubmit2KHR";
+    CHECK(vkGetDeviceProcAddr(DEV_SUBMIT2, "vkQueueSubmit2KHR") == (PFN_vkVoidFunction)hami_vkQueueSubmit2 &&
+              vkGetDeviceProcAddr(DEV_SUBMIT2, "vkQueueSubmit2") == NULL,
+          "with only the extension, only vkQueueSubmit2KHR is hooked");
+    g_dev_submit2_name = NULL;
+    hami_device_unregister(DEV_SUBMIT2);
     PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(out, "vkDestroyInstance");
     CHECK(destroy != NULL, "layer resolves vkDestroyInstance");
     destroy(out, NULL);
