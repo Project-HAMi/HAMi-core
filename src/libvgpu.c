@@ -1142,12 +1142,15 @@ static void hostpidInit(void) {
         }
     }
 
-    /* The Vulkan probe may have set it while this waited for the lock. */
-    if (res != NVML_SUCCESS && __atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) != 1) {
-        LOG_WARN("SET_TASK_PID FAILED - using container PID for accounting");
-        pidfound = 0;
+    /* The Vulkan probe may have set it while this waited for the lock: never replace its 1. */
+    if (res != NVML_SUCCESS) {
+        int seen = __atomic_load_n(&pidfound, __ATOMIC_ACQUIRE);
+        while (seen != 1 &&
+               !__atomic_compare_exchange_n(&pidfound, &seen, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        }
+        if (seen != 1) LOG_WARN("SET_TASK_PID FAILED - using container PID for accounting");
     } else {
-        pidfound = 1;
+        __atomic_store_n(&pidfound, 1, __ATOMIC_RELEASE);
     }
 
     init_utilization_watcher();
