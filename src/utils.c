@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -416,22 +417,26 @@ int parse_cuda_visible_env() {
                 /* An entry that is not a plain index (a GPU UUID, a MIG
                  * device) cannot be mapped here. */
                 if (end == entry || (*end != ',' && *end != '\0') ||
-                    tmp < 0 || tmp >= CUDA_DEVICE_MAX_COUNT) {
+                    tmp < 0 || tmp > INT_MAX) {
                     numeric = 0;
                     break;
                 }
+                /* An index >= CUDA_DEVICE_MAX_COUNT has no slot. */
                 map[count] = (int)tmp;
                 count++;
             }
         }
         if (!numeric) {
-            /* Keep identity rather than send every device to NVML index 0,
-             * which atoi made of each UUID: identity is also what the map
-             * held before it was restored from CUDA_VISIBLE_DEVICES. */
-            LOG_WARN("CUDA_VISIBLE_DEVICES has a non-index entry; keeping the identity map");
-            for (int i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
-                map[i] = i;
+            /* The rest get the unused slots, so no two ordinals share one. */
+            int used[CUDA_DEVICE_MAX_COUNT] = {0};
+            for (int i = 0; i < count; i++) {
+                if (map[i] < CUDA_DEVICE_MAX_COUNT) used[map[i]] = 1;
             }
+            for (int i = count, next = 0; i < CUDA_DEVICE_MAX_COUNT; i++) {
+                while (used[next]) next++;
+                map[i] = next++;
+            }
+            LOG_WARN("CUDA_VISIBLE_DEVICES has a non-index entry; mapping only the entries before it");
         }
     }
     map_write_lock();
@@ -472,6 +477,10 @@ int need_cuda_virtualize() {
     char *s = getenv("CUDA_VISIBLE_DEVICES");
     if ((s == NULL) || (strlen(s)==0)){
         return 0;
+    }
+    /* No libcuda: trust CUDA_VISIBLE_DEVICES. */
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetCount) == NULL) {
+        return 1;
     }
     int fromenv = getenvcount();
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuDeviceGetCount,&count1);
