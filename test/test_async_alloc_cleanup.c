@@ -14,6 +14,7 @@
  * 4. Synchronous allocations must acquire bookkeeping before calling CUDA.
  */
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -899,6 +900,19 @@ static CUresult stub_cuMemFree(CUdeviceptr dptr) {
     return g_free_result;
 }
 
+static CUdeviceptr replacement;
+
+static CUresult stub_free_with_pool_reuse(CUdeviceptr dptr) {
+    (void)dptr;
+    /* Simulate another allocation as soon as the driver releases the backing.
+     * If the allocator is locked, the allocation must wait until free returns. */
+    if (pthread_mutex_trylock(&mutex) == 0) {
+        pthread_mutex_unlock(&mutex);
+        check_eq("reuse during free", cuMemAllocAsync(&replacement, 50 * MIB, g_stream1), CUDA_SUCCESS);
+    }
+    return CUDA_SUCCESS;
+}
+
 static void test_mixed_frees(allocated_list *list) {
     allocated_list sync_list = {0};
     CUdeviceptr ptr = 0;
@@ -928,6 +942,18 @@ static void test_mixed_frees(allocated_list *list) {
     check_u64("pool refund", list->limit, 0);
     check_u64("async entries", list->length, 0);
     check_eq("native free calls", g_free_calls, 4);
+
+    /* The stub pool's high watermark stays at 50 MiB across reuse. */
+    cuda_library_entry[OVERRIDE_cuMemFree_v2].fn_ptr = stub_free_with_pool_reuse;
+    check_eq("fill pool", cuMemAllocAsync(&ptr, 50 * MIB, g_stream1), CUDA_SUCCESS);
+    check_eq("sync free before reuse", cuMemFree_v2(ptr), CUDA_SUCCESS);
+    if (replacement == 0) {
+        check_eq("reuse after free", cuMemAllocAsync(&replacement, 50 * MIB, g_stream1), CUDA_SUCCESS);
+    }
+    check_u64("replacement device charge", g_usage[1], 50 * MIB);
+    check_u64("replacement pool charge", list->limit, 50 * MIB);
+    check_eq("free replacement", cuMemFreeAsync(replacement, g_stream1), CUDA_SUCCESS);
+    check_u64("replacement refunded", g_usage[1], 0);
     reset_state(&sync_list);
     device_overallocated = NULL;
 }

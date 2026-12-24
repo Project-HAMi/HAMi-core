@@ -657,8 +657,16 @@ int remove_chunk(allocated_list *a_list, CUdeviceptr dptr) {
     pthread_mutex_lock(&mutex);
     allocated_list_entry *val = allocated_list_find(a_list, dptr);
     if (val == NULL && device_allocasync != NULL) {
-        a_list = device_allocasync;
-        val = allocated_list_find(a_list, dptr);
+        val = allocated_list_find(device_allocasync, dptr);
+        if (val != NULL) {
+            /* Pool allocations survive context teardown. Serialize the native
+             * free and refund so reuse cannot observe a stale pool charge. */
+            CUresult ret = cuMemoryFree(dptr);
+            if (ret == CUDA_SUCCESS) refund_chunk(device_allocasync, val);
+            pthread_mutex_unlock(&mutex);
+            memory_op_leave();
+            return ret;
+        }
     }
     if (val != NULL) {
         free_id = ++next_free_id;
