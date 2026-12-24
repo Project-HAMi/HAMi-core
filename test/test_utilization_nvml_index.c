@@ -27,6 +27,8 @@ typedef unsigned long long nvml_ull;  // NOLINT(runtime/int)
 
 static unsigned int fake_device_count;
 static nvmlReturn_t fake_count_v2_result = NVML_SUCCESS;
+static nvmlReturn_t fake_util_result[MAX_FAKE_DEVICES];
+static nvmlReturn_t fake_handle_result[MAX_FAKE_DEVICES];
 static unsigned int fake_sm_util[MAX_FAKE_DEVICES];
 static nvml_ull fake_used_mem[MAX_FAKE_DEVICES];
 static unsigned int handle_requests[MAX_FAKE_DEVICES + 1];
@@ -58,6 +60,9 @@ nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int index,
         return NVML_ERROR_INVALID_ARGUMENT;
     }
     handle_requests[index]++;
+    if (fake_handle_result[index] != NVML_SUCCESS) {
+        return fake_handle_result[index];
+    }
     *device = (nvmlDevice_t)(uintptr_t)(HANDLE_BASE + index);
     return NVML_SUCCESS;
 }
@@ -81,6 +86,9 @@ nvmlReturn_t nvmlDeviceGetProcessUtilization(
     unsigned int *processSamplesCount, nvml_ull lastSeenTimeStamp) {
     unsigned int idx = index_of(device);
     (void)lastSeenTimeStamp;
+    if (fake_util_result[idx] != NVML_SUCCESS) {
+        return fake_util_result[idx];
+    }
     if (*processSamplesCount < 1) {
         *processSamplesCount = 1;
         return NVML_ERROR_INSUFFICIENT_SIZE;
@@ -142,6 +150,8 @@ static int is_mapped(unsigned int nvml, unsigned int device_count) {
 static void reset_fakes(unsigned int device_count) {
     fake_device_count = device_count;
     for (unsigned int i = 0; i < MAX_FAKE_DEVICES; i++) {
+        fake_util_result[i] = NVML_SUCCESS;
+        fake_handle_result[i] = NVML_SUCCESS;
         fake_sm_util[i] = 10u * (i + 1);
         fake_used_mem[i] = (i + 1) * 100ULL * MIB;
     }
@@ -209,8 +219,40 @@ static void run_case(const char *name, unsigned int device_count,
     }
 }
 
+static void check_failed_sample(void) {
+    int util[CUDA_DEVICE_MAX_COUNT] = {0};
+    int count = 0;
+    const unsigned int reversed[] = {1, 0};
+    reset_fakes(2);
+    set_visible_devices(reversed, 2);
+    fake_util_result[0] = NVML_ERROR_UNKNOWN;
+    get_used_gpu_utilization(util, &count);
+    check(util[1] < 0, "a failed query is distinct from idle on the mapped GPU");
+    check(util[0] == 20, "the other GPU still reports its utilization");
+    check(test_slot.monitorused[1] == fake_used_mem[0], "memory reporting is independent");
+
+    fake_util_result[0] = NVML_ERROR_NOT_FOUND;
+    get_used_gpu_utilization(util, &count);
+    check(util[1] == 0, "no samples in the requested window still counts as idle");
+
+    fake_util_result[0] = NVML_SUCCESS;
+    get_used_gpu_utilization(util, &count);
+    check(util[1] == 10, "valid readings resume after an error");
+
+    fake_handle_result[0] = NVML_ERROR_UNKNOWN;
+    fake_sm_util[1] = 30;
+    get_used_gpu_utilization(util, &count);
+    check(util[1] < 0 && util[0] == 30, "a missing handle affects only its device");
+
+    fake_count_v2_result = NVML_ERROR_UNKNOWN;
+    get_used_gpu_utilization(util, &count);
+    check(util[0] < 0, "failed mapping cannot reuse the last sample");
+    fake_count_v2_result = NVML_SUCCESS;
+}
+
 int main(void) {
     log_utils_init();
+    check_failed_sample();
 
     static const unsigned int subset[] = {2, 3};
     run_case("CUDA_VISIBLE_DEVICES=2,3 on a 4-GPU node", 4, subset, 2);
