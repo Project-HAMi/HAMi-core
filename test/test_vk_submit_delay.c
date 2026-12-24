@@ -32,7 +32,8 @@ static void check(int ok, const char *what) {
     }
 }
 
-/* Largest distance from the limit over the last 50 of 300 ticks, NVML averaging 1 s. */
+/* Largest distance from the limit over the last 50 of 300 ticks, NVML averaging 1 s.
+ * One submitter: each wait starts after its previous work ends. */
 #define TICKS_PER_SECOND 8
 static int settled_error(uint32_t work_us, int limit) {
     int window[TICKS_PER_SECOND] = {0};
@@ -72,6 +73,8 @@ static void test_step(void) {
     }
     /* 50 ms of work at 10% needs a 450 ms delay. */
     check(settled_error(50000, 10) <= 5, "50000 us per submit, limit 10: settles within 5 points");
+    /* 200 ms at 10% needs 1.8 s; the 1 s cap leaves 200 / 1200 = 16%. */
+    check(settled_error(200000, 10) == 6, "200000 us per submit, limit 10: the 1 s cap holds it at 16%");
 
     uint32_t delay = VK_SUBMIT_DELAY_MAX_US;
     int ticks = 0;
