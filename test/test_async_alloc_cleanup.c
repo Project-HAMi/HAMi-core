@@ -54,6 +54,7 @@ static CUresult g_get_pool_result = CUDA_SUCCESS;
 static CUresult g_pool_attr_result = CUDA_SUCCESS;
 static int g_pool_create_calls;
 static CUresult g_pool_create_result = CUDA_SUCCESS;
+static size_t g_gpu1_usage_at_alloc;
 static int g_alloc_calls;
 static int g_pool_alloc_calls;
 static int g_free_calls;
@@ -246,6 +247,7 @@ static CUresult stub_cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize,
     (void)bytesize;
     (void)stream;
     g_alloc_calls++;
+    g_gpu1_usage_at_alloc = g_usage[1];
     g_last_dptr_arg = dptr;
     if (dptr == NULL) {
         return CUDA_ERROR_INVALID_VALUE;
@@ -264,6 +266,7 @@ static CUresult stub_cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize,
     (void)pool;
     (void)stream;
     g_pool_alloc_calls++;
+    g_gpu1_usage_at_alloc = g_usage[1];
     g_last_dptr_arg = dptr;
     if (dptr == NULL) {
         return CUDA_ERROR_INVALID_VALUE;
@@ -404,6 +407,7 @@ static void reset_state(allocated_list *list) {
     g_pool_attr_result = CUDA_SUCCESS;
     g_pool_create_calls = 0;
     g_pool_create_result = CUDA_SUCCESS;
+    g_gpu1_usage_at_alloc = 0;
     g_alloc_calls = 0;
     g_pool_alloc_calls = 0;
     g_free_calls = 0;
@@ -417,6 +421,23 @@ static void reset_state(allocated_list *list) {
         free(list->buckets);
         LIST_INIT(list);
     }
+}
+
+static void test_partial_pool_refund(allocated_list *list) {
+    /* Simulate partial pool reuse with the stub's fixed 50 MiB high-water. */
+    reset_state(list);
+    g_limit[1] = 100 * MIB;
+    CUdeviceptr first = 0, ptr = 0;
+    check_eq("partial reuse first", cuMemAllocAsync(&first, 40 * MIB, g_stream1),
+             CUDA_SUCCESS);
+    check_eq("partial reuse second", cuMemAllocAsync(&ptr, 20 * MIB, g_stream1),
+             CUDA_SUCCESS);
+    check_u64("partial reuse reserved", g_gpu1_usage_at_alloc, 60 * MIB);
+    check_u64("partial reuse charged", g_usage[1], 50 * MIB);
+    check_eq("partial reuse free second", cuMemFreeAsync(ptr, g_stream1), CUDA_SUCCESS);
+    check_u64("partial reuse remaining", g_usage[1], 40 * MIB);
+    check_eq("partial reuse free first", cuMemFreeAsync(first, g_stream1), CUDA_SUCCESS);
+    check_u64("partial reuse released", g_usage[1], 0);
 }
 
 static void test_pool_async_stream_device_and_no_context(allocated_list *list) {
@@ -542,7 +563,8 @@ static void test_failure_paths_no_leaks(allocated_list *list) {
     CUresult res;
     int leaked;
 
-    /* 1. Driver failure in cuMemAllocAsync must not leak list entry. */
+    /* #559: the reservation must already be visible when the driver runs,
+     * and a rejected allocation must return the entire reservation. */
     reset_state(list);
     g_limit[1] = 100 * MIB;
     g_alloc_result = CUDA_ERROR_OUT_OF_MEMORY;
@@ -551,6 +573,8 @@ static void test_failure_paths_no_leaks(allocated_list *list) {
     res = cuMemAllocAsync(&ptr, 4 * MIB, g_stream1);
     leaked = heap_track_end();
     check_eq("alloc async driver-fail status", res, CUDA_ERROR_OUT_OF_MEMORY);
+    check_u64("alloc async driver-fail reserved", g_gpu1_usage_at_alloc, 4 * MIB);
+    check_u64("alloc async driver-fail refunded", g_usage[1], 0);
     check_eq("alloc async driver-fail heap leaks", leaked, 0);
     check_eq("alloc async driver-fail free calls", g_free_calls, 0);
     check_u64("alloc async driver-fail ptr untouched", ptr, 0xbeefULL);
@@ -561,9 +585,11 @@ static void test_failure_paths_no_leaks(allocated_list *list) {
     g_alloc_result = CUDA_ERROR_OUT_OF_MEMORY;
     ptr = 0xbeefULL;
     heap_track_begin(0);
-    res = cuMemAllocFromPoolAsync(&ptr, 4 * MIB, g_pool1, g_stream1);
+    res = cuMemAllocFromPoolAsync(&ptr, 4 * MIB, g_default_pool1, g_stream1);
     leaked = heap_track_end();
     check_eq("pool async driver-fail status", res, CUDA_ERROR_OUT_OF_MEMORY);
+    check_u64("pool async driver-fail reserved", g_gpu1_usage_at_alloc, 4 * MIB);
+    check_u64("pool async driver-fail refunded", g_usage[1], 0);
     check_eq("pool async driver-fail heap leaks", leaked, 0);
     check_eq("pool async driver-fail free calls", g_free_calls, 0);
     check_u64("pool async driver-fail ptr untouched", ptr, 0xbeefULL);
@@ -577,9 +603,20 @@ static void test_failure_paths_no_leaks(allocated_list *list) {
     res = cuMemAllocAsync(&ptr, 4 * MIB, g_stream1);
     leaked = heap_track_end();
     check_eq("get-pool fail status", res, CUDA_ERROR_INVALID_VALUE);
+    check_u64("get-pool fail refunded", g_usage[1], 0);
     check_eq("get-pool fail heap leaks", leaked, 0);
     check_eq("get-pool fail gpu free calls", g_free_calls, 1);
     check_u64("get-pool fail ptr untouched", ptr, 0xbeefULL);
+
+    /* 3b. Without a rollback free, the device allocation may still be live. */
+    reset_state(list);
+    g_limit[1] = 100 * MIB;
+    g_get_pool_result = CUDA_ERROR_INVALID_VALUE;
+    cuda_library_entry[OVERRIDE_cuMemFreeAsync].fn_ptr = NULL;
+    res = cuMemAllocAsync(&ptr, 4 * MIB, g_stream1);
+    cuda_library_entry[OVERRIDE_cuMemFreeAsync].fn_ptr = stub_cuMemFreeAsync;
+    check_eq("get-pool missing free status", res, CUDA_ERROR_INVALID_VALUE);
+    check_u64("get-pool missing free retained", g_usage[1], 4 * MIB);
 
     /* 4. cuMemPoolGetAttribute failure frees GPU alloc and list entry. */
     reset_state(list);
@@ -587,23 +624,25 @@ static void test_failure_paths_no_leaks(allocated_list *list) {
     g_pool_attr_result = CUDA_ERROR_INVALID_VALUE;
     ptr = 0xbeefULL;
     heap_track_begin(0);
-    res = cuMemAllocFromPoolAsync(&ptr, 4 * MIB, g_pool1, g_stream1);
+    res = cuMemAllocFromPoolAsync(&ptr, 4 * MIB, g_default_pool1, g_stream1);
     leaked = heap_track_end();
     check_eq("pool-attr fail status", res, CUDA_ERROR_INVALID_VALUE);
+    check_u64("pool-attr fail refunded", g_usage[1], 0);
     check_eq("pool-attr fail heap leaks", leaked, 0);
     check_eq("pool-attr fail gpu free calls", g_free_calls, 1);
     check_u64("pool-attr fail ptr untouched", ptr, 0xbeefULL);
 
-    /* 4b. Rollback cuMemFreeAsync error still cleans host entries without crash. */
+    /* 4b. A failed rollback keeps the quota but releases host entries. */
     reset_state(list);
     g_limit[1] = 100 * MIB;
     g_pool_attr_result = CUDA_ERROR_INVALID_VALUE;
     g_free_result = CUDA_ERROR_UNKNOWN;
     ptr = 0xbeefULL;
     heap_track_begin(0);
-    res = cuMemAllocFromPoolAsync(&ptr, 4 * MIB, g_pool1, g_stream1);
+    res = cuMemAllocFromPoolAsync(&ptr, 4 * MIB, g_default_pool1, g_stream1);
     leaked = heap_track_end();
     check_eq("rollback free-fail status", res, CUDA_ERROR_INVALID_VALUE);
+    check_u64("rollback free-fail retained", g_usage[1], 4 * MIB);
     check_eq("rollback free-fail heap leaks", leaked, 0);
     check_eq("rollback free-fail free calls", g_free_calls, 1);
     check_u64("rollback free-fail ptr untouched", ptr, 0xbeefULL);
@@ -620,6 +659,7 @@ static void test_failure_paths_no_leaks(allocated_list *list) {
                  CUDA_ERROR_OUT_OF_MEMORY);
         check_eq("alloc async malloc-fail driver calls", g_alloc_calls, 0);
         check_eq("alloc async malloc-fail heap leaks", leaked, 0);
+        check_u64("alloc async malloc-fail refunded", g_usage[0] + g_usage[1], 0);
         check_u64("alloc async malloc-fail ptr untouched", ptr, 0xbeefULL);
 
         reset_state(list);
@@ -632,6 +672,7 @@ static void test_failure_paths_no_leaks(allocated_list *list) {
                  CUDA_ERROR_OUT_OF_MEMORY);
         check_eq("pool async malloc-fail driver calls", g_pool_alloc_calls, 0);
         check_eq("pool async malloc-fail heap leaks", leaked, 0);
+        check_u64("pool async malloc-fail refunded", g_usage[0] + g_usage[1], 0);
         check_u64("pool async malloc-fail ptr untouched", ptr, 0xbeefULL);
     }
 }
@@ -874,6 +915,7 @@ int main(void) {
         stub_cuMemPoolGetAttribute;
 
     test_pool_owner_beats_stream_device(&async_list);
+    test_partial_pool_refund(&async_list);
     test_pool_async_stream_device_and_no_context(&async_list);
     test_null_dptr_forwarded(&async_list);
     test_failure_paths_no_leaks(&async_list);
