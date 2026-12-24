@@ -118,6 +118,7 @@ static void *dev_f[1] = {(void *)0xf1}, *queue_f[1] = {(void *)0xf1};
 static void *dev_g[1] = {(void *)0xf2};
 static void *dev_h[1] = {(void *)0xf3}, *queue_h[1] = {(void *)0xf3};
 static void *dev_i[1] = {(void *)0xf4}, *queue_i[1] = {(void *)0xf4};
+static void *dev_j[1] = {(void *)0xf5}, *queue_j[1] = {(void *)0xf5};
 static void *queue_unknown[1] = {(void *)0xf0};
 
 static void reset(uint32_t delay_us) {
@@ -154,6 +155,9 @@ int main(void) {
     hami_device_dispatch_t *grp = add_device(dev_i, "vkQueueSubmit2", 0);
     grp->group_count = 2;
     grp->group[1] = MEMBER_PHYS;
+    hami_device_dispatch_t *grp_transient = add_device(dev_j, "vkQueueSubmit2", HAMI_VK_TRANSIENT);
+    grp_transient->group_count = 2;
+    grp_transient->group[1] = MEMBER_PHYS;
 
     VkSubmitInfo info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
     VkSubmitInfo2 info2 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
@@ -278,6 +282,16 @@ int main(void) {
     cb.deviceMask = 0x1;
     hami_vkQueueSubmit2((VkQueue)queue_i, 1, &group_submit2, fence);
     CHECK(g_delay_devs == 1u && g_slept_before_next == 10000, "vkQueueSubmit2 waits only for the masked members");
+
+    reset(0);
+    g_member_delay_us = 40000;
+    g_resolve_result = HAMI_VK_TRANSIENT;
+    int resolves = g_resolve_calls, resolved = g_resolved_calls;
+    group_info.pCommandBufferDeviceMasks = &member_only;
+    hami_vkQueueSubmit((VkQueue)queue_j, 1, &group_submit, fence);
+    CHECK(g_delay_devs == 1u << MEMBER_DEV && g_slept_before_next == 40000 && g_resolve_calls == resolves &&
+              g_resolved_calls == resolved,
+          "a group whose creator is not resolved yet waits for the member a submit selects");
 
     printf("vulkan submit hook tests passed\n");
     return 0;
