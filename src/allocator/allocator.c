@@ -487,25 +487,25 @@ int add_chunk(CUdeviceptr *address, size_t size) {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
 
-    /* GPU allocation outside lock, the expensive part */
+    if (new_allocated_list_entry(&e, 0, charge, dev) != 0) {
+        release_device_memory(dev, charge);
+        memory_op_leave();
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+
+    /* GPU allocation stays outside the shared-region and allocator locks. */
     res = cuMemoryAllocate(address, size, NULL);
     if (res != CUDA_SUCCESS) {
         LOG_ERROR("cuMemoryAllocate failed res=%d", res);
+        free(e->entry);
+        free(e);
         release_device_memory(dev, charge);
         memory_op_leave();
         return res;
     }
 
-    /* Local list tracking only — usage already reserved */
     current_chunk_owner(&owner, &owner_id);
     pthread_mutex_lock(&mutex);
-    if (new_allocated_list_entry(&e, 0, charge, dev) != 0) {
-        pthread_mutex_unlock(&mutex);
-        cuMemoryFree(*address);
-        release_device_memory(dev, charge);
-        memory_op_leave();
-        return -1;
-    }
     e->entry->address = *address;
     e->entry->ctx = owner;
     e->entry->ctx_id = owner_id;
