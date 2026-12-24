@@ -202,13 +202,15 @@ static int vk_nvml_device(int dev, nvmlDevice_t *out) {
     return nvmlDeviceGetHandleByUUID(s, out) == NVML_SUCCESS ? 0 : -1;
 }
 
+/* A failed query counts as a context: no PID is better than someone else's. */
 static int has_cuda_context(int dev) {
     CUdevice cu;
     unsigned int flags = 0;
     int active = 0;
-    if (cuDeviceGet(&cu, dev) != CUDA_SUCCESS) return 0;
-    return (cuDevicePrimaryCtxGetState(cu, &flags, &active) == CUDA_SUCCESS && active) ||
-           created_context_on(cu);
+    if (!cuda_driver_loaded()) return 0;
+    if (cuDeviceGet(&cu, dev) != CUDA_SUCCESS || cuDevicePrimaryCtxGetState(cu, &flags, &active) != CUDA_SUCCESS)
+        return 1;
+    return active || created_context_on(cu);
 }
 
 static int own_pid_on(int dev) {

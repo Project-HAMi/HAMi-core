@@ -38,11 +38,12 @@ CUresult cuDeviceGetUuid(CUuuid *uuid, CUdevice dev) {
 
 /* Contexts this process holds on the GPU, which put it in NVML's list. */
 static int g_primary_active, g_created_on;
+static CUresult g_state_result;
 CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, int *active) {
     (void)dev;
     *flags = 0;
     *active = g_primary_active;
-    return CUDA_SUCCESS;
+    return g_state_result;
 }
 int created_context_on(int dev) {
     (void)dev;
@@ -143,6 +144,7 @@ static void reset(void) {
     g_has_device = g_primary_active = g_created_on = 0;
     g_cuda_loaded = 1;
     g_index_asked = -1;
+    g_state_result = CUDA_SUCCESS;
 }
 
 static void probe(int dev, int created) {
@@ -240,6 +242,26 @@ int main(void) {
         probe(0, 1);
         check(g_set_calls == 0 && pidfound == 0 && g_queries == 0 && g_postinit_locks == 0, what[kind]);
     }
+
+    reset();
+    g_pid_ns = "pid:[4026532123]";
+    g_state_result = CUDA_ERROR_INVALID_CONTEXT;
+    g_n_before = 1;
+    g_before[0] = 500;
+    g_n_after = 2;
+    g_after[0] = 500;
+    g_after[1] = 4242;
+    probe(0, 1);
+    check(g_set_calls == 0 && pidfound == 0, "an unknown CUDA context state takes no new PID in a PID namespace");
+
+    reset();
+    g_pid_ns = "pid:[4026532123]";
+    g_cuda_loaded = 0;
+    g_state_result = CUDA_ERROR_NOT_INITIALIZED;
+    g_n_after = 1;
+    g_after[0] = 4242;
+    probe(0, 1);
+    check(g_host_pid == 4242 && pidfound == 1, "without libcuda no CUDA context can hold the GPU");
 
     reset();
     g_has_device = 1;
