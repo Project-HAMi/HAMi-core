@@ -20,6 +20,7 @@
 int pidfound;
 
 int cuda_driver_loaded(void) { return 1; }
+nvmlReturn_t nvmlInit_v2(void) { return NVML_SUCCESS; }
 CUresult cuInit(unsigned int flags) {
     (void)flags;
     return CUDA_SUCCESS;

@@ -17,8 +17,9 @@ extern "C" {
 
 /* Runs HAMi-core's cuInit path (shared region, device maps) until it
  * succeeds once. Vulkan-only processes never call cuInit themselves.
+ * Without libcuda it initializes through NVML instead.
  * Returns 0 once initialized, -2 when the process has no CUDA device (final;
- * cuInit is not called again), and -1 while cuInit keeps failing. */
+ * cuInit is not called again), and -1 while initialization keeps failing. */
 int hami_core_init(void);
 
 /* Checks the limit and records `size` bytes on `dev`. Each check-and-add

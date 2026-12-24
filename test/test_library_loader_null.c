@@ -63,6 +63,13 @@ int __wrap_dlclose(void *handle) {
     return 0;
 }
 
+nvmlReturn_t nvmlDeviceGetCount(unsigned int *count);
+
+static nvmlReturn_t legacy_count(unsigned int *count) {
+    *count = 1;
+    return NVML_SUCCESS;
+}
+
 static void *stub_dlsym(void *handle, const char *symbol) {
     if (handle == NULL) {
         g_dlsym_null_handle_calls++;
@@ -82,6 +89,7 @@ static void *stub_dlsym(void *handle, const char *symbol) {
     if (strcmp(symbol, "cuInit") == 0) {
         return &g_fake_cuda_sym;
     }
+    if (strcmp(symbol, "nvmlDeviceGetCount") == 0) return legacy_count;
     if (strcmp(symbol, "nvmlInit") == 0) {
         return &g_fake_nvml_sym;
     }
@@ -186,6 +194,10 @@ int main(void) {
           "nvml loader closes valid dlopen handle");
     check(nvml_library_entry[0].fn_ptr == &g_fake_nvml_sym,
           "nvml loader resolves nvmlInit from valid handle");
+
+    unsigned int count = 0;
+    check(nvmlDeviceGetCount(&count) == NVML_SUCCESS && count == 1,
+          "legacy device count works without nvmlDeviceGetCount_v2");
 
     /* 6. load_nvml_libraries() with NULL real_dlsym must find the real dlsym
      * by itself. dlopen() fails here, so only the versioned RTLD_NEXT lookup

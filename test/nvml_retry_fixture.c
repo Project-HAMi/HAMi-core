@@ -13,6 +13,7 @@
  * NVML_FIXTURE_INIT_FAILS_FIRST=<n> makes its first n calls fail instead.
  * NVML_FIXTURE_COUNT_FAILS makes nvmlDeviceGetCount_v2 fail.
  * NVML_FIXTURE_COUNT_FAILS_FIRST=<n> makes its first n calls fail.
+ * NVML_FIXTURE_COUNT=<n> makes nvmlDeviceGetCount_v2 report n GPUs.
  * NVML_FIXTURE_GPU0_FAILS denies access to GPU 0, as NVML does for a device
  * without permission: the v2 lookup fails for index 0, and the legacy v1
  * lookup skips the device, so v1 index 0 is GPU 1. */
@@ -47,7 +48,8 @@ nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count) {
     if (getenv("NVML_FIXTURE_COUNT_FAILS") != NULL) return NVML_ERROR_UNKNOWN;
     const char *fails = getenv("NVML_FIXTURE_COUNT_FAILS_FIRST");
     if (fails != NULL && count_calls++ < atoi(fails)) return NVML_ERROR_UNKNOWN;
-    *count = 2;
+    const char *n = getenv("NVML_FIXTURE_COUNT");
+    *count = n != NULL ? (unsigned int)atoi(n) : 2;
     return NVML_SUCCESS;
 }
 

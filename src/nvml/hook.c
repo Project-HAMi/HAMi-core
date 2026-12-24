@@ -448,7 +448,7 @@ nvmlReturn_t nvmlDeviceGetHandleByUUID ( const char* uuid, nvmlDevice_t* device 
 }
 
 nvmlReturn_t nvmlDeviceGetCount ( unsigned int* deviceCount ) {
-    return NVML_OVERRIDE_CALL(nvml_library_entry,nvmlDeviceGetCount_v2,deviceCount);
+    return NVML_OVERRIDE_CALL(nvml_library_entry,nvmlDeviceGetCount,deviceCount);
 }
 
 nvmlReturn_t nvmlDeviceGetCount_v2 ( unsigned int* deviceCount ) {

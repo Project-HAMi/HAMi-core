@@ -46,6 +46,13 @@ static void register_atfork(void) {
     pthread_atfork(NULL, NULL, core_after_fork_child);
 }
 
+/* No libcuda: initialize through NVML. */
+static int core_init_nocuda(void) {
+    if (nvmlInit_v2() != NVML_SUCCESS) return CORE_PENDING;
+    ensure_post_init();
+    return CORE_READY;
+}
+
 static int core_state_result(int state) {
     if (state == CORE_READY) return 0;
     if (state == CORE_NO_DEVICE) return -2;
@@ -66,10 +73,8 @@ HAMI_EXPORT int hami_core_init(void) {
      * handler so a cancellation does not leave g_core_lock held forever. */
     pthread_mutex_lock(&g_core_lock);
     pthread_cleanup_push((void (*)(void *))pthread_mutex_unlock, &g_core_lock);
-    /* Without libcuda.so.1 there is no CUDA device, and the driver is not
-     * loaded again later. */
     if (g_core_ready == CORE_PENDING && !cuda_driver_loaded()) {
-        __atomic_store_n(&g_core_ready, CORE_NO_DEVICE, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_core_ready, core_init_nocuda(), __ATOMIC_RELEASE);
     } else if (g_core_ready == CORE_PENDING) {
         CUresult res = cuInit(0);
         if (res == CUDA_SUCCESS) {
@@ -336,6 +341,28 @@ static void format_cuda_uuid(const CUuuid *u, char out[48]) {
              b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
 }
 
+/* CUDA ordinal from CUDA_VISIBLE_DEVICES without libcuda. UUID, MIG and
+ * indices past CUDA_DEVICE_MAX_COUNT stay untracked (-1). */
+static int nocuda_nvml_to_cuda(unsigned int nvml_index) {
+    unsigned int nvml_count = 0;
+    if (nvmlDeviceGetCount_v2(&nvml_count) != NVML_SUCCESS) return -2;
+    if (nvml_index >= nvml_count || nvml_index >= CUDA_DEVICE_MAX_COUNT) return -1;
+    const char *p = getenv("CUDA_VISIBLE_DEVICES");
+    if (p == NULL) return (int)nvml_index;
+    for (int cuda = 0; *p != '\0' && cuda < CUDA_DEVICE_MAX_COUNT; cuda++) {
+        if (strncmp(p, "GPU-", 4) == 0 || strncmp(p, "MIG-", 4) == 0) return -1;
+        char *end;
+        int64_t v = strtol(p, &end, 10);
+        if (end == p || (*end != ',' && *end != '\0') ||
+            v < 0 || v >= nvml_count) {
+            break;
+        }
+        if ((unsigned int)v == nvml_index) return cuda;
+        p = *end == ',' ? end + 1 : end;
+    }
+    return -1;
+}
+
 HAMI_EXPORT int hami_core_nvml_to_cuda(unsigned int nvml_index) {
     /* The limit slots are valid only after a successful cuInit. With no
      * CUDA device at all, no device can match: report a miss, not a
@@ -343,6 +370,7 @@ HAMI_EXPORT int hami_core_nvml_to_cuda(unsigned int nvml_index) {
     int init = hami_core_init();
     if (init == -2) return -1;
     if (init != 0) return -2;
+    if (!cuda_driver_loaded()) return nocuda_nvml_to_cuda(nvml_index);
 
     /* Match the device by UUID, not by enumeration index. NVML and CUDA may
      * enumerate GPUs in different orders, and CUDA_VISIBLE_DEVICES may hold

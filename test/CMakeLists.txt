@@ -92,7 +92,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_utilization_watcher.c
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
             add_dependencies(${TEST_TARGET_NAME} broker_nvml_fixture)
-        elseif (TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry")
+        elseif (TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry"
+                OR TEST_TARGET_NAME STREQUAL "test_core_nocuda")
             add_executable(${TEST_TARGET_NAME}
                 ${TEST_SCRIPT}
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_memory_limit.c
@@ -104,6 +105,10 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             # Re-collect on every lookup so the recover case needs no sleep.
             target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
                 UUID_RECOLLECT_INTERVAL_MS=0)
+            if (TEST_TARGET_NAME STREQUAL "test_core_nocuda")
+                target_sources(${TEST_TARGET_NAME} PRIVATE
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../src/hami_core_export.c)
+            endif()
         elseif (TEST_TARGET_NAME STREQUAL "test_hostpid_broker_concurrency")
             add_executable(${TEST_TARGET_NAME}
                 ${TEST_SCRIPT}
@@ -114,13 +119,6 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
             target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
                 HOSTPID_FALLBACK_LOCK_TESTING)
-        elseif (TEST_TARGET_NAME STREQUAL "test_core_nocuda")
-            add_executable(${TEST_TARGET_NAME}
-                ${TEST_SCRIPT}
-                ${CMAKE_CURRENT_SOURCE_DIR}/../src/hami_core_export.c
-                ${CMAKE_CURRENT_SOURCE_DIR}/../src/hostpid_broker.c
-                ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_memory_limit.c
-                ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
         elseif (TEST_TARGET_NAME STREQUAL "test_hostpid_broker_init")
             add_executable(${TEST_TARGET_NAME}
                 ${TEST_SCRIPT}
@@ -144,7 +142,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
                 OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
                 OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
-                OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry")
+                OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry"
+                OR TEST_TARGET_NAME STREQUAL "test_core_nocuda")
             # A file nothing creates, so no override can move the cache path
             # this test inspects.
             target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
@@ -747,10 +746,13 @@ set_tests_properties(nvml_map_restore_retry nvml_map_restore_populated
     PROPERTIES TIMEOUT 10
     ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:nvml_retry_fixture>")
 
-# Without libcuda.so.1 (a graphics-only container) HAMi-core reports no CUDA
-# device and never calls the CUDA driver.
-add_test(NAME core_nocuda COMMAND test_core_nocuda)
-set_tests_properties(core_nocuda PROPERTIES TIMEOUT 10)
+# Without libcuda.so.1, HAMi-core works through NVML alone.
+foreach(NOCUDA_MODE init reorder identity stop uuid mixed negative empty wide)
+    add_test(NAME core_nocuda_${NOCUDA_MODE} COMMAND test_core_nocuda ${NOCUDA_MODE})
+    set_tests_properties(core_nocuda_${NOCUDA_MODE} PROPERTIES
+        TIMEOUT 10
+        ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:nvml_retry_fixture>")
+endforeach()
 
 add_test(NAME hostpid_broker
     COMMAND test_hostpid_broker)
