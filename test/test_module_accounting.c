@@ -1479,15 +1479,21 @@ static CUresult stub_kernel_get_attribute(int *pi, CUfunction_attribute attrib, 
 
 /* One SM of 1024 threads: with the fake stack's 1 KiB per byte, the stack
  * growth estimate matches what the fake driver adds. */
+static int fake_sm_count = 1;
+
 static CUresult stub_device_get_attribute(int *pi, CUdevice_attribute attrib, CUdevice dev) {
     (void)dev;
-    *pi = attrib == CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT ? 1
+    *pi = attrib == CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT ? fake_sm_count
         : attrib == CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR ? 1024 : 0;
     return CUDA_SUCCESS;
 }
 
 /* A stack limit another thread sets while a launch is being dispatched. */
 static size_t fake_set_stack_during_launch;
+
+/* Process memory samples fail from the dispatch on, so nothing after the
+ * launch can be measured. */
+static int fake_fail_samples_from_dispatch;
 
 /* The driver rejects an empty grid or block before it touches the stack. */
 static int fake_empty_launch(unsigned int gx, unsigned int gy, unsigned int gz,
@@ -1512,6 +1518,11 @@ static CUresult stub_launch_kernel(CUfunction f, unsigned int gx, unsigned int g
     launch_calls++;
     if (fake_empty_launch(gx, gy, gz, bx, by, bz)) {
         return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (fake_fail_samples_from_dispatch) {
+        fake_fail_samples_from_dispatch = 0;
+        nvml_fail_sample = nvml_samples + 1;
+        nvml_fail_count = 16;
     }
     if (fake_set_stack_during_launch != 0) {
         size_t value = fake_set_stack_during_launch;
@@ -4067,6 +4078,87 @@ static int test_launch_local_memory_other_capture(void) {
     return 0;
 }
 
+/* A rejected launch refunds what its raise was charged, not a new
+ * estimate: here the estimate is twice the measured raise and the rollback
+ * cannot be measured, and the context's earlier charge stays. */
+static int test_launch_local_memory_rollback_refunds_charge(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    current_ctx = (CUcontext)(uintptr_t)0xd00;
+    fake_stack_limit = 1024;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGetAttribute)].fn_ptr =
+        (void *)stub_device_get_attribute;
+    fake_sm_count = 2;
+    CUfunction small = (CUfunction)(uintptr_t)0x8200;
+    CUfunction big = (CUfunction)(uintptr_t)0x8300;
+    set_fake_local(small, 16 * 1024);
+    set_fake_local(big, 64 * 1024);
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(LAUNCH1(small) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 15 * MIB);
+
+    next_launch_result = CUDA_ERROR_INVALID_VALUE;
+    fake_fail_samples_from_dispatch = 1;
+    REQUIRE(LAUNCH1(big) == CUDA_ERROR_INVALID_VALUE);
+    next_launch_result = CUDA_SUCCESS;
+    nvml_fail_sample = 0;
+    nvml_fail_count = 0;
+    REQUIRE(fake_stack_limit == 16 * 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 15 * MIB);
+
+    fake_sm_count = 1;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGetAttribute)].fn_ptr = NULL;
+    return 0;
+}
+
+/* While another stream captures, launches that need the same growth before
+ * the first one runs are charged it once. A rejected one refunds it only if
+ * none of the launches sharing it ran. */
+static int test_launch_local_memory_shared_pending_growth(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    current_ctx = (CUcontext)(uintptr_t)0xe00;
+    fake_stack_limit = 1024;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGetAttribute)].fn_ptr =
+        (void *)stub_device_get_attribute;
+    fake_capture_per_stream = 1;
+    CUfunction big = (CUfunction)(uintptr_t)0x8400;
+    set_fake_local(big, 64 * 1024);
+    CUstream s = (CUstream)(uintptr_t)0x79;
+    REQUIRE(cuStreamBeginCapture_v2(s, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+
+    launch_stack_raise_t r1, r2, r3;
+    REQUIRE(launch_reserve_local_memory(big, NULL, 0, &r1) == CUDA_SUCCESS);
+    REQUIRE(launch_reserve_local_memory(big, NULL, 0, &r2) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+    /* r2 runs, r1 is rejected: the growth happened, the charge stays. */
+    REQUIRE(launch_finish_local_memory(&r2, CUDA_SUCCESS) == CUDA_SUCCESS);
+    REQUIRE(launch_finish_local_memory(&r1, CUDA_ERROR_INVALID_VALUE) ==
+            CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+
+    /* Both rejected, in either order: refunded once, back to the start. */
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 1024) == CUDA_SUCCESS);
+    base = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(launch_reserve_local_memory(big, NULL, 0, &r1) == CUDA_SUCCESS);
+    REQUIRE(launch_reserve_local_memory(big, NULL, 0, &r2) == CUDA_SUCCESS);
+    REQUIRE(launch_reserve_local_memory(big, NULL, 0, &r3) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+    REQUIRE(launch_finish_local_memory(&r1, CUDA_ERROR_INVALID_VALUE) ==
+            CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(launch_finish_local_memory(&r3, CUDA_ERROR_INVALID_VALUE) ==
+            CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+    REQUIRE(launch_finish_local_memory(&r2, CUDA_ERROR_INVALID_VALUE) ==
+            CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+
+    CUgraph g = NULL;
+    (void)cuStreamEndCapture(s, &g);
+    fake_capture_per_stream = 0;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGetAttribute)].fn_ptr = NULL;
+    return 0;
+}
+
 /* A limit another thread sets while the launch is dispatched is kept when
  * the launch fails: the rollback only undoes this launch's own raise. */
 static int test_launch_local_memory_rollback_keeps_other_change(void) {
@@ -4578,6 +4670,10 @@ static int run_tests(void) {
                                      "launch_local_memory_other_capture");
     extra_fails += run_isolated_case(test_launch_local_memory_rollback_keeps_other_change,
                                      "launch_local_memory_rollback_keeps_other_change");
+    extra_fails += run_isolated_case(test_launch_local_memory_rollback_refunds_charge,
+                                     "launch_local_memory_rollback_refunds_charge");
+    extra_fails += run_isolated_case(test_launch_local_memory_shared_pending_growth,
+                                     "launch_local_memory_shared_pending_growth");
 #endif
     REQUIRE(extra_fails == 0);
 

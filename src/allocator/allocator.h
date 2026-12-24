@@ -312,8 +312,10 @@ typedef struct {
     CUcontext ctx;       /* the launch context */
     uint64_t limit_gen;  /* stack limit changes seen right after the raise */
     int64_t estimated;   /* charged without a limit change (another capture) */
+    int64_t charged;     /* what the raise was charged, refunded on rollback */
     cuuint64_t ctx_id;
     CUdevice dev;
+    int pending;         /* holds a use of the context's pending stack growth */
 } launch_stack_raise_t;
 CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, int empty_launch,
                                      launch_stack_raise_t *raise);
