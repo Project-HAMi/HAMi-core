@@ -289,6 +289,14 @@ static CUresult stub_cuMemFreeAsync(CUdeviceptr dptr, CUstream stream) {
     return g_free_result;
 }
 
+static CUresult stub_cuMemAlloc_v2(CUdeviceptr *ptr, size_t size) {
+    return stub_cuMemAllocAsync(ptr, size, NULL);
+}
+
+static CUresult stub_cuMemFree_v2(CUdeviceptr ptr) {
+    return stub_cuMemFreeAsync(ptr, NULL);
+}
+
 static CUresult stub_cuDeviceGetCount(int *count) {
     *count = g_device_count;
     return CUDA_SUCCESS;
@@ -886,6 +894,54 @@ static void test_pool_owner_beats_stream_device(allocated_list *list) {
     check_eq("host pool create malloc-fail heap leaks", leaked, 0);
 }
 
+static void test_mixed_frees(allocated_list *list) {
+    allocated_list sync_list = {0};
+    CUdeviceptr ptr = 0;
+    reset_state(list);
+    device_overallocated = &sync_list;
+    g_limit[1] = 100 * MIB;
+
+    /* The stream owns the allocation on device 1, while device 0 is current. */
+    check_eq("async alloc", cuMemAllocAsync(&ptr, 50 * MIB, g_stream1), CUDA_SUCCESS);
+    g_free_result = CUDA_ERROR_INVALID_CONTEXT;
+    check_eq("sync free failure", cuMemFree(ptr), CUDA_ERROR_INVALID_CONTEXT);
+    check_u64("async charge retained", g_usage[1], 50 * MIB);
+    check_u64("pool limit retained", list->limit, 50 * MIB);
+    g_free_result = CUDA_SUCCESS;
+    check_eq("sync free retry", cuMemFree(ptr), CUDA_SUCCESS);
+    check_u64("async charge refunded", g_usage[1], 0);
+    check_u64("pool limit refunded", list->limit, 0);
+    check_u64("async entry removed", list->length, 0);
+
+    /* Reuse the same pool. Its 50 MiB high-water mark leaves only 10 MiB
+     * to charge for the second request, even though it asks for 20 MiB. */
+    CUdeviceptr first = 0;
+    check_eq("reuse pool", cuMemAllocAsync(&first, 40 * MIB, g_stream1), CUDA_SUCCESS);
+    check_u64("pool charged again", list->limit, 40 * MIB);
+    check_eq("explicit pool alloc",
+             cuMemAllocFromPoolAsync(&ptr, 20 * MIB, g_default_pool1, g_stream1),
+             CUDA_SUCCESS);
+    check_u64("partial charge", g_usage[1], 50 * MIB);
+    check_eq("sync free from pool", cuMemFree(ptr), CUDA_SUCCESS);
+    check_u64("partial refund", g_usage[1], 40 * MIB);
+    check_eq("sync free first", cuMemFree(first), CUDA_SUCCESS);
+    check_u64("explicit pool refunded", g_usage[1], 0);
+    check_u64("pool entry removed", list->length, 0);
+
+    check_eq("sync alloc", cuMemAlloc(&ptr, 8 * MIB), CUDA_SUCCESS);
+    g_free_result = CUDA_ERROR_INVALID_HANDLE;
+    check_eq("async free failure", cuMemFreeAsync(ptr, g_stream1), CUDA_ERROR_INVALID_HANDLE);
+    check_u64("sync charge retained", g_usage[0], 8 * MIB);
+    g_free_result = CUDA_SUCCESS;
+    check_eq("async free retry", cuMemFreeAsync(ptr, g_stream1), CUDA_SUCCESS);
+    check_u64("sync charge refunded", g_usage[0], 0);
+    check_u64("sync entry removed", sync_list.length, 0);
+    check_eq("one driver call per free", g_free_calls, 6);
+
+    reset_state(&sync_list);
+    device_overallocated = NULL;
+}
+
 int main(void) {
     allocated_list async_list = {0};
     int stream_tag = 0;
@@ -923,6 +979,8 @@ int main(void) {
     g_host_numa_pool = host_numa_ptr;
     device_allocasync = &async_list;
 
+    cuda_library_entry[OVERRIDE_cuMemAlloc_v2].fn_ptr = stub_cuMemAlloc_v2;
+    cuda_library_entry[OVERRIDE_cuMemFree_v2].fn_ptr = stub_cuMemFree_v2;
     cuda_library_entry[OVERRIDE_cuDeviceGetCount].fn_ptr =
         stub_cuDeviceGetCount;
     cuda_library_entry[OVERRIDE_cuDeviceGetDefaultMemPool].fn_ptr =
@@ -951,6 +1009,7 @@ int main(void) {
     test_pool_async_stream_device_and_no_context(&async_list);
     test_null_dptr_forwarded(&async_list);
     test_failure_paths_no_leaks(&async_list);
+    test_mixed_frees(&async_list);
 
     reset_state(&async_list);
     device_allocasync = NULL;

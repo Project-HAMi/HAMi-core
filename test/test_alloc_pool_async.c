@@ -3,7 +3,7 @@
 // must be tracked by libvgpu so the matching cuMemFreeAsync is accepted.
 //
 // Mechanism (src/cuda/memory.c + src/allocator/allocator.c):
-//   cuMemFreeAsync() -> free_raw_async() -> remove_chunk_async() walks the
+//   cuMemFreeAsync() -> free_raw_async() first checks the
 //   device_allocasync list for the pointer. cuMemAllocAsync() and
 //   cuMemAllocFromPoolAsync() (via allocate_from_pool_async_raw) both register
 //   there, so both frees must return CUDA_SUCCESS.
