@@ -29,17 +29,23 @@ VKAPI_ATTR VkResult VKAPI_CALL hami_vkQueueSubmit2(VkQueue, uint32_t, const VkSu
 static uint32_t g_delay_us;
 static int g_delay_calls;
 static int g_delay_dev;
+static uint32_t g_delay_devs;  /* bit per GPU asked about */
+/* Device group member: physical device MEMBER_PHYS is GPU MEMBER_DEV, which waits g_member_delay_us. */
+#define MEMBER_PHYS ((VkPhysicalDevice)0x2)
+#define MEMBER_DEV 5
+static uint32_t g_member_delay_us;
 uint32_t hami_core_vk_submit_delay_us(int dev) {
     g_delay_calls++;
     g_delay_dev = dev;
-    return g_delay_us;
+    g_delay_devs |= 1u << dev;
+    return dev == MEMBER_DEV ? g_member_delay_us : g_delay_us;
 }
 
 /* GPU lookup for a device created before its GPU was resolved. */
 static int g_resolve_result = HAMI_VK_TRANSIENT;
 static int g_resolve_calls;
 int hami_vk_physdev_index(VkPhysicalDevice p) {
-    (void)p;
+    if (p == MEMBER_PHYS) return MEMBER_DEV;
     g_resolve_calls++;
     return g_resolve_result;
 }
@@ -111,12 +117,15 @@ static void *dev_e[1] = {(void *)0xe0}, *queue_e[1] = {(void *)0xe0};
 static void *dev_f[1] = {(void *)0xf1}, *queue_f[1] = {(void *)0xf1};
 static void *dev_g[1] = {(void *)0xf2};
 static void *dev_h[1] = {(void *)0xf3}, *queue_h[1] = {(void *)0xf3};
+static void *dev_i[1] = {(void *)0xf4}, *queue_i[1] = {(void *)0xf4};
 static void *queue_unknown[1] = {(void *)0xf0};
 
 static void reset(uint32_t delay_us) {
     g_delay_us = delay_us;
     g_delay_calls = 0;
     g_delay_dev = -1;
+    g_delay_devs = 0;
+    g_member_delay_us = 0;
     g_next_calls = 0;
     g_sleeps = 0;
     g_interrupts = 0;
@@ -124,11 +133,12 @@ static void reset(uint32_t delay_us) {
     g_slept_before_next = -1;
 }
 
-static void add_device(void **dev, const char *submit2_name, int cuda_dev) {
+static hami_device_dispatch_t *add_device(void **dev, const char *submit2_name, int cuda_dev) {
     g_submit2_name = submit2_name;
     hami_device_dispatch_t *d = hami_device_register((VkDevice)dev, (VkPhysicalDevice)0x1, fake_gdpa);
     CHECK(d != NULL, "register device");
     d->cuda_dev = cuda_dev;
+    return d;
 }
 
 int main(void) {
@@ -140,6 +150,10 @@ int main(void) {
     add_device(dev_f, "vkQueueSubmit2", 3);
     add_device(dev_g, "vkQueueSubmit2", 4);
     add_device(dev_h, "vkQueueSubmit2", HAMI_VK_TRANSIENT);
+    /* A device group: the creator (GPU 0) is index 0, MEMBER_PHYS index 1. */
+    hami_device_dispatch_t *grp = add_device(dev_i, "vkQueueSubmit2", 0);
+    grp->group_count = 2;
+    grp->group[1] = MEMBER_PHYS;
 
     VkSubmitInfo info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
     VkSubmitInfo2 info2 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
@@ -224,6 +238,46 @@ int main(void) {
     CHECK(hami_vkQueueSubmit2((VkQueue)queue_e, 1, &info2, fence) == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
               g_next_calls == 1,
           "vkQueueSubmit2KHR stands in for vkQueueSubmit2");
+
+    uint32_t member_only = 0x2, both = 0x3;
+    VkDeviceGroupSubmitInfo group_info = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO,
+                                          .commandBufferCount = 1,
+                                          .pCommandBufferDeviceMasks = &member_only};
+    VkSubmitInfo group_submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &group_info,
+                                 .commandBufferCount = 1};
+    reset(0);
+    g_member_delay_us = 40000;
+    hami_vkQueueSubmit((VkQueue)queue_i, 1, &group_submit, fence);
+    CHECK(g_delay_devs == 1u << MEMBER_DEV && g_slept_before_next == 40000,
+          "a submit to one group member waits for that member's GPU");
+
+    reset(10000);
+    g_member_delay_us = 40000;
+    group_info.pCommandBufferDeviceMasks = &both;
+    hami_vkQueueSubmit((VkQueue)queue_i, 1, &group_submit, fence);
+    CHECK(g_delay_devs == (1u | 1u << MEMBER_DEV) && g_sleeps == 1 && g_slept_before_next == 40000,
+          "a submit to several members waits once, for the longest delay");
+
+    reset(10000);
+    g_member_delay_us = 40000;
+    hami_vkQueueSubmit((VkQueue)queue_i, 1, &info, fence);
+    CHECK(g_delay_devs == 1u && g_slept_before_next == 10000,
+          "without VkDeviceGroupSubmitInfo a group submit runs on device index 0");
+
+    VkCommandBufferSubmitInfo cb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+    VkSubmitInfo2 group_submit2 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                                   .commandBufferInfoCount = 1, .pCommandBufferInfos = &cb};
+    reset(10000);
+    g_member_delay_us = 40000;
+    hami_vkQueueSubmit2((VkQueue)queue_i, 1, &group_submit2, fence);
+    CHECK(g_delay_devs == (1u | 1u << MEMBER_DEV) && g_slept_before_next == 40000,
+          "a deviceMask of 0 runs on every member");
+
+    reset(10000);
+    g_member_delay_us = 40000;
+    cb.deviceMask = 0x1;
+    hami_vkQueueSubmit2((VkQueue)queue_i, 1, &group_submit2, fence);
+    CHECK(g_delay_devs == 1u && g_slept_before_next == 10000, "vkQueueSubmit2 waits only for the masked members");
 
     printf("vulkan submit hook tests passed\n");
     return 0;
