@@ -306,8 +306,14 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
  * driver. raise records a raise, so launch_finish_local_memory can put the
  * old limit back when the launch fails. */
 typedef struct {
-    int raised;
-    size_t old_stack;
+    int raised;          /* the limit was raised for this launch */
+    size_t old_stack;    /* the limit before the raise */
+    size_t new_stack;    /* the limit after it */
+    CUcontext ctx;       /* the launch context */
+    uint64_t limit_gen;  /* stack limit changes seen right after the raise */
+    int64_t estimated;   /* charged without a limit change (another capture) */
+    cuuint64_t ctx_id;
+    CUdevice dev;
 } launch_stack_raise_t;
 CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, int empty_launch,
                                      launch_stack_raise_t *raise);

@@ -1036,10 +1036,15 @@ static CUresult stub_device_graph_mem_trim(CUdevice dev) {
     return CUDA_SUCCESS;
 }
 
+/* With fake_capture_per_stream set, only the stream that began the capture
+ * reports one, so launches on other streams run while it is open. */
+static int fake_capture_per_stream;
+static CUstream fake_capture_stream;
+
 static CUresult stub_stream_begin_capture(CUstream stream,
                                           CUstreamCaptureMode mode) {
-    (void)stream;
     (void)mode;
+    fake_capture_stream = stream;
     fake_capturing = 1;
     fake_capture_id = 42;
     fake_capture_graph = (CUgraph)(uintptr_t)0x3333;
@@ -1120,8 +1125,7 @@ static CUresult stub_mempool_get_attr(CUmemoryPool pool,
 static CUresult stub_stream_get_capture_info_v2(
     CUstream stream, CUstreamCaptureStatus *status_out, cuuint64_t *id_out,
     CUgraph *graph_out, const CUgraphNode **deps_out, size_t *num_deps_out) {
-    (void)stream;
-    if (fake_capturing) {
+    if (fake_capturing && (!fake_capture_per_stream || stream == fake_capture_stream)) {
         if (status_out != NULL) *status_out = CU_STREAM_CAPTURE_STATUS_ACTIVE;
         if (id_out != NULL) *id_out = fake_capture_id;
         if (graph_out != NULL) *graph_out = fake_capture_graph;
@@ -1418,7 +1422,8 @@ static CUresult stub_kernel_get_function(CUfunction *func, CUkernel kernel) {
 static CUfunction fake_local_fn[FAKE_LOCAL_FNS];
 static int fake_local_bytes[FAKE_LOCAL_FNS];
 static int fake_local_is_kernel[FAKE_LOCAL_FNS];
-static int func_attr_calls;
+/* Concurrent launch tests reach the attribute stub from several threads. */
+static _Atomic int func_attr_calls;
 static int kernel_attr_calls;
 
 static void set_fake_local_handle(CUfunction f, int bytes, int is_kernel) {
@@ -1472,6 +1477,18 @@ static CUresult stub_kernel_get_attribute(int *pi, CUfunction_attribute attrib, 
     return CUDA_SUCCESS;
 }
 
+/* One SM of 1024 threads: with the fake stack's 1 KiB per byte, the stack
+ * growth estimate matches what the fake driver adds. */
+static CUresult stub_device_get_attribute(int *pi, CUdevice_attribute attrib, CUdevice dev) {
+    (void)dev;
+    *pi = attrib == CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT ? 1
+        : attrib == CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR ? 1024 : 0;
+    return CUDA_SUCCESS;
+}
+
+/* A stack limit another thread sets while a launch is being dispatched. */
+static size_t fake_set_stack_during_launch;
+
 /* The driver rejects an empty grid or block before it touches the stack. */
 static int fake_empty_launch(unsigned int gx, unsigned int gy, unsigned int gz,
                              unsigned int bx, unsigned int by, unsigned int bz) {
@@ -1495,6 +1512,13 @@ static CUresult stub_launch_kernel(CUfunction f, unsigned int gx, unsigned int g
     launch_calls++;
     if (fake_empty_launch(gx, gy, gz, bx, by, bz)) {
         return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (fake_set_stack_during_launch != 0) {
+        size_t value = fake_set_stack_during_launch;
+        fake_set_stack_during_launch = 0;
+        if (cuCtxSetLimit(CU_LIMIT_STACK_SIZE, value) != CUDA_SUCCESS) {
+            return CUDA_ERROR_UNKNOWN;
+        }
     }
     if (next_launch_result != CUDA_SUCCESS) {
         return next_launch_result;
@@ -3939,6 +3963,126 @@ static int test_launch_local_memory_runtime_kernel(void) {
     return 0;
 }
 
+/* A launch on a stream of another context raises and charges that context's
+ * stack, with that context made current for it and the caller's put back. */
+static int test_launch_local_memory_other_context(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    CUcontext mine = (CUcontext)(uintptr_t)0x800;
+    other_stream_ctx = (CUcontext)(uintptr_t)0x900;
+    current_ctx = other_stream_ctx;
+    fake_stack_limit = 1024;
+    current_ctx = mine;
+    fake_stack_limit = 1024;
+    CUfunction big = (CUfunction)(uintptr_t)0x7b00;
+    set_fake_local(big, 64 * 1024);
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    int sets = ctx_set_limit_calls;
+    REQUIRE(cuLaunchKernel(big, 1, 1, 1, 1, 1, 1, 0, OTHER_CTX_STREAM, NULL, NULL) ==
+            CUDA_SUCCESS);
+    REQUIRE(ctx_set_limit_calls == sets + 1);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+    REQUIRE(current_ctx == mine);
+    REQUIRE(pushed_depth == 0);
+    REQUIRE(fake_stack_limit == 1024);
+    current_ctx = other_stream_ctx;
+    REQUIRE(fake_stack_limit == 64 * 1024);
+    current_ctx = mine;
+    return 0;
+}
+
+/* Retries of a limit sample (LIMIT_SAMPLE_ATTEMPTS in src/cuda/event.c). */
+#define LIMIT_SAMPLE_ATTEMPTS_FOR_TEST 3
+
+/* A raise that cannot be measured is charged at the estimate (stack bytes
+ * times the threads the device holds), and over the quota it is refused. */
+static int test_launch_local_memory_unmeasured(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    current_ctx = (CUcontext)(uintptr_t)0xa00;
+    fake_stack_limit = 1024;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGetAttribute)].fn_ptr =
+        (void *)stub_device_get_attribute;
+    CUfunction big = (CUfunction)(uintptr_t)0x7c00;
+    CUfunction huge = (CUfunction)(uintptr_t)0x7d00;
+    set_fake_local(big, 64 * 1024);
+    set_fake_local(huge, 1024 * 1024);
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+
+    fail_sample_after_launch = 0;
+    nvml_fail_sample = nvml_samples + 2;  /* the sample after the raise */
+    nvml_fail_count = LIMIT_SAMPLE_ATTEMPTS_FOR_TEST;
+    REQUIRE(LAUNCH1(big) == CUDA_SUCCESS);
+    nvml_fail_sample = 0;
+    nvml_fail_count = 0;
+    REQUIRE(fake_stack_limit == 64 * 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+
+    nvml_fail_sample = nvml_samples + 2;
+    nvml_fail_count = LIMIT_SAMPLE_ATTEMPTS_FOR_TEST;
+    REQUIRE(LAUNCH1(huge) == CUDA_ERROR_OUT_OF_MEMORY);
+    nvml_fail_sample = 0;
+    nvml_fail_count = 0;
+    REQUIRE(fake_stack_limit == 64 * 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGetAttribute)].fn_ptr = NULL;
+    return 0;
+}
+
+/* While another stream captures, a launch elsewhere is charged the estimate
+ * without a limit change (which could invalidate that capture), refused over
+ * the quota, and refunded when the driver rejects it. */
+static int test_launch_local_memory_other_capture(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    current_ctx = (CUcontext)(uintptr_t)0xb00;
+    fake_stack_limit = 1024;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGetAttribute)].fn_ptr =
+        (void *)stub_device_get_attribute;
+    fake_capture_per_stream = 1;
+    CUfunction big = (CUfunction)(uintptr_t)0x7e00;
+    CUfunction huge = (CUfunction)(uintptr_t)0x7f00;
+    set_fake_local(big, 64 * 1024);
+    set_fake_local(huge, 1024 * 1024);
+    CUstream s = (CUstream)(uintptr_t)0x78;
+    REQUIRE(cuStreamBeginCapture_v2(s, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    int sets = ctx_set_limit_calls;
+
+    next_launch_result = CUDA_ERROR_INVALID_VALUE;
+    REQUIRE(LAUNCH1(big) == CUDA_ERROR_INVALID_VALUE);
+    next_launch_result = CUDA_SUCCESS;
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+
+    REQUIRE(LAUNCH1(huge) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(fake_stack_limit == 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+
+    REQUIRE(LAUNCH1(big) == CUDA_SUCCESS);
+    REQUIRE(ctx_set_limit_calls == sets);
+    REQUIRE(fake_stack_limit == 64 * 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+
+    CUgraph g = NULL;
+    (void)cuStreamEndCapture(s, &g);
+    fake_capture_per_stream = 0;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGetAttribute)].fn_ptr = NULL;
+    return 0;
+}
+
+/* A limit another thread sets while the launch is dispatched is kept when
+ * the launch fails: the rollback only undoes this launch's own raise. */
+static int test_launch_local_memory_rollback_keeps_other_change(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    current_ctx = (CUcontext)(uintptr_t)0xc00;
+    fake_stack_limit = 1024;
+    CUfunction big = (CUfunction)(uintptr_t)0x8100;
+    set_fake_local(big, 64 * 1024);
+    fake_set_stack_during_launch = 128 * 1024;
+    next_launch_result = CUDA_ERROR_INVALID_VALUE;
+    REQUIRE(LAUNCH1(big) == CUDA_ERROR_INVALID_VALUE);
+    next_launch_result = CUDA_SUCCESS;
+    REQUIRE(fake_stack_limit == 128 * 1024);
+    return 0;
+}
+
 /* A launch the driver rejects leaves the stack as without HAMi. An empty grid
  * or block is passed through, so it gets the driver's INVALID_VALUE even when
  * the kernel's stack would not fit the quota. A launch the driver rejects
@@ -4426,6 +4570,14 @@ static int run_tests(void) {
                                      "launch_local_memory_runtime_kernel");
     extra_fails += run_isolated_case(test_launch_local_memory_invalid_launch,
                                      "launch_local_memory_invalid_launch");
+    extra_fails += run_isolated_case(test_launch_local_memory_other_context,
+                                     "launch_local_memory_other_context");
+    extra_fails += run_isolated_case(test_launch_local_memory_unmeasured,
+                                     "launch_local_memory_unmeasured");
+    extra_fails += run_isolated_case(test_launch_local_memory_other_capture,
+                                     "launch_local_memory_other_capture");
+    extra_fails += run_isolated_case(test_launch_local_memory_rollback_keeps_other_change,
+                                     "launch_local_memory_rollback_keeps_other_change");
 #endif
     REQUIRE(extra_fails == 0);
 

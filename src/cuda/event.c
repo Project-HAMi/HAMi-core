@@ -1,4 +1,5 @@
 #include <pthread.h>
+#include <inttypes.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
@@ -283,9 +284,12 @@ static int limit_reserves_memory(CUlimit limit) {
  * Accounting fails
  * the call only when a measured raise does not fit the quota and the old limit
  * can be put back; if it cannot, the raise stays and is charged even over
- * quota. */
+ * quota. A caller that knows what the change costs passes it as estimate,
+ * which is charged (or refunded, when negative) in place of a measurement
+ * that fails. */
 static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
-                                    int have_old, size_t old_value, CUresult res) {
+                                    int have_old, size_t old_value, CUresult res,
+                                    int64_t estimate) {
     if (res != CUDA_SUCCESS) {
         module_load_scope_cleanup(scope);
         return res;
@@ -301,13 +305,20 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
         module_graph_quiesce_leave();
         scope->graph_quiesced = 0;
     }
-    if (!measured) {
-        if (scope->ctx != NULL && scope->dev >= 0) {
+    int64_t delta = 0;
+    if (measured) {
+        delta = after - scope->before;
+    } else if (scope->ctx != NULL && scope->dev >= 0) {
+        if (estimate != 0) {
+            LOG_WARN("could not measure limit %d on dev=%d; charging an estimated %" PRId64
+                     " bytes", (int)limit, scope->dev, estimate);
+            delta = estimate;
+        } else {
             LOG_WARN("could not measure limit %d on dev=%d; the change is not charged",
                      (int)limit, scope->dev);
         }
-    } else {
-        int64_t delta = after - scope->before;
+    }
+    {
         if (delta != 0) {
             CUresult admit_res = module_adjust_limit_reserve(scope->ctx, scope->ctx_id,
                                                              scope->dev, delta, 0);
@@ -334,12 +345,18 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
  * the limit again after a program lowers it. */
 static _Atomic uint64_t stack_limit_gen = 1;
 
+static CUresult set_limit_accounted(CUlimit limit, size_t value, int64_t estimate);
+
 /* A context limit can hold device memory as soon as it is set: raising
  * CU_LIMIT_STACK_SIZE backs the new stack for every resident thread. Sample
  * the change like a module load and charge it to the context; when the charge
  * does not fit, restore the previous limit and report out of memory. */
 CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
     LOG_DEBUG("cuCtxSetLimit limit=%d value=%zu", (int)limit, value);
+    return set_limit_accounted(limit, value, 0);
+}
+
+static CUresult set_limit_accounted(CUlimit limit, size_t value, int64_t estimate) {
     if (!limit_reserves_memory(limit)) {
         return CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSetLimit, limit, value);
     }
@@ -362,7 +379,7 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
         res = CUDA_ERROR_OUT_OF_MEMORY;
     } else {
         res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSetLimit, limit, value);
-        res = finish_limit_change(&scope, limit, have_old, old_value, res);
+        res = finish_limit_change(&scope, limit, have_old, old_value, res, estimate);
     }
     pthread_cleanup_pop(1);
     if (limit == CU_LIMIT_STACK_SIZE) {
@@ -888,13 +905,128 @@ static uint64_t launch_stack_generation(void) {
     return module_kernel_generation() + atomic_load(&stack_limit_gen);
 }
 
+/* What raising the stack from `from` to `to` bytes per thread costs: the
+ * driver backs the stack of every thread the device can hold at once (210 MiB
+ * for 1 KiB to 8 KiB on an RTX 4050, 2.5 GiB for 1 KiB to 64 KiB on a T4, as
+ * measured). Charged when the raise itself cannot be measured. Reads the
+ * current context's device; 0 if it cannot. */
+static int64_t stack_growth_estimate(size_t from, size_t to) {
+    CUdevice dev;
+    int sms = 0;
+    int threads = 0;
+    if (to <= from || CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetAttribute) == NULL ||
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetDevice, &dev) != CUDA_SUCCESS ||
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetAttribute, &sms,
+                           CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) != CUDA_SUCCESS ||
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetAttribute, &threads,
+                           CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR,
+                           dev) != CUDA_SUCCESS ||
+        sms <= 0 || threads <= 0) {
+        return 0;
+    }
+    return (int64_t)(to - from) * sms * threads;
+}
+
+/* While another stream is capturing, changing a limit could invalidate that
+ * capture, so the growth the launch will cause is charged without one, from
+ * the estimate. Runs under the module-load lock like a limit change, so it is
+ * ordered with them. */
+static CUresult charge_stack_growth(CUcontext ctx, size_t need, launch_stack_raise_t *raise) {
+    CUresult res = CUDA_SUCCESS;
+    size_t stack = 0;
+    CUdevice dev;
+    module_load_lock();
+    if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit, &stack,
+                           CU_LIMIT_STACK_SIZE) == CUDA_SUCCESS && need > stack &&
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetDevice, &dev) == CUDA_SUCCESS) {
+        int64_t est = stack_growth_estimate(stack, need);
+        cuuint64_t ctx_id = graph_context_id(ctx);
+        if (est > 0) {
+            if (module_prepare_limit_entry(ctx, ctx_id, dev) != 0) {
+                res = CUDA_ERROR_OUT_OF_MEMORY;
+            } else {
+                res = module_adjust_limit_reserve(ctx, ctx_id, dev, est, 0);
+            }
+            if (res != CUDA_SUCCESS) {
+                count_memory_refusal(dev);
+            } else if (raise != NULL) {
+                raise->estimated = est;
+                raise->ctx = ctx;
+                raise->ctx_id = ctx_id;
+                raise->dev = dev;
+            }
+        }
+    }
+    module_load_unlock();
+    return res;
+}
+
+/* Raises the stack for a kernel in the current context, the launch context. */
+static CUresult raise_stack_for_launch(CUcontext ctx, size_t need, uint64_t gen,
+                                       int other_capture, launch_stack_raise_t *raise,
+                                       int *covered) {
+    *covered = 0;
+    if (other_capture) {
+        return charge_stack_growth(ctx, need, raise);
+    }
+    size_t stack = 0;
+    if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit, &stack,
+                           CU_LIMIT_STACK_SIZE) != CUDA_SUCCESS) {
+        return CUDA_SUCCESS;
+    }
+    uint64_t expect = gen;
+    if (need > stack) {
+        uint64_t limit_before = atomic_load(&stack_limit_gen);
+        CUresult res = set_limit_accounted(CU_LIMIT_STACK_SIZE, need,
+                                           stack_growth_estimate(stack, need));
+        if (res == CUDA_ERROR_OUT_OF_MEMORY) {
+            return res;
+        }
+        if (res != CUDA_SUCCESS) {
+            /* Leave it to the launch, as without HAMi. */
+            LOG_WARN("could not raise the stack limit to %zu for a launch: %d", need, res);
+            return CUDA_SUCCESS;
+        }
+        if (raise != NULL) {
+            raise->raised = 1;
+            raise->old_stack = stack;
+            raise->new_stack = need;
+            raise->ctx = ctx;
+            /* Only this raise ran since limit_before: a rollback may undo it. */
+            raise->limit_gen = atomic_load(&stack_limit_gen) == limit_before + 1
+                                   ? limit_before + 1 : 0;
+        }
+        expect = gen + 1;
+    }
+    /* Cache the coverage only if nothing changed the limit or unloaded a
+     * module since gen was read, so it describes the stack checked here. */
+    *covered = launch_stack_generation() == expect;
+    return CUDA_SUCCESS;
+}
+
+/* The device of a launch context, which need not be current. */
+static int launch_context_device(CUcontext ctx, CUdevice *dev) {
+    CUcontext cur;
+    if (current_context(&cur) && cur == ctx) {
+        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetDevice, dev) == CUDA_SUCCESS;
+    }
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxPushCurrent_v2) == NULL ||
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxPushCurrent_v2, ctx) != CUDA_SUCCESS) {
+        return 0;
+    }
+    int ok = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetDevice, dev) == CUDA_SUCCESS;
+    CUcontext popped;
+    CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxPopCurrent_v2, &popped);
+    return ok;
+}
+
 CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, int empty_launch,
                                      launch_stack_raise_t *raise) {
     if (raise != NULL) {
-        raise->raised = 0;
-        raise->old_stack = 0;
+        memset(raise, 0, sizeof(*raise));
     }
-    if (f == NULL || empty_launch || CUDA_FIND_ENTRY(cuda_library_entry, cuFuncGetAttribute) == NULL ||
+    if (f == NULL || empty_launch ||
+        CUDA_FIND_ENTRY(cuda_library_entry, cuFuncGetAttribute) == NULL ||
         CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetLimit) == NULL) {
         return CUDA_SUCCESS;
     }
@@ -917,7 +1049,7 @@ CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, int empty_la
              * cuFuncGetAttribute rejects. */
             CUdevice dev;
             if (CUDA_FIND_ENTRY(cuda_library_entry, cuKernelGetAttribute) == NULL ||
-                CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetDevice, &dev) != CUDA_SUCCESS ||
+                !launch_context_device(ctx, &dev) ||
                 CUDA_OVERRIDE_CALL(cuda_library_entry, cuKernelGetAttribute, &local,
                                    CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, (CUkernel)f,
                                    dev) != CUDA_SUCCESS) {
@@ -936,54 +1068,76 @@ CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, int empty_la
     if (seen->ctx == ctx) {
         return CUDA_SUCCESS;
     }
-    /* Limits are read and set on the current context. */
-    CUcontext cur;
-    if (!current_context(&cur) || cur != ctx) {
-        return CUDA_SUCCESS;
-    }
+    /* A launch into a capturing stream is recorded, not run: the stack grows
+     * when the graph runs (left to graph launch accounting). */
     CUstreamCaptureStatus cap = CU_STREAM_CAPTURE_STATUS_NONE;
     cuuint64_t cap_id;
     CUgraph cap_graph;
-    if (graph_capture_in_progress() ||
-        (graph_capture_info(stream, &cap, &cap_id, &cap_graph) == CUDA_SUCCESS &&
-         cap != CU_STREAM_CAPTURE_STATUS_NONE)) {
+    if (graph_capture_info(stream, &cap, &cap_id, &cap_graph) == CUDA_SUCCESS &&
+        cap != CU_STREAM_CAPTURE_STATUS_NONE) {
         return CUDA_SUCCESS;
     }
-    size_t need = (size_t)seen->local;
-    size_t stack = 0;
-    if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit, &stack,
-                           CU_LIMIT_STACK_SIZE) != CUDA_SUCCESS) {
-        return CUDA_SUCCESS;
-    }
-    if (need > stack) {
-        CUresult res = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, need);
-        if (res == CUDA_ERROR_OUT_OF_MEMORY) {
-            return res;
-        }
-        if (res != CUDA_SUCCESS) {
-            /* Leave it to the launch, as without HAMi. */
-            LOG_WARN("could not raise the stack limit to %zu for a launch: %d", need, res);
+    int other_capture = graph_capture_in_progress();
+    /* Limits are read and set on the current context: make the launch
+     * context current for the reservation. */
+    CUcontext cur;
+    int pushed = 0;
+    if (!current_context(&cur) || cur != ctx) {
+        if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxPushCurrent_v2) == NULL ||
+            CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxPushCurrent_v2, ctx) != CUDA_SUCCESS) {
+            LOG_WARN("cannot make the launch context current, leaving its stack to the launch");
             return CUDA_SUCCESS;
         }
-        if (raise != NULL) {
-            raise->raised = 1;
-            raise->old_stack = stack;
-        }
+        pushed = 1;
     }
-    *seen = (launch_stack_seen_t){f, launch_stack_generation(), (int)need, ctx};
-    return CUDA_SUCCESS;
+    int covered = 0;
+    CUresult res = raise_stack_for_launch(ctx, (size_t)seen->local, gen, other_capture,
+                                          raise, &covered);
+    if (pushed) {
+        CUcontext popped;
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxPopCurrent_v2, &popped);
+    }
+    if (res == CUDA_SUCCESS && covered) {
+        *seen = (launch_stack_seen_t){f, launch_stack_generation(), seen->local, ctx};
+    }
+    return res;
 }
 
 /* A launch the driver rejected did not need the raise made for it: put the
- * old limit back, which refunds the charge. Returns the launch result. */
+ * old limit back, which refunds the charge. A limit someone changed since the
+ * raise is theirs and stays. Returns the launch result. */
 CUresult launch_finish_local_memory(const launch_stack_raise_t *raise, CUresult res) {
-    if (res == CUDA_SUCCESS || raise == NULL || !raise->raised) {
+    if (res == CUDA_SUCCESS || raise == NULL) {
         return res;
     }
-    CUresult undo = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, raise->old_stack);
+    if (raise->estimated > 0) {
+        module_adjust_limit_reserve(raise->ctx, raise->ctx_id, raise->dev, -raise->estimated, 0);
+        return res;
+    }
+    if (!raise->raised || raise->limit_gen == 0 ||
+        atomic_load(&stack_limit_gen) != raise->limit_gen) {
+        return res;
+    }
+    CUcontext cur;
+    int pushed = 0;
+    if (!current_context(&cur) || cur != raise->ctx) {
+        if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxPushCurrent_v2) == NULL ||
+            CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxPushCurrent_v2,
+                               raise->ctx) != CUDA_SUCCESS) {
+            return res;
+        }
+        pushed = 1;
+    }
+    CUresult undo = set_limit_accounted(CU_LIMIT_STACK_SIZE, raise->old_stack,
+                                        -stack_growth_estimate(raise->old_stack,
+                                                               raise->new_stack));
     if (undo != CUDA_SUCCESS) {
         LOG_WARN("could not restore the stack limit to %zu after a failed launch: %d",
                  raise->old_stack, undo);
+    }
+    if (pushed) {
+        CUcontext popped;
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxPopCurrent_v2, &popped);
     }
     return res;
 }
