@@ -1472,6 +1472,12 @@ static CUresult stub_kernel_get_attribute(int *pi, CUfunction_attribute attrib, 
     return CUDA_SUCCESS;
 }
 
+/* The driver rejects an empty grid or block before it touches the stack. */
+static int fake_empty_launch(unsigned int gx, unsigned int gy, unsigned int gz,
+                             unsigned int bx, unsigned int by, unsigned int bz) {
+    return gx == 0 || gy == 0 || gz == 0 || bx == 0 || by == 0 || bz == 0;
+}
+
 static void fake_launch_grows_stack(CUfunction f, CUcontext ctx) {
     size_t need = (size_t)fake_local_of(f);
     size_t *stack = fake_stack_slot(ctx);
@@ -1485,9 +1491,11 @@ static CUresult stub_launch_kernel(CUfunction f, unsigned int gx, unsigned int g
                                    unsigned int gz, unsigned int bx, unsigned int by,
                                    unsigned int bz, unsigned int shared, CUstream stream,
                                    void **params, void **extra) {
-    (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
     (void)shared; (void)params; (void)extra;
     launch_calls++;
+    if (fake_empty_launch(gx, gy, gz, bx, by, bz)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     if (next_launch_result != CUDA_SUCCESS) {
         return next_launch_result;
     }
@@ -1504,6 +1512,13 @@ static CUresult stub_launch_kernel_ex(const CUlaunchConfig *config, CUfunction f
                                       void **params, void **extra) {
     (void)params; (void)extra;
     launch_calls++;
+    if (fake_empty_launch(config->gridDimX, config->gridDimY, config->gridDimZ,
+                          config->blockDimX, config->blockDimY, config->blockDimZ)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (next_launch_result != CUDA_SUCCESS) {
+        return next_launch_result;
+    }
     fake_first_use((uintptr_t)f, stream_ctx(config->hStream));
     fake_launch_grows_stack(f, stream_ctx(config->hStream));
     return CUDA_SUCCESS;
@@ -1513,9 +1528,14 @@ static CUresult stub_launch_cooperative(CUfunction f, unsigned int gx, unsigned 
                                         unsigned int gz, unsigned int bx, unsigned int by,
                                         unsigned int bz, unsigned int shared, CUstream stream,
                                         void **params) {
-    (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
     (void)shared; (void)params;
     launch_calls++;
+    if (fake_empty_launch(gx, gy, gz, bx, by, bz)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (next_launch_result != CUDA_SUCCESS) {
+        return next_launch_result;
+    }
     fake_first_use((uintptr_t)f, stream_ctx(stream));
     fake_launch_grows_stack(f, stream_ctx(stream));
     return CUDA_SUCCESS;
@@ -3918,6 +3938,64 @@ static int test_launch_local_memory_runtime_kernel(void) {
     REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
     return 0;
 }
+
+/* A launch the driver rejects leaves the stack as without HAMi. An empty grid
+ * or block is passed through, so it gets the driver's INVALID_VALUE even when
+ * the kernel's stack would not fit the quota. A launch the driver rejects
+ * after the raise gets the old limit back and the charge refunded. */
+static int test_launch_local_memory_invalid_launch(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    current_ctx = (CUcontext)(uintptr_t)0x700;
+    fake_stack_limit = 1024;
+    CUfunction huge = (CUfunction)(uintptr_t)0x7900;
+    CUfunction big = (CUfunction)(uintptr_t)0x7a00;
+    set_fake_local(huge, 1024 * 1024);
+    set_fake_local(big, 64 * 1024);
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    uint64_t refusals = limit_refusals(TEST_DEV);
+    int sets = ctx_set_limit_calls;
+
+    CUlaunchConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.gridDimX = 0;
+    cfg.gridDimY = cfg.gridDimZ = 1;
+    cfg.blockDimX = cfg.blockDimY = cfg.blockDimZ = 1;
+    CUfunction fns[2] = {huge, big};
+    for (int i = 0; i < 2; i++) {
+        REQUIRE(cuLaunchKernel(fns[i], 0, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) ==
+                CUDA_ERROR_INVALID_VALUE);
+        REQUIRE(cuLaunchKernel(fns[i], 1, 1, 1, 1, 0, 1, 0, NULL, NULL, NULL) ==
+                CUDA_ERROR_INVALID_VALUE);
+        REQUIRE(cuLaunchKernelEx(&cfg, fns[i], NULL, NULL) == CUDA_ERROR_INVALID_VALUE);
+        REQUIRE(cuLaunchCooperativeKernel(fns[i], 1, 1, 0, 1, 1, 1, 0, NULL, NULL) ==
+                CUDA_ERROR_INVALID_VALUE);
+        REQUIRE(cuLaunchKernel_ptsz(fns[i], 0, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) ==
+                CUDA_ERROR_INVALID_VALUE);
+    }
+    REQUIRE(ctx_set_limit_calls == sets);
+    REQUIRE(fake_stack_limit == 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    REQUIRE(limit_refusals(TEST_DEV) == refusals);
+
+    /* Rejected after the raise, e.g. for too many threads per block. */
+    cfg.gridDimX = 1;
+    next_launch_result = CUDA_ERROR_INVALID_VALUE;
+    REQUIRE(LAUNCH1(big) == CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(fake_stack_limit == 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    REQUIRE(cuLaunchKernelEx(&cfg, big, NULL, NULL) == CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(cuLaunchCooperativeKernel(big, 1, 1, 1, 1, 1, 1, 0, NULL, NULL) ==
+            CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(fake_stack_limit == 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    next_launch_result = CUDA_SUCCESS;
+
+    /* A valid launch afterwards raises and charges it again. */
+    REQUIRE(LAUNCH1(big) == CUDA_SUCCESS);
+    REQUIRE(fake_stack_limit == 64 * 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+    return 0;
+}
 #endif
 
 static int run_tests(void) {
@@ -4346,6 +4424,8 @@ static int run_tests(void) {
                                      "launch_local_memory_first_use");
     extra_fails += run_isolated_case(test_launch_local_memory_runtime_kernel,
                                      "launch_local_memory_runtime_kernel");
+    extra_fails += run_isolated_case(test_launch_local_memory_invalid_launch,
+                                     "launch_local_memory_invalid_launch");
 #endif
     REQUIRE(extra_fails == 0);
 

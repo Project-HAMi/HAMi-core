@@ -868,7 +868,12 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
  * alone: module_kernel_first_use samples that launch, the raise included, and
  * reading the kernel's attribute here could load it outside that sample.
  * While a capture is in progress nothing is changed, because a limit change
- * could invalidate it; the launch then grows the limit as without HAMi. */
+ * could invalidate it; the launch then grows the limit as without HAMi.
+ *
+ * The driver rejects a launch with an empty grid or block before it touches
+ * the stack, so such a launch is passed through unchanged. Any other launch
+ * the driver rejects after the raise gets the old limit back from
+ * launch_finish_local_memory, which refunds the charge. */
 #define LAUNCH_STACK_SLOTS 64
 typedef struct {
     CUfunction f;
@@ -883,8 +888,13 @@ static uint64_t launch_stack_generation(void) {
     return module_kernel_generation() + atomic_load(&stack_limit_gen);
 }
 
-CUresult launch_reserve_local_memory(CUfunction f, CUstream stream) {
-    if (f == NULL || CUDA_FIND_ENTRY(cuda_library_entry, cuFuncGetAttribute) == NULL ||
+CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, int empty_launch,
+                                     launch_stack_raise_t *raise) {
+    if (raise != NULL) {
+        raise->raised = 0;
+        raise->old_stack = 0;
+    }
+    if (f == NULL || empty_launch || CUDA_FIND_ENTRY(cuda_library_entry, cuFuncGetAttribute) == NULL ||
         CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetLimit) == NULL) {
         return CUDA_SUCCESS;
     }
@@ -955,9 +965,27 @@ CUresult launch_reserve_local_memory(CUfunction f, CUstream stream) {
             LOG_WARN("could not raise the stack limit to %zu for a launch: %d", need, res);
             return CUDA_SUCCESS;
         }
+        if (raise != NULL) {
+            raise->raised = 1;
+            raise->old_stack = stack;
+        }
     }
     *seen = (launch_stack_seen_t){f, launch_stack_generation(), (int)need, ctx};
     return CUDA_SUCCESS;
+}
+
+/* A launch the driver rejected did not need the raise made for it: put the
+ * old limit back, which refunds the charge. Returns the launch result. */
+CUresult launch_finish_local_memory(const launch_stack_raise_t *raise, CUresult res) {
+    if (res == CUDA_SUCCESS || raise == NULL || !raise->raised) {
+        return res;
+    }
+    CUresult undo = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, raise->old_stack);
+    if (undo != CUDA_SUCCESS) {
+        LOG_WARN("could not restore the stack limit to %zu after a failed launch: %d",
+                 raise->old_stack, undo);
+    }
+    return res;
 }
 
 static CUresult module_get_global_native(void *arg) {

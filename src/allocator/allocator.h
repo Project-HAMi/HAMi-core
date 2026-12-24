@@ -302,8 +302,16 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
                                  CUresult (*call)(void *), void *arg);
 /* Before a launch, raises the stack limit to what the kernel needs through
  * cuCtxSetLimit, so the local memory the driver would add is charged
- * (src/cuda/event.c). */
-CUresult launch_reserve_local_memory(CUfunction f, CUstream stream);
+ * (src/cuda/event.c). A launch with an empty grid or block is left to the
+ * driver. raise records a raise, so launch_finish_local_memory can put the
+ * old limit back when the launch fails. */
+typedef struct {
+    int raised;
+    size_t old_stack;
+} launch_stack_raise_t;
+CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, int empty_launch,
+                                     launch_stack_raise_t *raise);
+CUresult launch_finish_local_memory(const launch_stack_raise_t *raise, CUresult res);
 void module_context_created(CUcontext ctx, CUdevice dev);
 /* Charge (delta > 0) or refund (delta < 0) device memory that a context
  * limit holds; context teardown refunds what is left. force charges even

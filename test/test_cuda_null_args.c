@@ -28,10 +28,20 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
 }
 
 /* Its launch-time stack reservation is tested in test_module_accounting. */
-CUresult launch_reserve_local_memory(CUfunction f, CUstream stream) {
+CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, int empty_launch,
+                                     launch_stack_raise_t *raise) {
     (void)f;
     (void)stream;
+    (void)empty_launch;
+    if (raise != NULL) {
+        raise->raised = 0;
+    }
     return CUDA_SUCCESS;
+}
+
+CUresult launch_finish_local_memory(const launch_stack_raise_t *raise, CUresult res) {
+    (void)raise;
+    return res;
 }
 
 int pidfound = 1;

@@ -1034,6 +1034,12 @@ typedef struct {
     void **extra;
 } launch_kernel_ex_args_t;
 
+/* The driver rejects a launch with an empty grid or block outright. */
+static int launch_is_empty(unsigned int gx, unsigned int gy, unsigned int gz, unsigned int bx,
+                           unsigned int by, unsigned int bz) {
+    return gx == 0 || gy == 0 || gz == 0 || bx == 0 || by == 0 || bz == 0;
+}
+
 static CUresult launch_kernel_ex_native(void *arg) {
     launch_kernel_ex_args_t *a = (launch_kernel_ex_args_t *)arg;
     return CUDA_OVERRIDE_CALL(cuda_library_entry, cuLaunchKernelEx, a->config, a->f, a->params,
@@ -1047,13 +1053,17 @@ CUresult cuLaunchKernel ( CUfunction f, unsigned int  gridDimX, unsigned int  gr
         rate_limiter((int64_t)gridDimX * gridDimY * gridDimZ,
                    (int64_t)blockDimX * blockDimY * blockDimZ, hStream);
     }
-    CUresult lmem = launch_reserve_local_memory(f, hStream);
+    launch_stack_raise_t raise;
+    CUresult lmem = launch_reserve_local_memory(
+        f, hStream, launch_is_empty(gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ),
+        &raise);
     if (lmem != CUDA_SUCCESS) {
         return lmem;
     }
     launch_kernel_args_t args = {f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
                                  blockDimZ, sharedMemBytes, hStream, kernelParams, extra};
-    return module_kernel_first_use(f, hStream, launch_kernel_native, &args);
+    return launch_finish_local_memory(
+        &raise, module_kernel_first_use(f, hStream, launch_kernel_native, &args));
 }
 
 CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **kernelParams, void **extra) {
@@ -1069,12 +1079,18 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **ker
         rate_limiter((int64_t)config->gridDimX * config->gridDimY * config->gridDimZ,
                    (int64_t)config->blockDimX * config->blockDimY * config->blockDimZ, config->hStream);
     }
-    CUresult lmem = launch_reserve_local_memory(f, config->hStream);
+    launch_stack_raise_t raise;
+    CUresult lmem = launch_reserve_local_memory(
+        f, config->hStream,
+        launch_is_empty(config->gridDimX, config->gridDimY, config->gridDimZ, config->blockDimX,
+                        config->blockDimY, config->blockDimZ),
+        &raise);
     if (lmem != CUDA_SUCCESS) {
         return lmem;
     }
     launch_kernel_ex_args_t args = {config, f, kernelParams, extra};
-    return module_kernel_first_use(f, config->hStream, launch_kernel_ex_native, &args);
+    return launch_finish_local_memory(
+        &raise, module_kernel_first_use(f, config->hStream, launch_kernel_ex_native, &args));
 }
 
 CUresult cuLaunchCooperativeKernel ( CUfunction f, unsigned int  gridDimX, unsigned int  gridDimY, unsigned int  gridDimZ, unsigned int  blockDimX, unsigned int  blockDimY, unsigned int  blockDimZ, unsigned int  sharedMemBytes, CUstream hStream, void** kernelParams ){
@@ -1084,13 +1100,17 @@ CUresult cuLaunchCooperativeKernel ( CUfunction f, unsigned int  gridDimX, unsig
         rate_limiter((int64_t)gridDimX * gridDimY * gridDimZ,
                    (int64_t)blockDimX * blockDimY * blockDimZ, hStream);
     }
-    CUresult lmem = launch_reserve_local_memory(f, hStream);
+    launch_stack_raise_t raise;
+    CUresult lmem = launch_reserve_local_memory(
+        f, hStream, launch_is_empty(gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ),
+        &raise);
     if (lmem != CUDA_SUCCESS) {
         return lmem;
     }
     launch_kernel_args_t args = {f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
                                  blockDimZ, sharedMemBytes, hStream, kernelParams, NULL};
-    return module_kernel_first_use(f, hStream, launch_cooperative_native, &args);
+    return launch_finish_local_memory(
+        &raise, module_kernel_first_use(f, hStream, launch_cooperative_native, &args));
 }
 
 CUresult cuMemoryFree(CUdeviceptr dptr) {
