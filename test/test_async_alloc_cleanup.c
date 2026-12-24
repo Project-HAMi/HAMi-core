@@ -896,7 +896,40 @@ static CUresult stub_cuMemAlloc(CUdeviceptr *dptr, size_t size) {
 static CUresult stub_cuMemFree(CUdeviceptr dptr) {
     (void)dptr;
     g_free_calls++;
-    return CUDA_SUCCESS;
+    return g_free_result;
+}
+
+static void test_mixed_frees(allocated_list *list) {
+    allocated_list sync_list = {0};
+    CUdeviceptr ptr = 0;
+    reset_state(list);
+    device_overallocated = &sync_list;
+    cuda_library_entry[OVERRIDE_cuMemAlloc_v2].fn_ptr = stub_cuMemAlloc;
+    cuda_library_entry[OVERRIDE_cuMemFree_v2].fn_ptr = stub_cuMemFree;
+
+    check_eq("sync allocation", cuMemAlloc_v2(&ptr, MIB), CUDA_SUCCESS);
+    check_u64("sync charged", g_usage[0], MIB);
+    g_free_result = CUDA_ERROR_INVALID_VALUE;
+    check_eq("async rejection", cuMemFreeAsync(ptr, NULL), CUDA_ERROR_INVALID_VALUE);
+    check_u64("sync charge retained", g_usage[0], MIB);
+    g_free_result = CUDA_SUCCESS;
+    check_eq("async retry", cuMemFreeAsync(ptr, NULL), CUDA_SUCCESS);
+    check_u64("sync refund", g_usage[0], 0);
+    check_u64("sync entries", sync_list.length, 0);
+
+    check_eq("async allocation", cuMemAllocAsync(&ptr, 4 * MIB, g_stream1), CUDA_SUCCESS);
+    g_free_result = CUDA_ERROR_INVALID_VALUE;
+    check_eq("sync rejection", cuMemFree_v2(ptr), CUDA_ERROR_INVALID_VALUE);
+    check_u64("pool charge retained", list->limit, 4 * MIB);
+    check_u64("device charge retained", g_usage[1], 4 * MIB);
+    g_free_result = CUDA_SUCCESS;
+    check_eq("sync retry", cuMemFree_v2(ptr), CUDA_SUCCESS);
+    check_u64("async refund", g_usage[1], 0);
+    check_u64("pool refund", list->limit, 0);
+    check_u64("async entries", list->length, 0);
+    check_eq("native free calls", g_free_calls, 4);
+    reset_state(&sync_list);
+    device_overallocated = NULL;
 }
 
 static void test_sync_metadata_failure(allocated_list *list) {
@@ -997,6 +1030,7 @@ int main(void) {
     test_null_dptr_forwarded(&async_list);
     test_failure_paths_no_leaks(&async_list);
     test_sync_metadata_failure(&async_list);
+    test_mixed_frees(&async_list);
 
     reset_state(&async_list);
     device_allocasync = NULL;
