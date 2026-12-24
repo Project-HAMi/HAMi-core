@@ -372,9 +372,10 @@ static int validate_lock_object(int fd, const char *path,
 }
 
 static void discard_active_fd(int fd) {
-    if (active_lock_fd == fd) {
-        active_lock_fd = -1;
-    }
+    int expected = fd;
+
+    __atomic_compare_exchange_n(&active_lock_fd, &expected, -1, 0,
+                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     close(fd);
 }
 
@@ -416,12 +417,15 @@ static int acquire_unlocked(const char *path, uid_t trusted_owner,
         errno = saved_errno;
         return -1;
     }
-    if (active_lock_fd != -1) {
+    /* Another thread may take it at the same time: claim it in one step. */
+    int unclaimed = -1;
+
+    if (!__atomic_compare_exchange_n(&active_lock_fd, &unclaimed, fd, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         close(fd);
         errno = EDEADLK;
         return -1;
     }
-    active_lock_fd = fd;
 #ifdef HOSTPID_FALLBACK_LOCK_TESTING
     if (before_flock_hook != NULL) {
         before_flock_hook();
@@ -542,7 +546,7 @@ int hostpid_fallback_lock_acquire_shared_until(const struct timespec *deadline) 
 }
 
 int hostpid_fallback_lock_release(void) {
-    int fd = active_lock_fd;
+    int fd = __atomic_exchange_n(&active_lock_fd, -1, __ATOMIC_ACQ_REL);
     int result = 0;
     int saved_errno = 0;
 
@@ -550,7 +554,6 @@ int hostpid_fallback_lock_release(void) {
         errno = ENOLCK;
         return -1;
     }
-    active_lock_fd = -1;
     while (flock(fd, LOCK_UN) != 0) {
         if (errno != EINTR) {
             result = -1;
@@ -569,9 +572,8 @@ int hostpid_fallback_lock_release(void) {
 }
 
 void hostpid_fallback_lock_after_fork(void) {
-    int fd = active_lock_fd;
+    int fd = __atomic_exchange_n(&active_lock_fd, -1, __ATOMIC_ACQ_REL);
 
-    active_lock_fd = -1;
     if (fd >= 0) {
         close(fd);
     }
@@ -579,6 +581,6 @@ void hostpid_fallback_lock_after_fork(void) {
 
 #ifdef HOSTPID_FALLBACK_LOCK_TESTING
 int hostpid_fallback_lock_active_fd(void) {
-    return active_lock_fd;
+    return __atomic_load_n(&active_lock_fd, __ATOMIC_ACQUIRE);
 }
 #endif

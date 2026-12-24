@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -221,6 +222,54 @@ static void test_basic_contract(const char *path) {
     errno = 0;
     check(hostpid_fallback_lock_release() == -1 && errno == ENOLCK,
           "release without owner fails");
+}
+
+/* CUDA's postInit and the Vulkan probe can take the lock from two threads. */
+struct thread_race {
+    const char *path;
+    int holders;
+    int overlap;
+    int release_failures;
+};
+
+static void *race_thread(void *arg) {
+    struct thread_race *race = arg;
+    int i;
+
+    for (i = 0; i < 2000; i++) {
+        if (hostpid_fallback_lock_acquire_at(race->path, getuid(), 5) != 0) {
+            continue;
+        }
+        if (__atomic_add_fetch(&race->holders, 1, __ATOMIC_ACQ_REL) != 1) {
+            __atomic_store_n(&race->overlap, 1, __ATOMIC_RELEASE);
+        }
+        __atomic_sub_fetch(&race->holders, 1, __ATOMIC_ACQ_REL);
+        if (hostpid_fallback_lock_release() != 0) {
+            __atomic_add_fetch(&race->release_failures, 1, __ATOMIC_RELAXED);
+        }
+    }
+    return NULL;
+}
+
+static void test_two_threads(const char *path) {
+    struct thread_race race = {.path = path};
+    pthread_t threads[4];
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        check(pthread_create(&threads[i], NULL, race_thread, &race) == 0,
+              "race thread starts");
+    }
+    for (i = 0; i < 4; i++) {
+        pthread_join(threads[i], NULL);
+    }
+    check(!race.overlap, "one thread holds the lock at a time");
+    check(race.release_failures == 0, "each holder releases its own lock");
+    check(hostpid_fallback_lock_active_fd() == -1,
+          "no descriptor is left after the threads");
+    check(hostpid_fallback_lock_acquire_at(path, getuid(), 500) == 0,
+          "the lock is free after the threads");
+    hostpid_fallback_lock_release();
 }
 
 static void test_live_holder_timeout(const char *path) {
@@ -988,6 +1037,7 @@ int main(int argc, char **argv) {
 
     test_absolute_deadline_api(path);
     test_basic_contract(path);
+    test_two_threads(path);
     test_shared_sizing_lock(path);
     test_deadline_validation(path);
     test_strict_validation();

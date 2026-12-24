@@ -29,10 +29,10 @@ int hostpid_fallback_lock_active_fd(void);
 
 int hostpid_fallback_lock_deadline_after_ms(struct timespec *deadline,
                                             unsigned int timeout_ms);
-/* One lock per process, for one caller at a time: postInit() runs under
- * pthread_once, so acquire and release never overlap. Acquiring a lock this
- * process already holds returns EDEADLK. Concurrent callers and thread
- * cancellation are not supported. The lock directory must sit on a read-only
+/* One lock per process: postInit() and the Vulkan probe may ask from two
+ * threads. Acquiring a lock this process already holds, from any thread,
+ * returns EDEADLK. Only the thread that acquired it releases it. Thread
+ * cancellation is not supported. The lock directory must sit on a read-only
  * mount, owned by root with root-owned ancestors, on a supported filesystem. */
 int hostpid_fallback_lock_acquire_until(const struct timespec *deadline);
 /* Broker context sizing may overlap other sizing calls, but never an
