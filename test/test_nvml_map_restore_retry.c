@@ -431,11 +431,18 @@ int main(int argc, char **argv) {
     } else if (strcmp(mode, "uuid_nvml_down") == 0) {
         /* NVML does not start: the map stays identity, with no crash. */
         select_devices(UUID_GPU1, 1, 1);
-        setenv("NVML_FIXTURE_INIT_FAILS_FIRST", "1", 1);
+        setenv("NVML_FIXTURE_INIT_FAILS_FIRST", "2", 1);
         map_cuda_visible_devices();
         check(cuda_to_nvml_map(0) == 0, "the map is identity while NVML is down");
         map_cuda_visible_devices();
         check(cuda_to_nvml_map(0) == 1, "the map follows the UUID once NVML is up");
+    } else if (strcmp(mode, "uuid_nvml_retry") == 0) {
+        /* NVML fails once: the first build of the map already follows the
+         * UUID, because nothing builds it again later. */
+        select_devices(UUID_GPU1, 1, 1);
+        setenv("NVML_FIXTURE_INIT_FAILS_FIRST", "1", 1);
+        map_cuda_visible_devices();
+        check(cuda_to_nvml_map(0) == 1, "the map follows the UUID after one failed init");
     } else if (strcmp(mode, "mig_visible_devices") == 0) {
         /* A MIG entry is neither an index nor a GPU UUID. */
         select_devices("MIG-" UUID_GPU1 "/1/0", 1, 1);

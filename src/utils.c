@@ -459,7 +459,8 @@ int parse_cuda_visible_env() {
         if (__atomic_load_n(&g_map_from_uuid, __ATOMIC_ACQUIRE)) {
             return 0;
         }
-        from_uuid = map_devices_by_uuid(map) == 0;
+        /* Try twice: the map is not built again once memory can be charged. */
+        from_uuid = map_devices_by_uuid(map) == 0 || map_devices_by_uuid(map) == 0;
         if (!from_uuid) {
             LOG_WARN("Cannot find the GPUs CUDA_VISIBLE_DEVICES names by UUID");
         }
