@@ -151,8 +151,6 @@ nvmlReturn_t set_task_pid_from_broker(void) {
         LOG_WARN("Primary context size unavailable");
         return NVML_SUCCESS;
     }
-    // The first nvmlInit (including setspec in set_host_pid) resets the map.
-    map_cuda_visible_devices();
     pthread_mutex_lock(&lazy_sizing_lock);
     lazy_sizing_hostpid = hostpid;
     pthread_mutex_unlock(&lazy_sizing_lock);
@@ -421,6 +419,10 @@ static int map_devices_by_uuid(int map[CUDA_DEVICE_MAX_COUNT]) {
     int found[CUDA_DEVICE_MAX_COUNT];
     int count = 0;
 
+    /* No libcuda: no device to ask. */
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetCount) == NULL) {
+        return -1;
+    }
     /* CUDA can start first, so NVML may not be up yet. */
     if (nvmlInit() != NVML_SUCCESS ||
         CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetCount, &count) != CUDA_SUCCESS ||
@@ -459,9 +461,10 @@ int parse_cuda_visible_env() {
         }
         from_uuid = map_devices_by_uuid(map) == 0;
         if (!from_uuid) {
-            LOG_WARN("Cannot find the GPUs CUDA_VISIBLE_DEVICES names by UUID; keeping the identity map");
+            LOG_WARN("Cannot find the GPUs CUDA_VISIBLE_DEVICES names by UUID");
         }
-    } else if (need_cuda_virtualize()) {
+    }
+    if (!from_uuid && need_cuda_virtualize()) {
         int numeric = 1;
         for (int i = 0; i < strlen(s); i++) {
             if ((s[i] == ',') || (i == 0)) {

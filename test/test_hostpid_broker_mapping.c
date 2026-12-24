@@ -109,6 +109,8 @@ int main(int argc, char **argv) {
     // Match postInit's ordering, using the production parser and map storage.
     map_cuda_visible_devices();
     check(cuda_to_nvml_map(0) == 2, "initial map selects physical device two");
+    // Memory may be charged by now, so the map must not be built again.
+    check(setenv("CUDA_VISIBLE_DEVICES", "0", 1) == 0, "change the variable");
     check(set_task_pid_from_broker() == NVML_SUCCESS, "broker lookup succeeds");
     check(saved_pid == getpid(), "broker PID remains registered");
     check(cuda_to_nvml_map(0) == 2,
