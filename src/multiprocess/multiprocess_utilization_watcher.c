@@ -317,10 +317,29 @@ static int device_limited(unsigned int dev) {
     return 1;
 }
 
+#define UTIL_UNAVAILABLE (-1)
+
 /* One tick for a limited device: CUDA tokens once it has capacity, the Vulkan delay always. */
 static void limit_device(unsigned int dev, int util, int64_t *share) {
     int limit = g_sm_limit[dev];
     int sized = cached_sm_limit[dev] != 0;
+
+    if (util == UTIL_UNAVAILABLE) {
+        if (!sized) return;
+        if (*share > 0) {
+            change_token(*share, dev);
+        } else {
+            /* Launches wait while the balance is negative. Repay at most one
+             * startup step per tick, stopping at zero so no credits accrue. */
+            int64_t balance = g_cur_cuda_cores[dev];
+            if (balance < 0) {
+                int64_t step = delta(limit, 0, 0, dev);
+                if (step == 0) step = 1;
+                change_token(balance < -step ? step : -balance, dev);
+            }
+        }
+        return;
+    }
 
     if (sized && *share == g_total_cuda_cores[dev] && g_cur_cuda_cores[dev] < 0) {
         g_total_cuda_cores[dev] *= 2;
@@ -347,6 +366,7 @@ int get_used_gpu_utilization(int *userutil,int *sysprocnum) {
     nvmlProcessInfo_v1_t infos[SHARED_REGION_MAX_PROCESS_NUM];
 
     unsigned int nvmlCounts;
+    for (i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) userutil[i] = UTIL_UNAVAILABLE;
     CHECK_NVML_API(nvmlDeviceGetCount(&nvmlCounts));
 
     int devi,cudadev;
@@ -357,7 +377,6 @@ int get_used_gpu_utilization(int *userutil,int *sysprocnum) {
       cudadev = nvml_to_cuda_map((unsigned int)(devi));
       if (cudadev<0)
         continue;
-      userutil[cudadev] = 0;
       nvmlDevice_t device;
       CHECK_NVML_API(nvmlDeviceGetHandleByIndex(devi, &device));
 
@@ -399,7 +418,9 @@ int get_used_gpu_utilization(int *userutil,int *sysprocnum) {
 
       unlock_shrreg();
 
-      userutil[cudadev] = sum;
+      if (res2 == NVML_SUCCESS || res2 == NVML_ERROR_NOT_FOUND) {
+          userutil[cudadev] = sum;
+      }
     }
     return 0;
 }
