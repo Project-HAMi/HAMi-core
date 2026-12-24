@@ -38,6 +38,8 @@
 #define CUDA_DEVICE_MAX_COUNT 16
 #define CUDA_DEVICE_MEMORY_UPDATE_SUCCESS 0
 
+extern int ctx_activate[CUDA_DEVICE_MAX_COUNT];
+
 #define SHARED_REGION_SIZE_MAGIC  sizeof(shared_region_t)
 #define SHARED_REGION_MAX_PROCESS_NUM 1024
 

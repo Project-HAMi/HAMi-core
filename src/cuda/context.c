@@ -6,7 +6,6 @@
 #include "multiprocess/multiprocess_memory_limit.h"
 
 extern size_t context_size;
-extern int ctx_activate[16];
 void size_primary_context_lazily(int cudadev);
 
 
@@ -447,10 +446,10 @@ CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
         // leaves another reference does not uncount it.
         if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuDevicePrimaryCtxGetState, dev,
                                &flags, &active) == CUDA_SUCCESS && !active) {
-            if (ctx_activate[dev] == 1) {
-                rm_gpu_device_memory_usage(getpid(),dev,context_size,0);
+            if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT && ctx_activate[dev] == 1) {
+                rm_gpu_device_memory_usage(getpid(), dev, context_size, 0);
+                ctx_activate[dev] = 0;
             }
-            ctx_activate[dev] = 0;
             graph_primary_context_released(dev, 0);
             module_primary_context_released(dev, 0);
             array_primary_context_released(dev, 0);

@@ -4,13 +4,14 @@
 #include <time.h>
 
 #include "test/graph_accounting_fixture.h"
+#include "multiprocess/multiprocess_memory_limit.h"
 
 /* Module loading lives in event.c, which this test does not link; contexts
  * here never wait for library loads. */
 int module_eager_loading(void) { return 0; }
 
 size_t context_size;
-int ctx_activate[16];
+int ctx_activate[CUDA_DEVICE_MAX_COUNT];
 static CUresult context_destroy_result;
 static int primary_active;
 static void add_external_free(CUgraph graph, CUdeviceptr ptr, int generic);

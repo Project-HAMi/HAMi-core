@@ -32,11 +32,12 @@
 
 #include "include/libvgpu.h"
 #include "include/libcuda_hook.h"
+#include "multiprocess/multiprocess_memory_limit.h"
 
 /* Driver entry table and the state the hooks touch. */
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
 size_t context_size = 1;
-int ctx_activate[16];
+int ctx_activate[CUDA_DEVICE_MAX_COUNT];
 int pidfound;
 int env_utilization_switch;
 extern pthread_once_t pre_cuinit_flag;
