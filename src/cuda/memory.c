@@ -301,11 +301,10 @@ static CUresult compute_mipmapped_array_alloc_bytes_checked(const CUDA_ARRAY3D_D
  * the driver's size. *bytes stays as computed when the twin cannot be made,
  * for example on a driver or device without deferred mapping.
  *
- * The size is given in whole alignment units (64 KiB on a T4), but an array
- * of one or two units is packed with others: a 2049 x 3 float array is sized
- * at 128 KiB and takes 66 KiB, a 1 x 1 array is sized at 64 KiB and takes
- * 1 KiB. Such an array is charged one unit less, so it is never charged more
- * than it takes.
+ * The size is given in whole alignment units (64 KiB). Some drivers pack a
+ * small array into part of a unit (16 KiB for a 1 x 1024 float array on an
+ * RTX 4050) while others give it the whole unit (an RTX 3090), so the full
+ * size is charged: it is never less than what the array takes.
  */
 static void driver_array_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc, int mipmapped,
                                unsigned int levels, size_t *bytes) {
@@ -351,9 +350,6 @@ static void driver_array_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc, int mipmappe
     }
     if (res != CUDA_SUCCESS) {
         return;
-    }
-    if (req.alignment != 0 && req.size / 2 <= req.alignment) {
-        req.size = req.size > req.alignment ? req.size - req.alignment : 0;
     }
     if (req.size > *bytes) {
         *bytes = req.size;

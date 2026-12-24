@@ -652,18 +652,17 @@ static void test_driver_padded_size(void) {
     EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
 
     /* An array the driver sizes at one or two alignment units (512 here) is
-     * packed with others and charged one unit less, never below its texels. */
+     * charged the full size, as some drivers give it the whole units. */
     reset_calls();
-    requirement_size = 1024;
+    requirement_size = 512;
     EXPECT_CREATED(cuArray3DCreate_v2(&array, &desc3d));
     expect_accounting(512, 1, 0);
     EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
     reset_calls();
-    requirement_size = 512;
+    requirement_size = 1024;
     EXPECT_CREATED(cuArray3DCreate_v2(&array, &desc3d));
-    expect_accounting(32, 1, 0);
+    expect_accounting(1024, 1, 0);
     EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
-    /* Three units are charged in full. */
     reset_calls();
     requirement_size = 1536;
     EXPECT_CREATED(cuArray3DCreate_v2(&array, &desc3d));
