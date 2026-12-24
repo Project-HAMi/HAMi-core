@@ -260,18 +260,13 @@ static void vk_mark_device(int dev) {
 }
 
 /* As on the CUDA path: when the broker does not answer, the node-wide lock
- * keeps probes in other pods from running at the same time. EDEADLK means a
- * CUDA thread of this process holds it: wait for its probe to end. */
+ * keeps probes in other pods from running at the same time. A CUDA thread of
+ * this process may hold it: wait for its probe to end. */
 static int vk_lock_fallback(void) {
-    const struct timespec pause = {.tv_sec = 0, .tv_nsec = 10 * 1000 * 1000};
     struct timespec deadline;
-    if (hostpid_fallback_lock_deadline_after_ms(&deadline, HOSTPID_FALLBACK_LOCK_TIMEOUT_MS) == 0) {
-        for (unsigned int i = 0; i < HOSTPID_FALLBACK_LOCK_TIMEOUT_MS / 10; i++) {
-            if (hostpid_fallback_lock_acquire_until(&deadline) == 0) return 1;
-            if (errno != EDEADLK) break;
-            nanosleep(&pause, NULL);
-        }
-    }
+    if (hostpid_fallback_lock_deadline_after_ms(&deadline, HOSTPID_FALLBACK_LOCK_TIMEOUT_MS) == 0 &&
+        hostpid_fallback_lock_wait_until(&deadline) == 0)
+        return 1;
     LOG_WARN("host pid from vkCreateDevice: fallback lock failed, not probing: %s", strerror(errno));
     return 0;
 }

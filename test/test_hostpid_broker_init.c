@@ -21,6 +21,8 @@ static nvmlReturn_t broker_result;
 static nvmlReturn_t probe_result;
 static int deadline_result;
 static int node_lock_errno;
+static int node_lock_busy;  // EDEADLK this many times: a Vulkan thread holds it
+static int busy_sets_pidfound;  // ... and its probe finds the host PID meanwhile
 static int cache_lock_result;
 static int release_result;
 static int node_locked;
@@ -76,6 +78,12 @@ int hostpid_fallback_lock_acquire_until(const struct timespec *deadline) {
     check(!cache_locked, "node lock is acquired before cache lock");
     check(deadline->tv_sec == 123 && deadline->tv_nsec == 456,
           "node lock receives the computed deadline");
+    if (node_lock_busy > 0) {
+        node_lock_busy--;
+        if (busy_sets_pidfound) pidfound = 1;
+        errno = EDEADLK;
+        return -1;
+    }
     if (node_lock_errno != 0) {
         errno = node_lock_errno;
         return -1;
@@ -161,6 +169,8 @@ static void reset(const char *gate) {
     probe_result = NVML_SUCCESS;
     deadline_result = 0;
     node_lock_errno = 0;
+    node_lock_busy = 0;
+    busy_sets_pidfound = 0;
     cache_lock_result = 1;
     release_result = 0;
     node_locked = 0;
@@ -235,6 +245,23 @@ int main(void) {
         ensure_hostpid();
         expect("allocator map utilization broker deadline node_lock watcher ", 0);
     }
+
+    // A Vulkan thread of this process holds the node lock: wait for it.
+    reset("1");
+    broker_result = NVML_ERROR_UNKNOWN;
+    node_lock_busy = 2;
+    ensure_hostpid();
+    expect("allocator map utilization broker deadline node_lock node_lock "
+           "node_lock cache_lock probe cache_unlock node_unlock watcher ", 1);
+
+    // Its probe found the host PID while this waited: no NVML probe.
+    reset("1");
+    broker_result = NVML_ERROR_UNKNOWN;
+    node_lock_busy = 1;
+    busy_sets_pidfound = 1;
+    ensure_hostpid();
+    expect("allocator map utilization broker deadline node_lock node_lock "
+           "cache_lock cache_unlock node_unlock watcher ", 1);
 
     reset("1");
     broker_result = NVML_ERROR_UNKNOWN;
