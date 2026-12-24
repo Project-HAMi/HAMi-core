@@ -208,14 +208,6 @@ int hami_device_snapshot_for_queue(VkQueue queue, hami_device_dispatch_t *out) {
     return found;
 }
 
-int hami_device_on_cuda_dev(int cuda_dev) {
-    int found = 0;
-    dispatch_lock();
-    for (hami_device_dispatch_t *p = g_dev_head; p && !found; p = p->next) found = p->cuda_dev == cuda_dev;
-    dispatch_unlock();
-    return found;
-}
-
 int hami_device_resolve_cuda_dev(VkDevice dev, int cuda_dev) {
     int replaced = 0;
     dispatch_lock();

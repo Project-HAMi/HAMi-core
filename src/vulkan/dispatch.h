@@ -75,8 +75,6 @@ void hami_device_unregister(VkDevice dev);
 /* Copies the dispatch of the device owning `queue` into *out. Returns 0 when found, -1 otherwise. */
 int hami_device_snapshot_for_queue(VkQueue queue, hami_device_dispatch_t *out);
 
-/* Returns 1 when a registered device has CUDA ordinal `cuda_dev`. */
-int hami_device_on_cuda_dev(int cuda_dev);
 
 /* Replaces a HAMI_VK_TRANSIENT cuda_dev. Returns 1 only to the call that replaced it. */
 int hami_device_resolve_cuda_dev(VkDevice dev, int cuda_dev);

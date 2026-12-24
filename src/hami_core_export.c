@@ -140,7 +140,7 @@ static int g_vk_probing;
 static int g_vk_postinit_locked;
 /* This process held a context on the GPU before vkCreateDevice, so NVML listed it already. */
 static int g_vk_listed;
-/* Bit per CUDA ordinal with a Vulkan device of this process. */
+/* Bit per CUDA ordinal with a Vulkan device of this process, set under g_vk_probe_lock. */
 static uint32_t g_vk_devs;
 
 /* The child has no thread inside a probe. */
@@ -246,13 +246,20 @@ static void vk_retry_host_pid(void) {
     pthread_setcancelstate(cancel_state, NULL);
 }
 
-static void vk_device_ready(int dev) {
+static int vk_has_device(int dev) {
+    return dev < CUDA_DEVICE_MAX_COUNT && (__atomic_load_n(&g_vk_devs, __ATOMIC_ACQUIRE) & (1u << dev));
+}
+
+static void vk_mark_device(int dev) {
     if (dev < CUDA_DEVICE_MAX_COUNT) __atomic_or_fetch(&g_vk_devs, 1u << dev, __ATOMIC_RELEASE);
+}
+
+static void vk_device_ready(void) {
     watcher_set_hostpid_retry(vk_retry_host_pid);
     init_utilization_watcher();
 }
 
-HAMI_EXPORT void hami_core_vk_create_device_begin(int dev, int has_device) {
+HAMI_EXPORT void hami_core_vk_create_device_begin(int dev) {
     if (hami_core_init() != 0 || dev < 0) return;
     ensure_post_init();
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &t_vk_cancel_state);
@@ -263,7 +270,7 @@ HAMI_EXPORT void hami_core_vk_create_device_begin(int dev, int has_device) {
     if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) == 1) return;  /* unlocked in _end */
     if (host_pid_from_broker() || vk_nvml_device(dev, &g_vk_probe_dev) != 0) return;
     /* Already listed: a PID new across the call is someone else's, so only our own PID can be taken. */
-    g_vk_listed = has_device || has_cuda_context(dev);
+    g_vk_listed = vk_has_device(dev) || has_cuda_context(dev);
     if (g_vk_listed && !in_init_pid_ns()) {
         LOG_WARN("host pid from vkCreateDevice: already listed in a PID namespace, not probing");
         return;
@@ -322,9 +329,10 @@ HAMI_EXPORT void hami_core_vk_create_device_end(int dev, int created) {
         g_vk_postinit_locked = 0;
         g_vk_probing = 0;
     }
+    if (created) vk_mark_device(dev);  /* under the lock, so the next _begin sees it */
     pthread_mutex_unlock(&g_vk_probe_lock);
     pthread_setcancelstate(t_vk_cancel_state, NULL);
-    if (created) vk_device_ready(dev);
+    if (created) vk_device_ready();
 }
 
 HAMI_EXPORT void hami_core_vk_device_resolved(int dev) {
@@ -333,10 +341,11 @@ HAMI_EXPORT void hami_core_vk_device_resolved(int dev) {
     int cancel_state;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
     pthread_mutex_lock(&g_vk_probe_lock);
+    vk_mark_device(dev);
     find_host_pid_late(dev < CUDA_DEVICE_MAX_COUNT ? 1u << dev : 0);
     pthread_mutex_unlock(&g_vk_probe_lock);
     pthread_setcancelstate(cancel_state, NULL);
-    vk_device_ready(dev);
+    vk_device_ready();
 }
 
 HAMI_EXPORT uint32_t hami_core_vk_submit_delay_us(int dev) {

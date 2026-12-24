@@ -63,10 +63,7 @@ void hami_vk_release_device_memory(VkDevice d) {
     g_release_dev_calls++;
 }
 int hami_vk_physdev_index(VkPhysicalDevice p) { (void)p; return -1; }
-void hami_core_vk_create_device_begin(int dev, int has_device) {
-    (void)dev;
-    (void)has_device;
-}
+void hami_core_vk_create_device_begin(int dev) { (void)dev; }
 void hami_core_vk_create_device_end(int dev, int created) { (void)dev; (void)created; }
 VkResult hami_vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) {
     (void)q; (void)n; (void)s; (void)f;

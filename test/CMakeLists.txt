@@ -328,11 +328,10 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections,--wrap=malloc,--wrap=calloc")
     elseif (TEST_TARGET_NAME STREQUAL "test_vk_hostpid_probe")
-        # Links the production probe and stubs CUDA, NVML and the shared
-        # region, so it needs no GPU.
+        # Includes the production probe to reset its state and stubs CUDA,
+        # NVML and the shared region, so it needs no GPU.
         add_executable(${TEST_TARGET_NAME}
             ${TEST_SCRIPT}
-            ${CMAKE_CURRENT_SOURCE_DIR}/../src/hami_core_export.c
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
         target_compile_options(${TEST_TARGET_NAME} PRIVATE
             -ffunction-sections -fdata-sections)

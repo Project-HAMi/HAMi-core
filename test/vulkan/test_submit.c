@@ -239,8 +239,6 @@ int main(void) {
               g_next_calls == 1,
           "vkQueueSubmit2KHR stands in for vkQueueSubmit2");
 
-    CHECK(hami_device_on_cuda_dev(3) && !hami_device_on_cuda_dev(9), "a device is found by its GPU");
-
     uint32_t member_only = 0x2, both = 0x3;
     VkDeviceGroupSubmitInfo group_info = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO,
                                           .commandBufferCount = 1,

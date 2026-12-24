@@ -11,11 +11,10 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "include/hami_core_export.h"
+#include "hami_core_export.c"  // NOLINT(build/include)
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
 #include "multiprocess/multiprocess_memory_limit.h"
-#include "multiprocess/multiprocess_utilization_watcher.h"
 
 int pidfound;
 
@@ -122,7 +121,6 @@ static void (*g_retry)(void);
 void watcher_set_hostpid_retry(void (*retry)(void)) { g_retry = retry; }
 
 static int failures;
-static int g_has_device;  /* a Vulkan device of ours is already on the GPU */
 
 static void check(int ok, const char *what) {
     printf("%-4s %s\n", ok ? "OK" : "FAIL", what);
@@ -141,19 +139,20 @@ static void reset(void) {
     g_uuid_asked[0] = 0;
     g_pid_ns = "pid:[4026531836]";
     g_broker_on = g_broker_pid = g_broker_asks = 0;
-    g_has_device = g_primary_active = g_created_on = 0;
+    g_primary_active = g_created_on = 0;
+    vk_probe_after_fork_child();  /* no Vulkan device of ours yet */
     g_cuda_loaded = 1;
     g_index_asked = -1;
     g_state_result = CUDA_SUCCESS;
 }
 
 static void probe(int dev, int created) {
-    hami_core_vk_create_device_begin(dev, g_has_device);
+    hami_core_vk_create_device_begin(dev);
     hami_core_vk_create_device_end(dev, created);
 }
 
 static void *probe_thread(void *arg) {
-    hami_core_vk_create_device_begin(0, 0);
+    hami_core_vk_create_device_begin(0);
     __atomic_store_n((int *)arg, 1, __ATOMIC_RELEASE);
     hami_core_vk_create_device_end(0, 1);
     return NULL;
@@ -163,7 +162,7 @@ static void *probe_thread(void *arg) {
 static int g_cancel_go;
 static void *cancelled_thread(void *arg) {
     struct timespec poll = {.tv_sec = 0, .tv_nsec = 1000 * 1000};
-    hami_core_vk_create_device_begin(0, 0);
+    hami_core_vk_create_device_begin(0);
     __atomic_store_n((int *)arg, 1, __ATOMIC_RELEASE);
     while (!__atomic_load_n(&g_cancel_go, __ATOMIC_ACQUIRE)) nanosleep(&poll, NULL);
     hami_core_vk_create_device_end(0, 1);
@@ -175,7 +174,7 @@ static void *cancelled_thread(void *arg) {
 static int g_hold_entered;
 static void *hold_thread(void *arg) {
     struct timespec poll = {.tv_sec = 0, .tv_nsec = 1000 * 1000};
-    hami_core_vk_create_device_begin(0, 0);
+    hami_core_vk_create_device_begin(0);
     __atomic_store_n(&g_hold_entered, 1, __ATOMIC_RELEASE);
     while (!__atomic_load_n((int *)arg, __ATOMIC_ACQUIRE)) nanosleep(&poll, NULL);
     hami_core_vk_create_device_end(0, 1);
@@ -231,7 +230,7 @@ int main(void) {
             "a process with a context from cuCtxCreate takes no new PID in a PID namespace"};
         reset();
         g_pid_ns = "pid:[4026532123]";
-        g_has_device = kind == 0;
+        g_vk_devs = kind == 0 ? 1u : 0;
         g_primary_active = kind == 1;
         g_created_on = kind == 2;
         g_n_before = 1;
@@ -263,8 +262,23 @@ int main(void) {
     probe(0, 1);
     check(g_host_pid == 4242 && pidfound == 1, "without libcuda no CUDA context can hold the GPU");
 
+    /* A device created earlier lists us, even when its probe found no PID. */
     reset();
-    g_has_device = 1;
+    g_after_result = NVML_ERROR_UNKNOWN;
+    probe(0, 1);
+    g_after_result = NVML_SUCCESS;
+    g_pid_ns = "pid:[4026532123]";
+    g_queries = 0;
+    g_n_before = 1;
+    g_before[0] = 500;
+    g_n_after = 2;
+    g_after[0] = 500;
+    g_after[1] = 4242;
+    probe(0, 1);
+    check(g_set_calls == 0 && pidfound == 0, "a second vkCreateDevice on the GPU takes no new PID in a PID namespace");
+
+    reset();
+    g_vk_devs = 1;
     g_n_before = 1;
     g_before[0] = 500;
     g_n_after = 2;
@@ -274,7 +288,7 @@ int main(void) {
     check(g_set_calls == 0 && pidfound == 0, "already listed without our own PID: a new PID is not taken");
 
     reset();
-    g_has_device = 1;
+    g_vk_devs = 1;
     g_n_before = 1;
     g_before[0] = self;
     g_n_after = 2;
@@ -436,7 +450,7 @@ int main(void) {
     pidfound = 1;
     int entered = 0;
     pthread_t t;
-    hami_core_vk_create_device_begin(0, 0);
+    hami_core_vk_create_device_begin(0);
     pthread_create(&t, NULL, probe_thread, &entered);
     struct timespec wait = {.tv_sec = 0, .tv_nsec = 50 * 1000 * 1000};
     nanosleep(&wait, NULL);
