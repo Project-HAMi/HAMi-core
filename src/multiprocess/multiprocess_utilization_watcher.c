@@ -88,7 +88,8 @@ void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
                             : grids * blocks;
 
   /* Fast exit using cached values — no shared memory access needed */
-  if (cached_sm_limit[device_id] >= 100 || cached_sm_limit[device_id] == 0) {
+  int limit = __atomic_load_n(&cached_sm_limit[device_id], __ATOMIC_ACQUIRE);
+  if (limit >= 100 || limit == 0) {
       return;
   }
 
@@ -135,7 +136,8 @@ static uint32_t vk_delay_step(int up_limit, int user_current, uint32_t cur) {
 
 uint32_t vk_submit_delay_us(int device_id) {
   if (device_id < 0 || device_id >= CUDA_DEVICE_MAX_COUNT) return 0;
-  if (g_sm_limit[device_id] <= 0 || g_sm_limit[device_id] >= 100) return 0;
+  int limit = __atomic_load_n(&g_sm_limit[device_id], __ATOMIC_RELAXED);
+  if (limit <= 0 || limit >= 100) return 0;
   if (!__atomic_load_n(&g_vk_active[device_id], __ATOMIC_RELAXED))
     __atomic_store_n(&g_vk_active[device_id], 1, __ATOMIC_RELAXED);
   /* Publish activity to vGPUmonitor as rate_limiter does. */
@@ -300,7 +302,9 @@ int setspec() {
 static int device_limited(unsigned int dev) {
     int limit = g_sm_limit[dev];
     if (limit <= 0 || limit >= 100) return 0;
-    if (cached_sm_limit[dev] == 0 && size_device(dev)) cached_sm_limit[dev] = limit;
+    if (cached_sm_limit[dev] == 0 && size_device(dev)) {
+        __atomic_store_n(&cached_sm_limit[dev], limit, __ATOMIC_RELEASE);  /* launch threads read it unlocked */
+    }
     return 1;
 }
 
@@ -488,8 +492,8 @@ void init_utilization_watcher() {
         int limit = get_current_device_sm_limit(dev);
         /* A device that setspec could not size cannot repay a token debit yet. */
         int unsized = limit > 0 && limit < 100 && g_total_cuda_cores[dev] == 0;
-        g_sm_limit[dev] = limit;
-        cached_sm_limit[dev] = unsized ? 0 : limit;
+        __atomic_store_n(&g_sm_limit[dev], limit, __ATOMIC_RELAXED);
+        __atomic_store_n(&cached_sm_limit[dev], unsized ? 0 : limit, __ATOMIC_RELEASE);
         if (unsized) LOG_WARN("device %u: no token capacity yet, the watcher retries", dev);
         LOG_INFO("device %d: core utilization limit = %d", dev, limit);
         if (limit > 0 && limit <= 100) {
