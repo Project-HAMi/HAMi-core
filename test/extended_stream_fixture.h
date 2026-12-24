@@ -71,6 +71,18 @@ static CUresult sync_cuMemcpyDtoD_v2(CUdeviceptr dst, CUdeviceptr src, size_t si
     REQUIRE(dst == 101 && src == 202 && size == 32); sync_calls++; return native_result;
 }
 
+static CUresult sync_cuMemcpyAtoD_v2(CUdeviceptr dst, CUarray src, size_t src_offset, size_t size) {
+    REQUIRE(dst == 101 && src == (CUarray)202 && src_offset == 16 && size == 32);
+    sync_calls++;
+    return native_result;
+}
+
+static CUresult sync_cuMemcpyDtoA_v2(CUarray dst, size_t dst_offset, CUdeviceptr src, size_t size) {
+    REQUIRE(dst == (CUarray)101 && dst_offset == 16 && src == 202 && size == 32);
+    sync_calls++;
+    return native_result;
+}
+
 /** Verify the exact native synchronous per-thread entry is called. */
 static CUresult sync_cuMemcpyPeer(CUdeviceptr dst, CUcontext dst_ctx, CUdeviceptr src, CUcontext src_ctx, size_t size) {
     REQUIRE(dst == 101 && src == 202 && size == 32 && dst_ctx == (CUcontext)3
@@ -170,6 +182,10 @@ static void check_extended_streams(CUstream stream) {
     sync_calls = 0;
     REQUIRE(cuMemcpyDtoD_v2_ptds(101, 202, 32) == native_result && sync_calls == 1); checks++;
     sync_calls = 0;
+    REQUIRE(cuMemcpyAtoD_v2_ptds(101, (CUarray)202, 16, 32) == native_result && sync_calls == 1); checks++;
+    sync_calls = 0;
+    REQUIRE(cuMemcpyDtoA_v2_ptds((CUarray)101, 16, 202, 32) == native_result && sync_calls == 1); checks++;
+    sync_calls = 0;
     REQUIRE(cuMemcpyPeer_ptds(101, (CUcontext)3, 202, (CUcontext)4, 32) == native_result && sync_calls == 1); checks++;
     sync_calls = 0;
     REQUIRE(cuMemcpy2D_v2_ptds((const CUDA_MEMCPY2D *)expected_copy) == native_result && sync_calls == 1); checks++;
@@ -209,6 +225,8 @@ static void register_extended_streams(void) {
     cuda_library_entry[OVERRIDE_cuMemcpyHtoD_v2_ptds].fn_ptr = sync_cuMemcpyHtoD_v2;
     cuda_library_entry[OVERRIDE_cuMemcpyDtoH_v2_ptds].fn_ptr = sync_cuMemcpyDtoH_v2;
     cuda_library_entry[OVERRIDE_cuMemcpyDtoD_v2_ptds].fn_ptr = sync_cuMemcpyDtoD_v2;
+    cuda_library_entry[OVERRIDE_cuMemcpyAtoD_v2_ptds].fn_ptr = sync_cuMemcpyAtoD_v2;
+    cuda_library_entry[OVERRIDE_cuMemcpyDtoA_v2_ptds].fn_ptr = sync_cuMemcpyDtoA_v2;
     cuda_library_entry[OVERRIDE_cuMemcpyPeer_ptds].fn_ptr = sync_cuMemcpyPeer;
     cuda_library_entry[OVERRIDE_cuMemcpy2D_v2_ptds].fn_ptr = sync_cuMemcpy2D_v2;
     cuda_library_entry[OVERRIDE_cuMemcpy2DUnaligned_v2_ptds].fn_ptr = sync_cuMemcpy2DUnaligned_v2;

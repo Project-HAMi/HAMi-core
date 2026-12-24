@@ -387,6 +387,10 @@ static int check_stream_procs(void) {
         {"cuMemcpyDtoH_v2", "cuMemcpyDtoH_v2_ptds", "cuMemcpyDtoH_v2"},
         {"cuMemcpyDtoD", "cuMemcpyDtoD_v2_ptds", "cuMemcpyDtoD_v2"},
         {"cuMemcpyDtoD_v2", "cuMemcpyDtoD_v2_ptds", "cuMemcpyDtoD_v2"},
+        {"cuMemcpyAtoD", "cuMemcpyAtoD_v2_ptds", "cuMemcpyAtoD_v2"},
+        {"cuMemcpyAtoD_v2", "cuMemcpyAtoD_v2_ptds", "cuMemcpyAtoD_v2"},
+        {"cuMemcpyDtoA", "cuMemcpyDtoA_v2_ptds", "cuMemcpyDtoA_v2"},
+        {"cuMemcpyDtoA_v2", "cuMemcpyDtoA_v2_ptds", "cuMemcpyDtoA_v2"},
         {"cuMemcpyPeer", "cuMemcpyPeer_ptds", "cuMemcpyPeer"},
         {"cuMemcpy2D", "cuMemcpy2D_v2_ptds", "cuMemcpy2D_v2"},
         {"cuMemcpy2D_v2", "cuMemcpy2D_v2_ptds", "cuMemcpy2D_v2"},
@@ -449,20 +453,21 @@ static int check_stream_procs(void) {
 #include "test/graph_loader_fixture.h"
 /** Preserve the original copy ABI when the requested CUDA version predates size_t counts. */
 static int check_legacy_copy_abi(void) {
-    const char *names[] = {"cuMemcpyHtoDAsync", "cuMemcpyDtoHAsync", "cuMemcpyDtoDAsync"};
-    const char *hooks[][2] = {
-        {"cuMemcpyHtoDAsync_v2", "cuMemcpyHtoDAsync_v2_ptsz"},
-        {"cuMemcpyDtoHAsync_v2", "cuMemcpyDtoHAsync_v2_ptsz"},
-        {"cuMemcpyDtoDAsync_v2", "cuMemcpyDtoDAsync_v2_ptsz"}
+    static const char *const names[][3] = {
+        {"cuMemcpyHtoDAsync", "cuMemcpyHtoDAsync_v2_ptsz", "cuMemcpyHtoDAsync_v2"},
+        {"cuMemcpyDtoHAsync", "cuMemcpyDtoHAsync_v2_ptsz", "cuMemcpyDtoHAsync_v2"},
+        {"cuMemcpyDtoDAsync", "cuMemcpyDtoDAsync_v2_ptsz", "cuMemcpyDtoDAsync_v2"},
+        {"cuMemcpyAtoD", "cuMemcpyAtoD_v2_ptds", "cuMemcpyAtoD_v2"},
+        {"cuMemcpyDtoA", "cuMemcpyDtoA_v2_ptds", "cuMemcpyDtoA_v2"}
     };
     lookup_result = CUDA_SUCCESS; lookup_status = CU_GET_PROC_ADDRESS_SUCCESS;
     lookup_pointer = (void *)"native";
     cuda_library_entry[OVERRIDE_cuGetProcAddress].fn_ptr = stub_get_proc_address;
     cuda_library_entry[OVERRIDE_cuGetProcAddress_v2].fn_ptr = stub_get_proc_address_v2;
-    for (int n = 0; n < 3; n++) {
-        g_present[0] = hooks[n][0]; g_present[1] = hooks[n][1]; g_present[2] = NULL;
+    for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
+        g_present[0] = names[n][2]; g_present[1] = names[n][1]; g_present[2] = NULL;
         void *pfn = NULL;
-        if (cuGetProcAddress(names[n], &pfn, 3000, 0) != CUDA_SUCCESS || pfn != lookup_pointer) return 1;
+        if (cuGetProcAddress(names[n][0], &pfn, 3000, 0) != CUDA_SUCCESS || pfn != lookup_pointer) return 1;
     }
     return 0;
 }

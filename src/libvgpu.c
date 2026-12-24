@@ -292,6 +292,8 @@ static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuMemcpyHtoD_v2_ptds);
     DLSYM_HOOK_FUNC(cuMemcpyDtoH_v2_ptds);
     DLSYM_HOOK_FUNC(cuMemcpyDtoD_v2_ptds);
+    DLSYM_HOOK_FUNC(cuMemcpyAtoD_v2_ptds);
+    DLSYM_HOOK_FUNC(cuMemcpyDtoA_v2_ptds);
     DLSYM_HOOK_FUNC(cuMemcpyPeer_ptds);
     DLSYM_HOOK_FUNC(cuMemcpy2D_v2_ptds);
     DLSYM_HOOK_FUNC(cuMemcpy2DUnaligned_v2_ptds);

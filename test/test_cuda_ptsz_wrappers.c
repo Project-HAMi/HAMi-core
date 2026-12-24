@@ -289,6 +289,8 @@ static void check_instantiation(CUstream stream) {
 /** Run stream and result checks through all production per-thread wrappers. */
 int main(void) {
     log_utils_init();
+    REQUIRE(cuMemcpyAtoD_v2_ptds(101, (CUarray)202, 16, 32) == CUDA_ERROR_NOT_SUPPORTED);
+    REQUIRE(cuMemcpyDtoA_v2_ptds((CUarray)101, 16, 202, 32) == CUDA_ERROR_NOT_SUPPORTED);
     register_extended_streams();
     cuda_library_entry[OVERRIDE_cuMemcpyAsync].fn_ptr = native_copy;
     cuda_library_entry[OVERRIDE_cuMemcpyHtoDAsync_v2].fn_ptr = native_htod;
