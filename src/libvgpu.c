@@ -366,6 +366,7 @@ static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuStreamEndCapture);
     DLSYM_HOOK_FUNC(cuMemUnmap);
     DLSYM_HOOK_FUNC(cuMemRetainAllocationHandle);
+    DLSYM_HOOK_FUNC(cuMemExportToShareableHandle);
     DLSYM_HOOK_FUNC(cuMemImportFromShareableHandle);
     DLSYM_HOOK_FUNC(cuMemAllocAsync);
     DLSYM_HOOK_FUNC(cuMemFreeAsync);

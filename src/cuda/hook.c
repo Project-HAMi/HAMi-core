@@ -210,6 +210,7 @@ cuda_entry_t cuda_library_entry[] = {
     {.name = "cuStreamEndCapture_ptsz"},
     {.name = "cuMemUnmap"},
     {.name = "cuMemRetainAllocationHandle"},
+    {.name = "cuMemExportToShareableHandle"},
     {.name = "cuMemImportFromShareableHandle"},
     {.name = "cuMemAllocAsync"},
     {.name = "cuMemAllocAsync_ptsz"},

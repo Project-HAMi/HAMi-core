@@ -1169,15 +1169,9 @@ CUresult cuMemCreate ( CUmemGenericAllocationHandle* handle, size_t size, const 
         cuMemCreate, handle, size, prop, flags);
     if (do_oom_check) {
         if (res == CUDA_SUCCESS) {
-            if (add_chunk_only(*handle, size, dev) != 0) {
+            if (vmm_handle_created(*handle, size, dev) != 0) {
                 CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemRelease, *handle);
                 release_device_memory(dev, size);
-                memory_op_leave();
-                return CUDA_ERROR_OUT_OF_MEMORY;
-            }
-            if (vmm_handle_created(*handle) != 0) {
-                remove_chunk_only(*handle);
-                CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemRelease, *handle);
                 memory_op_leave();
                 return CUDA_ERROR_OUT_OF_MEMORY;
             }
@@ -1234,11 +1228,33 @@ CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle *handle, void 
     return res;
 }
 
-CUresult cuMemImportFromShareableHandle(CUmemGenericAllocationHandle* handle,
-    void* osHandle, CUmemAllocationHandleType shHandleType) {
-    LOG_INFO("cuMemImportFromSharableHandle");
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,
-        cuMemImportFromShareableHandle, handle, osHandle, shHandleType);
+CUresult cuMemExportToShareableHandle(void *osHandle, CUmemGenericAllocationHandle handle,
+                                        CUmemAllocationHandleType type, unsigned long long flags) {
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemExportToShareableHandle) == NULL)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemExportToShareableHandle,
+                                      osHandle, handle, type, flags);
+    if (res == CUDA_SUCCESS && osHandle != NULL && type == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
+        vmm_handle_exported(handle, *(int *)osHandle);
+    return res;
+}
+
+CUresult cuMemImportFromShareableHandle(CUmemGenericAllocationHandle *handle,
+                                         void *osHandle, CUmemAllocationHandleType type) {
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemImportFromShareableHandle) == NULL)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    vmm_handle_entry *pending = NULL;
+    memory_op_enter();
+    if (handle != NULL && type == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
+        vmm_import_begin((int)(intptr_t)osHandle, &pending) != 0) {
+        memory_op_leave();
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemImportFromShareableHandle,
+                                      handle, osHandle, type);
+    if (pending != NULL)
+        vmm_import_end(pending, res == CUDA_SUCCESS ? *handle : 0, res == CUDA_SUCCESS);
+    memory_op_leave();
     return res;
 }
 
