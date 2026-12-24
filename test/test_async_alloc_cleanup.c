@@ -1,8 +1,7 @@
 /*
  * Copyright 2026 Project-HAMi Authors.
  *
- * GPU-free regression test for stream-ordered async allocation hooks
- * (cuMemAllocAsync and cuMemAllocFromPoolAsync):
+ * GPU-free regression tests for CUDA allocation ownership and cleanup.
  *
  * 1. cuMemAllocFromPoolAsync must attribute allocations to the pool's owning
  *    device (via cuMemPoolCreate tracking, device pinned/managed pool lookup,
@@ -12,6 +11,7 @@
  * 3. Driver, pool-query, and bookkeeping-allocation failures must return valid
  *    CUresult values without leaking host list entries or GPU allocations, and
  *    must leave *dptr untouched.
+ * 4. Synchronous allocations must acquire bookkeeping before calling CUDA.
  */
 #include <inttypes.h>
 #include <stdint.h>
@@ -886,6 +886,51 @@ static void test_pool_owner_beats_stream_device(allocated_list *list) {
     check_eq("host pool create malloc-fail heap leaks", leaked, 0);
 }
 
+static CUresult stub_cuMemAlloc(CUdeviceptr *dptr, size_t size) {
+    (void)size;
+    g_alloc_calls++;
+    if (g_alloc_result == CUDA_SUCCESS) *dptr = g_next_ptr++;
+    return g_alloc_result;
+}
+
+static CUresult stub_cuMemFree(CUdeviceptr dptr) {
+    (void)dptr;
+    g_free_calls++;
+    return CUDA_SUCCESS;
+}
+
+static void test_sync_metadata_failure(allocated_list *list) {
+    cuda_library_entry[OVERRIDE_cuMemAlloc_v2].fn_ptr = stub_cuMemAlloc;
+    cuda_library_entry[OVERRIDE_cuMemFree_v2].fn_ptr = stub_cuMemFree;
+    for (int allocation = 1; allocation <= 2; allocation++) {
+        reset_state(list);
+        const CUdeviceptr sentinel = 0x1234;
+        CUdeviceptr ptr = sentinel;
+        heap_track_begin(allocation);
+        CUresult res = cuMemAlloc_v2(&ptr, MIB);
+        int leaked = heap_track_end();
+        check_eq("sync metadata OOM result", res, CUDA_ERROR_OUT_OF_MEMORY);
+        check_u64("sync metadata OOM pointer", ptr, sentinel);
+        check_eq("sync metadata OOM driver allocations", g_alloc_calls, 0);
+        check_eq("sync metadata OOM driver frees", g_free_calls, 0);
+        check_eq("sync metadata OOM live entries", leaked, 0);
+        check_u64("sync metadata OOM charged bytes", g_usage[0], 0);
+    }
+
+    reset_state(list);
+    g_alloc_result = CUDA_ERROR_OUT_OF_MEMORY;
+    const CUdeviceptr sentinel = 0x1234;
+    CUdeviceptr ptr = sentinel;
+    heap_track_begin(0);
+    CUresult res = cuMemAlloc_v2(&ptr, MIB);
+    int leaked = heap_track_end();
+    check_eq("sync driver failure result", res, CUDA_ERROR_OUT_OF_MEMORY);
+    check_u64("sync driver failure pointer", ptr, sentinel);
+    check_eq("sync driver failure calls", g_alloc_calls, 1);
+    check_eq("sync driver failure live entries", leaked, 0);
+    check_u64("sync driver failure charged bytes", g_usage[0], 0);
+}
+
 int main(void) {
     allocated_list async_list = {0};
     int stream_tag = 0;
@@ -951,6 +996,7 @@ int main(void) {
     test_pool_async_stream_device_and_no_context(&async_list);
     test_null_dptr_forwarded(&async_list);
     test_failure_paths_no_leaks(&async_list);
+    test_sync_metadata_failure(&async_list);
 
     reset_state(&async_list);
     device_allocasync = NULL;
