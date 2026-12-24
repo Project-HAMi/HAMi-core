@@ -9,21 +9,24 @@
 #include <time.h>
 
 /* Hold the watcher before its first poll, independently of thread timing. */
-static int thread_result;
-#define pthread_create(tid, attr, start, arg) ((void)(tid), thread_result)
+static int thread_result, thread_starts;
+#define pthread_create(tid, attr, start, arg) ((void)(tid), thread_starts++, thread_result)
 #include "multiprocess/multiprocess_utilization_watcher.c"  // NOLINT(build/include)
 #undef pthread_create
 
 static int policy_switch;
 static CUresult attribute_result;
+static unsigned int device_count = 1;
+static int missing_dev = -1;  /* the CUDA ordinal cuDeviceGet does not know */
 int get_utilization_switch(void) { return policy_switch; }
 int get_current_device_sm_limit(int dev) { (void)dev; return 50; }
 nvmlReturn_t nvmlInit(void) { return NVML_SUCCESS; }
 nvmlReturn_t nvmlDeviceGetCount(unsigned int *count) {
-    *count = 1;
+    *count = device_count;
     return NVML_SUCCESS;
 }
 CUresult cuDeviceGet(CUdevice *device, int ordinal) {
+    if (ordinal == missing_dev) return CUDA_ERROR_INVALID_DEVICE;
     *device = ordinal;
     return CUDA_SUCCESS;
 }
@@ -78,10 +81,27 @@ int main(void) {
     attribute_result = CUDA_ERROR_INVALID_DEVICE;
     watcher_started = 0;
     init_utilization_watcher();
-    check(cached_sm_limit[0] == 0, "no throttling when device capacity is unavailable");
+    check(cached_sm_limit[0] == 0 && !device_limited(0), "a device without capacity is not limited yet");
+    check(thread_starts == 1, "the watcher starts to size it later");
     attribute_result = CUDA_SUCCESS;
+    check(device_limited(0) && cached_sm_limit[0] == 50, "the watcher sizes the device once CUDA answers");
+
+    /* Two devices, the second unknown to CUDA at first. */
+    device_count = 3;
+    missing_dev = 1;
+    thread_starts = 0;
+    watcher_started = 0;
+    for (int dev = 0; dev < 3; dev++) g_total_cuda_cores[dev] = 0;
     init_utilization_watcher();
-    check(cached_sm_limit[0] == 50, "a start that could not size the device is tried again");
+    check(g_total_cuda_cores[0] > 0 && g_total_cuda_cores[1] == 0 && g_total_cuda_cores[2] > 0,
+          "setspec sizes the devices after one it cannot size");
+    check(thread_starts == 1 && cached_sm_limit[1] == 0 && !device_limited(1),
+          "one watcher starts; the device CUDA cannot size is not limited yet");
+    init_utilization_watcher();
+    check(thread_starts == 1, "a later call does not start a second watcher");
+    missing_dev = -1;
+    check(device_limited(1) && cached_sm_limit[1] == 50, "the running watcher sizes the device later");
+    device_count = 1;
     watcher_started = 0;
     init_utilization_watcher();
     check(cached_util_switch == 1, "enforcement enabled before the first poll");
