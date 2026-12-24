@@ -1086,6 +1086,12 @@ void postInit(){
  * initialize the driver (compiler children, tools) do not queue on the lock. */
 static void hostpidInit(void) {
     ensure_post_init();
+    /* Found by the Vulkan probe: probing again would fail. Not sized from the
+     * process's NVML usage, which includes its Vulkan memory. */
+    if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) == 1) {
+        init_utilization_watcher();
+        return;
+    }
     int broker_enabled = hostpid_broker_enabled(
         getenv("LIBVGPU_HOSTPID_BROKER"));
     nvmlReturn_t res;
@@ -1136,11 +1142,15 @@ static void hostpidInit(void) {
         }
     }
 
+    /* The Vulkan probe may have set it while this waited for the lock: never replace its 1. */
     if (res != NVML_SUCCESS) {
-        LOG_WARN("SET_TASK_PID FAILED - using container PID for accounting");
-        pidfound = 0;
+        int seen = __atomic_load_n(&pidfound, __ATOMIC_ACQUIRE);
+        while (seen != 1 &&
+               !__atomic_compare_exchange_n(&pidfound, &seen, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        }
+        if (seen != 1) LOG_WARN("SET_TASK_PID FAILED - using container PID for accounting");
     } else {
-        pidfound = 1;
+        __atomic_store_n(&pidfound, 1, __ATOMIC_RELEASE);
     }
 
     init_utilization_watcher();

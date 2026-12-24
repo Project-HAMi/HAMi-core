@@ -1,4 +1,5 @@
 #include "vulkan/dispatch.h"
+#include "vulkan/physdev_index.h"
 
 #include <sched.h>
 #include <stdint.h>
@@ -150,6 +151,7 @@ hami_device_dispatch_t *hami_device_register(VkDevice dev, VkPhysicalDevice phys
     hami_device_dispatch_t *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
     d->handle = dev;
+    d->key = hami_dispatch_key(dev);
     d->physical = phys;
     d->group_count = 1;
     d->group[0] = phys;
@@ -159,6 +161,12 @@ hami_device_dispatch_t *hami_device_register(VkDevice dev, VkPhysicalDevice phys
     d->AllocateMemory = (PFN_vkAllocateMemory)resolve_dev(gdpa, dev, "vkAllocateMemory");
     d->FreeMemory = (PFN_vkFreeMemory)resolve_dev(gdpa, dev, "vkFreeMemory");
     d->GetMemoryFdKHR = (PFN_vkGetMemoryFdKHR)resolve_dev(gdpa, dev, "vkGetMemoryFdKHR");
+    d->QueueSubmit = (PFN_vkQueueSubmit)resolve_dev(gdpa, dev, "vkQueueSubmit");
+    d->QueueSubmit2 = (PFN_vkQueueSubmit2)resolve_dev(gdpa, dev, "vkQueueSubmit2");
+    if (!d->QueueSubmit2) {
+        d->QueueSubmit2 = (PFN_vkQueueSubmit2)resolve_dev(gdpa, dev, "vkQueueSubmit2KHR");
+    }
+    d->cuda_dev = -1;
 
     dispatch_lock();
     d->next = g_dev_head;
@@ -181,6 +189,39 @@ int hami_device_snapshot(VkDevice dev, hami_device_dispatch_t *out) {
     }
     dispatch_unlock();
     return found;
+}
+
+int hami_device_snapshot_for_queue(VkQueue queue, hami_device_dispatch_t *out) {
+    void *key = hami_dispatch_key(queue);
+    int found = -1;
+    if (!key) return -1;
+    dispatch_lock();
+    for (hami_device_dispatch_t *p = g_dev_head; p; p = p->next) {
+        if (p->key == key) {
+            *out = *p;
+            out->next = NULL;
+            found = 0;
+            break;
+        }
+    }
+    dispatch_unlock();
+    return found;
+}
+
+int hami_device_resolve_cuda_dev(VkDevice dev, int cuda_dev) {
+    int replaced = 0;
+    dispatch_lock();
+    for (hami_device_dispatch_t *p = g_dev_head; p; p = p->next) {
+        if (p->handle == dev) {
+            if (p->cuda_dev == HAMI_VK_TRANSIENT) {
+                p->cuda_dev = cuda_dev;
+                replaced = 1;
+            }
+            break;
+        }
+    }
+    dispatch_unlock();
+    return replaced;
 }
 
 void hami_device_unregister(VkDevice dev) {
