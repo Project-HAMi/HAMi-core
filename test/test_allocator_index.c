@@ -16,7 +16,6 @@
 #define BASE 0x7f0000000000ULL
 
 void allocator_init(void);
-int remove_chunk_async(allocated_list *a_list, CUdeviceptr dptr, CUstream hStream);
 
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
 
@@ -57,6 +56,13 @@ CUresult cuMemoryFree(CUdeviceptr dptr) { (void)dptr; driver_frees++; return CUD
 static CUresult native_free_async(CUdeviceptr dptr, CUstream stream) {
     (void)dptr; (void)stream;
     driver_frees++;
+    return CUDA_SUCCESS;
+}
+
+static CUresult no_capture(CUstream stream, CUstreamCaptureStatus *status, cuuint64_t *id,
+                           CUgraph *graph, const CUgraphNode **deps, size_t *count) {
+    (void)stream; (void)id; (void)graph; (void)deps; (void)count;
+    *status = CU_STREAM_CAPTURE_STATUS_NONE;
     return CUDA_SUCCESS;
 }
 
@@ -139,15 +145,16 @@ static int add_async(allocated_list *list, CUdeviceptr address) {
 static void test_async(void) {
     allocated_list *list = device_allocasync;
     cuda_library_entry[OVERRIDE_cuMemFreeAsync].fn_ptr = (void *)native_free_async;
+    cuda_library_entry[OVERRIDE_cuStreamGetCaptureInfo_v2].fn_ptr = (void *)no_capture;
     for (size_t i = 0; i < 5000; i++) EXPECT(add_async(list, addr(i)) == 0);
     EXPECT(index_consistent(list));
     removed_bytes = 0;
     driver_frees = 0;
-    for (size_t i = 5000; i-- > 0;) EXPECT(remove_chunk_async(list, addr(i), NULL) == 0);
+    for (size_t i = 5000; i-- > 0;) EXPECT(free_raw_async(addr(i), NULL) == 0);
     EXPECT(driver_frees == 5000 && removed_bytes == 5000ULL * CHUNK_SIZE);
     EXPECT(list->length == 0 && list->limit == 0 && index_consistent(list));
     driver_frees = 0;
-    EXPECT(remove_chunk_async(list, addr(1), NULL) == CUDA_SUCCESS && driver_frees == 1);
+    EXPECT(free_raw_async(addr(1), NULL) == CUDA_SUCCESS && driver_frees == 1);
 }
 
 /* A list built without LIST_ADD has no index and is walked instead. */

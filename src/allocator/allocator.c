@@ -634,13 +634,41 @@ int check_memory_type(CUdeviceptr address) {
     return CU_MEMORYTYPE_HOST;
 }
 
+static void async_pool_limit_release(CUdevice dev, CUmemoryPool pool, size_t size);
+
+/* CUDA permits mixing allocation and free APIs. With mutex held, try the
+ * matching list first and keep the actual owner for the refund. */
+static allocated_list_entry *find_free_chunk(allocated_list **owner,
+                                             allocated_list *fallback,
+                                             CUdeviceptr ptr) {
+    allocated_list_entry *val = *owner ? allocated_list_find(*owner, ptr) : NULL;
+    if (val == NULL && fallback != NULL) {
+        *owner = fallback;
+        val = allocated_list_find(fallback, ptr);
+    }
+    return val;
+}
+
+/* Use the original device and charge, which may be smaller than the request
+ * when a pool reused memory. LIST_REMOVE frees the entry. */
+static void refund_chunk(allocated_list *owner, allocated_list_entry *val) {
+    CUdevice dev = val->entry->dev;
+    size_t size = val->entry->length;
+    if (owner == device_allocasync) {
+        owner->limit -= size;
+        async_pool_limit_release(dev, val->entry->pool, size);
+    }
+    LIST_REMOVE(owner, val);
+    rm_gpu_device_memory_usage(getpid(), dev, size, 2);
+}
+
 int remove_chunk(allocated_list *a_list, CUdeviceptr dptr) {
     static uint64_t next_free_id;  /* Protected by mutex. Zero means unclaimed. */
     uint64_t free_id = 0;
 
     memory_op_enter();
     pthread_mutex_lock(&mutex);
-    allocated_list_entry *val = allocated_list_find(a_list, dptr);
+    allocated_list_entry *val = find_free_chunk(&a_list, device_allocasync, dptr);
     if (val != NULL) {
         free_id = ++next_free_id;
         if (free_id == 0) free_id = ++next_free_id;
@@ -655,10 +683,7 @@ int remove_chunk(allocated_list *a_list, CUdeviceptr dptr) {
         pthread_mutex_lock(&mutex);
         val = allocated_list_find_by_free_id(a_list, dptr, free_id);
         if (val != NULL && ret == CUDA_SUCCESS) {
-            CUdevice dev = val->entry->dev;
-            size_t size = val->entry->length;
-            LIST_REMOVE(a_list, val);
-            rm_gpu_device_memory_usage(getpid(), dev, size, 2);
+            refund_chunk(a_list, val);
         } else if (val != NULL) {
             val->free_id = 0;
         }
@@ -831,46 +856,13 @@ int free_raw(CUdeviceptr dptr) {
     return res;
 }
 
-static void async_pool_limit_release(CUdevice dev, CUmemoryPool pool, size_t size);
-
-int remove_chunk_async(
-    allocated_list *a_list, CUdeviceptr dptr, CUstream hStream) {
-    size_t t_size;
-    CUdevice t_dev;
-    CUmemoryPool t_pool;
-    allocated_list_entry *val = allocated_list_find(a_list, dptr);
-    if (val != NULL) {
-        t_size=val->entry->length;
-        /* Release against the device recorded when the allocation was
-         * charged, captured before LIST_REMOVE frees the entry. The
-         * freeing thread may have no current context, or a different
-         * current device, so asking cuCtxGetDevice here would skip or
-         * misattribute the release and leave the usage charged, which
-         * later surfaces as a spurious OOM. */
-        t_dev = val->entry->dev;
-        t_pool = val->entry->pool;
-        CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFreeAsync, dptr, hStream);
-        if (res != CUDA_SUCCESS) {
-            return res;
-        }
-        LIST_REMOVE(a_list,val);
-        a_list->limit-=t_size;
-        async_pool_limit_release(t_dev, t_pool, t_size);
-        rm_gpu_device_memory_usage(getpid(), t_dev, t_size, 2);
-        return 0;
-    }
-    /* Not tracked by libvgpu: free it for real instead of returning -1, which
-     * leaked and surfaced as an "unrecognized error code". */
-    return CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFreeAsync, dptr, hStream);
-}
-
 /** Keep asynchronous free tracking within the capture transition lock. */
 int free_raw_async(CUdeviceptr dptr, CUstream hStream) {
     module_graph_enter();
     memory_op_enter();
     graph_charge_entry *entry = graph_free_begin(dptr);
     pthread_mutex_lock(&mutex);
-    CUresult res = remove_chunk_async(device_allocasync, dptr, hStream);
+    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFreeAsync, dptr, hStream);
     int released = res == CUDA_SUCCESS;
     if (released) {
         CUstreamCaptureStatus cap;
@@ -878,7 +870,13 @@ int free_raw_async(CUdeviceptr dptr, CUstream hStream) {
         CUgraph graph;
         graph_capture_info(hStream, &cap, &id, &graph);
         released = cap == CU_STREAM_CAPTURE_STATUS_NONE;
-        if (!released) graph_mark_free(graph, dptr);
+        if (!released) {
+            graph_mark_free(graph, dptr);
+        } else {
+            allocated_list *owner = device_allocasync;
+            allocated_list_entry *val = find_free_chunk(&owner, device_overallocated, dptr);
+            if (val != NULL) refund_chunk(owner, val);
+        }
     }
     graph_free_end(entry, released);
     pthread_mutex_unlock(&mutex);
