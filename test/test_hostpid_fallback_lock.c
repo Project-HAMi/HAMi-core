@@ -251,6 +251,33 @@ static void *race_thread(void *arg) {
     return NULL;
 }
 
+static void *read_held_flag(void *arg) {
+    *(int *)arg = hostpid_fallback_lock_held_by_this_thread();
+    return NULL;
+}
+
+static void test_held_by_this_thread(const char *path) {
+    pthread_t other;
+    pid_t child;
+    int other_sees = -1;
+
+    check(hostpid_fallback_lock_held_by_this_thread() == 0, "no thread holds the lock before acquire");
+    check(hostpid_fallback_lock_acquire_at(path, getuid(), 500) == 0, "held flag acquire");
+    check(hostpid_fallback_lock_held_by_this_thread() == 1, "the acquiring thread holds the lock");
+    check(pthread_create(&other, NULL, read_held_flag, &other_sees) == 0 &&
+          pthread_join(other, NULL) == 0, "held flag thread");
+    check(other_sees == 0, "another thread does not hold the lock");
+    child = fork();
+    check(child >= 0, "held flag fork");
+    if (child == 0) {
+        hostpid_fallback_lock_after_fork();
+        _exit(hostpid_fallback_lock_held_by_this_thread() == 0 ? 0 : 1);
+    }
+    check(wait_for_child(child, 0) == 0, "a forked child does not hold the lock");
+    check(hostpid_fallback_lock_release() == 0, "held flag release");
+    check(hostpid_fallback_lock_held_by_this_thread() == 0, "a released lock is not held");
+}
+
 static void test_two_threads(const char *path) {
     struct thread_race race = {.path = path};
     pthread_t threads[4];
@@ -1080,6 +1107,7 @@ int main(int argc, char **argv) {
     test_absolute_deadline_api(path);
     test_basic_contract(path);
     test_two_threads(path);
+    test_held_by_this_thread(path);
     test_shared_sizing_lock(path);
     test_deadline_validation(path);
     test_strict_validation();

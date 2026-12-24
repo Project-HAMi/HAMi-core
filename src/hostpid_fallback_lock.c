@@ -20,6 +20,8 @@
 #define HOSTPID_FALLBACK_LOCK_MAX_RETRY_US 100000U
 
 static int active_lock_fd = -1;
+/* Set on the thread that holds the lock, so only other threads wait for it. */
+static __thread int held_by_this_thread;
 
 #ifdef HOSTPID_FALLBACK_LOCK_TESTING
 static hostpid_fallback_lock_test_hook before_flock_hook;
@@ -497,6 +499,7 @@ static int acquire_unlocked(const char *path, uid_t trusted_owner,
         errno = saved_errno;
         return -1;
     }
+    held_by_this_thread = 1;
     return 0;
 }
 
@@ -563,6 +566,7 @@ int hostpid_fallback_lock_release(void) {
     int result = 0;
     int saved_errno = 0;
 
+    held_by_this_thread = 0;
     if (fd < 0) {
         errno = ENOLCK;
         return -1;
@@ -584,9 +588,14 @@ int hostpid_fallback_lock_release(void) {
     return result;
 }
 
+int hostpid_fallback_lock_held_by_this_thread(void) {
+    return held_by_this_thread;
+}
+
 void hostpid_fallback_lock_after_fork(void) {
     int fd = __atomic_exchange_n(&active_lock_fd, -1, __ATOMIC_ACQ_REL);
 
+    held_by_this_thread = 0;
     if (fd >= 0) {
         close(fd);
     }

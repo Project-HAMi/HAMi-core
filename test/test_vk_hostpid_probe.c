@@ -127,6 +127,7 @@ int hostpid_fallback_lock_release(void) {
     note('f');
     return 0;
 }
+int hostpid_fallback_lock_held_by_this_thread(void) { return 0; }
 static int g_host_pid, g_set_calls;
 int set_host_pid(int hostpid) {
     g_host_pid = hostpid;

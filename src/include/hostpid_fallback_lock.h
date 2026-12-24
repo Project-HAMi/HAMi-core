@@ -38,6 +38,9 @@ int hostpid_fallback_lock_deadline_after_ms(struct timespec *deadline,
  * cancellation is not supported. The lock directory must sit on a read-only
  * mount, owned by root with root-owned ancestors, on a supported filesystem. */
 int hostpid_fallback_lock_acquire_until(const struct timespec *deadline);
+/* 1 when the calling thread holds the lock. */
+int hostpid_fallback_lock_held_by_this_thread(void);
+
 /* As above, but waits while another thread of this process holds it, so the
  * CUDA and Vulkan probes of one process take turns. Inline, so a test that
  * replaces hostpid_fallback_lock_acquire_until also replaces it here. */
@@ -45,7 +48,8 @@ static inline int hostpid_fallback_lock_wait_until(const struct timespec *deadli
     const struct timespec pause = {.tv_sec = 0, .tv_nsec = 10 * 1000 * 1000};
     for (unsigned int i = 0; i < HOSTPID_FALLBACK_LOCK_TIMEOUT_MS / 10; i++) {
         if (hostpid_fallback_lock_acquire_until(deadline) == 0) return 0;
-        if (errno != EDEADLK) return -1;
+        /* Held by this very thread (a CUDA call inside vkCreateDevice): it would wait for itself. */
+        if (errno != EDEADLK || hostpid_fallback_lock_held_by_this_thread()) return -1;
         nanosleep(&pause, NULL);
     }
     return -1;

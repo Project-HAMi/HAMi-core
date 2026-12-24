@@ -165,6 +165,7 @@ int hostpid_fallback_lock_release(void) {
     return 0;
 }
 void hostpid_fallback_lock_after_fork(void) {}
+int hostpid_fallback_lock_held_by_this_thread(void) { return 0; }
 
 static char socket_path[PATH_MAX];
 static volatile int admission_requests;

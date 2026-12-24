@@ -92,6 +92,11 @@ int hostpid_fallback_lock_acquire_until(const struct timespec *deadline) {
     return 0;
 }
 
+static int node_lock_held_here;
+int hostpid_fallback_lock_held_by_this_thread(void) {
+    return node_lock_held_here;
+}
+
 int lock_postinit(void) {
     record("cache_lock");
     cache_locked = cache_lock_result;
@@ -176,6 +181,7 @@ static void reset(const char *gate) {
     node_lock_errno = 0;
     node_lock_busy = 0;
     busy_sets_pidfound = 0;
+    node_lock_held_here = 0;
     cache_lock_result = 1;
     release_result = 0;
     node_locked = 0;
@@ -259,6 +265,14 @@ int main(void) {
     ensure_hostpid();
     expect("allocator map utilization broker deadline node_lock node_lock "
            "node_lock cache_lock probe cache_unlock node_unlock watcher ", 1);
+
+    // This thread holds it (a CUDA call made inside vkCreateDevice): it would wait for itself.
+    reset("1");
+    broker_result = NVML_ERROR_UNKNOWN;
+    node_lock_busy = 2;
+    node_lock_held_here = 1;
+    ensure_hostpid();
+    expect("allocator map utilization broker deadline node_lock watcher ", 0);
 
     // Its probe found the host PID while this waited: no NVML probe.
     reset("1");
