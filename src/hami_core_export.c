@@ -129,6 +129,7 @@ void ensure_post_init(void);
 
 /* Host PID of a Vulkan-only process: the PID NVML newly lists across vkCreateDevice. */
 static void format_cuda_uuid(const CUuuid *u, char out[48]);
+static int nocuda_nvml_to_cuda(unsigned int nvml_index);
 static pthread_mutex_t g_vk_probe_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Set while this thread holds g_vk_probe_lock, with cancellation off until _end. */
 static __thread int t_vk_probe_locked, t_vk_cancel_state;
@@ -185,6 +186,16 @@ static int vk_nvml_device(int dev, nvmlDevice_t *out) {
     CUdevice cu;
     CUuuid uuid;
     char s[48];
+    if (!cuda_driver_loaded()) {
+        /* No libcuda: the NVML index CUDA_VISIBLE_DEVICES maps to `dev`. */
+        unsigned int n = 0;
+        if (nvmlDeviceGetCount_v2(&n) != NVML_SUCCESS) return -1;
+        for (unsigned int i = 0; i < n; i++) {
+            if (nocuda_nvml_to_cuda(i) == dev)
+                return nvmlDeviceGetHandleByIndex_v2(i, out) == NVML_SUCCESS ? 0 : -1;
+        }
+        return -1;
+    }
     if (cuDeviceGet(&cu, dev) != CUDA_SUCCESS || cuDeviceGetUuid(&uuid, cu) != CUDA_SUCCESS)
         return -1;
     format_cuda_uuid(&uuid, s);

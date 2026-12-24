@@ -19,7 +19,8 @@
 
 int pidfound;
 
-int cuda_driver_loaded(void) { return 1; }
+static int g_cuda_loaded = 1;
+int cuda_driver_loaded(void) { return g_cuda_loaded; }
 nvmlReturn_t nvmlInit_v2(void) { return NVML_SUCCESS; }
 CUresult cuInit(unsigned int flags) {
     (void)flags;
@@ -46,6 +47,17 @@ CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, int *acti
 int created_context_on(int dev) {
     (void)dev;
     return g_created_on;
+}
+
+static int g_index_asked;
+nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count) {
+    *count = 2;
+    return NVML_SUCCESS;
+}
+nvmlReturn_t nvmlDeviceGetHandleByIndex_v2(unsigned int index, nvmlDevice_t *device) {
+    g_index_asked = (int)index;
+    *device = (nvmlDevice_t)0x5678;
+    return NVML_SUCCESS;
 }
 
 static char g_uuid_asked[96];
@@ -129,6 +141,8 @@ static void reset(void) {
     g_pid_ns = "pid:[4026531836]";
     g_broker_on = g_broker_pid = g_broker_asks = 0;
     g_has_device = g_primary_active = g_created_on = 0;
+    g_cuda_loaded = 1;
+    g_index_asked = -1;
 }
 
 static void probe(int dev, int created) {
@@ -246,6 +260,17 @@ int main(void) {
     g_after[1] = 4242;
     probe(0, 1);
     check(g_host_pid == (int)self && pidfound == 1, "already listed in the initial PID namespace: our own PID");
+
+    /* Without libcuda, CUDA_VISIBLE_DEVICES names the GPU. */
+    reset();
+    g_cuda_loaded = 0;
+    setenv("CUDA_VISIBLE_DEVICES", "1,0", 1);
+    g_n_after = 1;
+    g_after[0] = 4242;
+    probe(0, 1);
+    unsetenv("CUDA_VISIBLE_DEVICES");
+    check(g_index_asked == 1 && g_uuid_asked[0] == 0 && g_host_pid == 4242,
+          "without libcuda NVML finds the GPU from CUDA_VISIBLE_DEVICES");
 
     reset();
     g_n_after = 2;
