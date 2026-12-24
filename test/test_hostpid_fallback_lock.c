@@ -254,14 +254,17 @@ static void *race_thread(void *arg) {
 static void test_two_threads(const char *path) {
     struct thread_race race = {.path = path};
     pthread_t threads[4];
+    int started[4];
     int i;
 
     for (i = 0; i < 4; i++) {
-        check(pthread_create(&threads[i], NULL, race_thread, &race) == 0,
-              "race thread starts");
+        started[i] = pthread_create(&threads[i], NULL, race_thread, &race) == 0;
+        check(started[i], "race thread starts");
     }
     for (i = 0; i < 4; i++) {
-        pthread_join(threads[i], NULL);
+        if (started[i]) {
+            pthread_join(threads[i], NULL);
+        }
     }
     check(!race.overlap, "one thread holds the lock at a time");
     check(race.release_failures == 0, "each holder releases its own lock");
