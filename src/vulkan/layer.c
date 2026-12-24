@@ -1,6 +1,7 @@
 #include "vulkan/layer.h"
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -294,12 +295,18 @@ hami_vkCreateDevice(VkPhysicalDevice physicalDevice,
 
     set_first_gipa(next_gipa);
     set_first_gdpa(next_gdpa);
-    /* Finds the host PID the SM limit needs. */
+    /* Finds the host PID the SM limit needs. Cancellation stays off until the
+     * device is registered and returned, so a cancel cannot lose the device. */
     int cuda_dev = hami_vk_physdev_index(physicalDevice);
+    int cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
     if (cuda_dev >= 0) hami_core_vk_create_device_begin(cuda_dev);
     VkResult r = next_create(physicalDevice, pCreateInfo, pAllocator, pDevice);
     if (cuda_dev >= 0) hami_core_vk_create_device_end(cuda_dev, r == VK_SUCCESS);
-    if (r != VK_SUCCESS) return r;
+    if (r != VK_SUCCESS) {
+        pthread_setcancelstate(cancel_state, NULL);
+        return r;
+    }
 
     hami_device_dispatch_t *d = hami_device_register(*pDevice, physicalDevice, next_gdpa);
     if (!d) {
@@ -307,6 +314,7 @@ hami_vkCreateDevice(VkPhysicalDevice physicalDevice,
             (PFN_vkDestroyDevice)next_gdpa(*pDevice, "vkDestroyDevice");
         if (destroy) destroy(*pDevice, pAllocator);
         *pDevice = VK_NULL_HANDLE;
+        pthread_setcancelstate(cancel_state, NULL);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     d->cuda_dev = cuda_dev;
@@ -347,6 +355,7 @@ hami_vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         break;
     }
+    pthread_setcancelstate(cancel_state, NULL);
     return VK_SUCCESS;
 }
 

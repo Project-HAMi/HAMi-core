@@ -148,6 +148,34 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL dummy_gdpa(VkDevice d, const cha
     return NULL;
 }
 
+/* Cancel state the next layer's vkCreateDevice and the device registration run with. */
+static int g_cancel_in_create = -1, g_cancel_in_register = -1;
+static int cancel_state_now(void) {
+    int state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
+    pthread_setcancelstate(state, NULL);
+    return state;
+}
+static int create_table;
+static fake_handle_t inst_create = {&create_table};
+static fake_handle_t dev_created = {&create_table};
+static VKAPI_ATTR VkResult VKAPI_CALL next_create_device(VkPhysicalDevice p, const VkDeviceCreateInfo *ci,
+                                                         const VkAllocationCallbacks *a, VkDevice *out) {
+    (void)p; (void)ci; (void)a;
+    g_cancel_in_create = cancel_state_now();
+    *out = (VkDevice)&dev_created;
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL next_gipa_device(VkInstance i, const char *name) {
+    (void)i;
+    return strcmp(name, "vkCreateDevice") == 0 ? (PFN_vkVoidFunction)next_create_device : NULL;
+}
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL register_gdpa(VkDevice d, const char *name) {
+    (void)d; (void)name;
+    g_cancel_in_register = cancel_state_now();
+    return NULL;
+}
+
 /* Which name the next layer answers for vkQueueSubmit2 on a device, or NULL. */
 static const char *g_dev_submit2_name;
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL submit2_gdpa(VkDevice d, const char *name) {
@@ -353,6 +381,19 @@ int main(void) {
     dev_chain.u.pLayerInfo = &dev_link;
     CHECK(create_dev(VK_NULL_HANDLE, &dev_ci, NULL, &dev_out) == VK_ERROR_INITIALIZATION_FAILED,
           "vkCreateDevice with null next_gipa fails cleanly");
+
+    CHECK(hami_instance_register((VkInstance)&inst_create, next_gipa_device) != NULL, "register an instance");
+    dev_link.pfnNextGetInstanceProcAddr = next_gipa_device;
+    dev_link.pfnNextGetDeviceProcAddr = register_gdpa;
+    dev_chain.u.pLayerInfo = &dev_link;
+    CHECK(create_dev((VkPhysicalDevice)&inst_create, &dev_ci, NULL, &dev_out) == VK_SUCCESS &&
+              dev_out == (VkDevice)&dev_created,
+          "vkCreateDevice returns the next layer's device");
+    CHECK(g_cancel_in_create == PTHREAD_CANCEL_DISABLE && g_cancel_in_register == PTHREAD_CANCEL_DISABLE,
+          "cancellation stays off from vkCreateDevice until the device is registered");
+    CHECK(cancel_state_now() == PTHREAD_CANCEL_ENABLE, "vkCreateDevice restores cancellation");
+    hami_device_unregister(dev_out);
+    hami_instance_unregister((VkInstance)&inst_create);
 
     PFN_vkDestroyDevice destroy_dev =
         (PFN_vkDestroyDevice)vkGetDeviceProcAddr(VK_NULL_HANDLE, "vkDestroyDevice");
