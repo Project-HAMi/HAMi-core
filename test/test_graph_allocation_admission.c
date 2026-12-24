@@ -32,6 +32,15 @@ static CUcontext current_context = (CUcontext)1, saved_context;
 static CUresult context_device_result;
 static CUdevice accounting_device;
 static int refusals;
+static int locality;
+
+/** Return the device a pool location names, as the driver reads it. */
+static int location_device(const CUmemLocation *loc) {
+#if CUDA_VERSION >= 13040
+    if (loc->type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN) return loc->localized.deviceId;
+#endif
+    return loc->id;
+}
 
 void *__real_calloc(size_t count, size_t size);
 
@@ -138,7 +147,8 @@ static CUresult native_allocate(CUdeviceptr *ptr, size_t size, CUstream stream) 
 static CUresult native_add(CUgraphNode *node, CUgraph graph, const CUgraphNode *deps,
                             size_t count, CUDA_MEM_ALLOC_NODE_PARAMS *params) {
     (void)graph; (void)deps; (void)count;
-    if (params->poolProps.location.id < 0 || params->poolProps.location.id >= device_count) {
+    int dev = location_device(&params->poolProps.location);
+    if (dev < 0 || dev >= device_count) {
         native_calls++; return CUDA_ERROR_INVALID_VALUE;
     }
     CUresult result = native_allocate(&params->dptr, params->bytesize, NULL);
@@ -153,8 +163,8 @@ static CUresult native_generic(CUgraphNode *node, CUgraph graph, const CUgraphNo
     (void)graph; (void)deps; (void)count;
     if (params == NULL) return CUDA_ERROR_INVALID_VALUE;
     if (params->type == CU_GRAPH_NODE_TYPE_MEM_ALLOC) {
-        if (params->alloc.poolProps.location.id < 0 ||
-            params->alloc.poolProps.location.id >= device_count) {
+        int dev = location_device(&params->alloc.poolProps.location);
+        if (dev < 0 || dev >= device_count) {
             native_calls++; return CUDA_ERROR_INVALID_VALUE;
         }
         CUresult result = native_allocate(&params->alloc.dptr, params->alloc.bytesize, NULL);
@@ -229,6 +239,14 @@ static CUresult allocate(int kind, size_t size, CUdeviceptr *ptr) {
     params.poolProps.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
     params.poolProps.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     params.poolProps.location.id = 0;
+#if CUDA_VERSION >= 13040
+    if (locality) {
+        /* Domain 1 makes the raw id 256, so reading id instead of deviceId fails. */
+        params.poolProps.location.type = CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN;
+        params.poolProps.location.localized.deviceId = 0;
+        params.poolProps.location.localized.localityDomainId = 1;
+    }
+#endif
     params.bytesize = size;
     CUresult result;
     if (kind >= 3) {
@@ -417,6 +435,13 @@ int main(void) {
     /* The explicit pool used during capture belongs to GPU 0. */
     mem_pool_commit_device(mem_pool_prepare_device(0), (CUmemoryPool)7);
     for (int kind = 0; kind < 6; kind++) check_admission(kind);
+#if CUDA_VERSION >= 13040
+    /* Locality-domain pools are GPU memory too; kinds 1 and 2 have no pool props. */
+    locality = 1;
+    for (int kind = 0; kind < 6; kind++)
+        if (kind != 1 && kind != 2) check_admission(kind);
+    locality = 0;
+#endif
     CUgraphNode node;
     REQUIRE(cuGraphAddNode(&node, (CUgraph)2, NULL, 0, NULL) == CUDA_ERROR_INVALID_VALUE);
     CUgraphNodeParams empty = {0}; empty.type = CU_GRAPH_NODE_TYPE_EMPTY;

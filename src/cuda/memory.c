@@ -1257,15 +1257,31 @@ CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
     return res;
 }
 
+/** Return 1 and the device when a graph pool location puts memory on a GPU. */
+static int graph_alloc_device(const CUmemLocation *loc, CUdevice *dev) {
+    if (loc->type == CU_MEM_LOCATION_TYPE_DEVICE) {
+        *dev = loc->id;
+        return 1;
+    }
+#if CUDA_VERSION >= 13040
+    /* Also GPU memory, but the device is in localized.deviceId, not id. */
+    if (loc->type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN) {
+        *dev = loc->localized.deviceId;
+        return 1;
+    }
+#endif
+    return 0;
+}
+
 /* cuGraphClone remains untracked. */
 /** Reserve graph bookkeeping and quota before recording an allocation node. */
 CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph,
         const CUgraphNode *dependencies, size_t numDependencies,
         CUDA_MEM_ALLOC_NODE_PARAMS *nodeParams) {
     LOG_DEBUG("cuGraphAddMemAllocNode");
+    CUdevice dev = 0;
     int charge = nodeParams != NULL &&
-        nodeParams->poolProps.location.type == CU_MEM_LOCATION_TYPE_DEVICE;
-    CUdevice dev = charge ? nodeParams->poolProps.location.id : 0;
+        graph_alloc_device(&nodeParams->poolProps.location, &dev);
     size_t size = charge ? nodeParams->bytesize : 0;
     graph_charge_entry *entry = NULL;
     if (charge) {
@@ -1294,8 +1310,9 @@ static CUresult graph_add_node(cuda_sym_t add, int edges, CUgraphNode *node, CUg
     CUgraph child = params != NULL && params->type == CU_GRAPH_NODE_TYPE_GRAPH &&
         params->graph.ownership == CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE ? params->graph.graph : NULL;
 #endif
+    CUdevice dev = 0;
     int charge = params != NULL && params->type == CU_GRAPH_NODE_TYPE_MEM_ALLOC &&
-        params->alloc.poolProps.location.type == CU_MEM_LOCATION_TYPE_DEVICE;
+        graph_alloc_device(&params->alloc.poolProps.location, &dev);
     int gated = charge;
 #if CUDA_VERSION >= 13000
     if (child != NULL) gated = 1;
@@ -1304,8 +1321,8 @@ static CUresult graph_add_node(cuda_sym_t add, int edges, CUgraphNode *node, CUg
     if (gated) module_graph_enter();
     if (charge) {
         cuuint64_t id = graph_capture_id_of(graph);
-        CUresult res = graph_alloc_begin(graph, params->alloc.poolProps.location.id,
-            params->alloc.bytesize, id, id != 0, &entry);
+        CUresult res = graph_alloc_begin(graph, dev, params->alloc.bytesize,
+            id, id != 0, &entry);
         if (res != CUDA_SUCCESS) {
             module_graph_leave();
             return res;
