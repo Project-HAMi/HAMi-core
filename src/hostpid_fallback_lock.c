@@ -23,10 +23,16 @@ static int active_lock_fd = -1;
 
 #ifdef HOSTPID_FALLBACK_LOCK_TESTING
 static hostpid_fallback_lock_test_hook before_flock_hook;
+static hostpid_fallback_lock_test_hook after_flock_hook;
 
 void hostpid_fallback_lock_set_before_flock_hook(
     hostpid_fallback_lock_test_hook hook) {
     before_flock_hook = hook;
+}
+
+void hostpid_fallback_lock_set_after_flock_hook(
+    hostpid_fallback_lock_test_hook hook) {
+    after_flock_hook = hook;
 }
 #endif
 
@@ -443,12 +449,19 @@ static int acquire_unlocked(const char *path, uid_t trusted_owner,
             return -1;
         }
         if (flock(fd, operation | LOCK_NB) == 0) {
+#ifdef HOSTPID_FALLBACK_LOCK_TESTING
+            if (after_flock_hook != NULL) {
+                after_flock_hook();
+            }
+#endif
             expired = deadline_expired(deadline);
             if (expired == 0) {
                 break;
             }
             int saved_errno = errno;
 
+            /* A child may share this descriptor: closing ours alone would not free it. */
+            flock(fd, LOCK_UN);
             discard_active_fd(fd);
             errno = saved_errno;
             return -1;

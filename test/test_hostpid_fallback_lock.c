@@ -902,6 +902,45 @@ static void test_release_with_inherited_descriptor(const char *path) {
           "inherited descriptor child reaped");
 }
 
+static pid_t timeout_keeper = -1;
+
+static void fork_keeper_then_pass_deadline(void) {
+    const struct timespec past_deadline = {.tv_sec = 0, .tv_nsec = 300 * 1000 * 1000};
+
+    timeout_keeper = fork();
+    if (timeout_keeper == 0) {
+        /* No after_fork call: like a child forked before the descriptor was
+         * recorded, this one keeps it. */
+        alarm(10);
+        sleep(9);
+        _exit(0);
+    }
+    nanosleep(&past_deadline, NULL);
+}
+
+static void test_timeout_after_flock_with_inherited_descriptor(const char *path) {
+    pid_t contender;
+    int result;
+
+    hostpid_fallback_lock_set_after_flock_hook(fork_keeper_then_pass_deadline);
+    result = hostpid_fallback_lock_acquire_at(path, getuid(), 100);
+    check(result != 0 && errno == ETIMEDOUT,
+          "an acquire that passes its deadline after flock times out");
+    hostpid_fallback_lock_set_after_flock_hook(NULL);
+    check(timeout_keeper > 0, "timeout keeper fork");
+    contender = fork();
+    check(contender >= 0, "timeout contender fork");
+    if (contender == 0) {
+        _exit(child_acquire(path, 2000));
+    }
+    check(wait_for_child(contender, 0) == 0,
+          "lock is free after a timed out acquire while a child holds the descriptor");
+    if (timeout_keeper > 0) {
+        check(kill(timeout_keeper, SIGKILL) == 0, "timeout keeper killed");
+        check(waitpid(timeout_keeper, NULL, 0) == timeout_keeper, "timeout keeper reaped");
+    }
+}
+
 static int child_shared(const char *path, int expected_errno) {
     struct timespec deadline;
     hostpid_fallback_lock_after_fork();
@@ -1052,6 +1091,7 @@ int main(int argc, char **argv) {
     test_fork_cleanup(path);
     test_holder_death_with_live_child(path);
     test_release_with_inherited_descriptor(path);
+    test_timeout_after_flock_with_inherited_descriptor(path);
     test_exec_cleanup(path, argv[0]);
     test_permission_change_while_waiting(path);
     test_path_replacement(path);

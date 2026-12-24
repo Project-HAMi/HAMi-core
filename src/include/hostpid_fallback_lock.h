@@ -14,6 +14,8 @@
 typedef void (*hostpid_fallback_lock_test_hook)(void);
 void hostpid_fallback_lock_set_before_flock_hook(
     hostpid_fallback_lock_test_hook hook);
+void hostpid_fallback_lock_set_after_flock_hook(
+    hostpid_fallback_lock_test_hook hook);
 int hostpid_fallback_lock_acquire_at(const char *path, uid_t trusted_owner,
                                      unsigned int timeout_ms);
 int hostpid_fallback_lock_acquire_at_until(
