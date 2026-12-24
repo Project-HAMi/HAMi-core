@@ -820,8 +820,15 @@ int allocate_raw(CUdeviceptr *dptr, size_t size) {
     return add_chunk(dptr, size);
 }
 
+static graph_charge_entry *graph_free_begin(CUdeviceptr ptr);
+static void graph_free_end(graph_charge_entry *entry, int released);
+
+/** Serialize a native free and its accounting with submissions using the same graph output. */
 int free_raw(CUdeviceptr dptr) {
-    return remove_chunk(device_overallocated, dptr);
+    graph_charge_entry *entry = graph_free_begin(dptr);
+    CUresult res = remove_chunk(device_overallocated, dptr);
+    graph_free_end(entry, res == CUDA_SUCCESS);
+    return res;
 }
 
 static void async_pool_limit_release(CUdevice dev, CUmemoryPool pool, size_t size);
@@ -861,13 +868,23 @@ int remove_chunk_async(
 int free_raw_async(CUdeviceptr dptr, CUstream hStream) {
     module_graph_enter();
     memory_op_enter();
+    graph_charge_entry *entry = graph_free_begin(dptr);
     pthread_mutex_lock(&mutex);
-    unsigned int tmp = remove_chunk_async(device_allocasync, dptr, hStream);
-    if (tmp == CUDA_SUCCESS) graph_ptr_freed_async(dptr, hStream);
+    CUresult res = remove_chunk_async(device_allocasync, dptr, hStream);
+    int released = res == CUDA_SUCCESS;
+    if (released) {
+        CUstreamCaptureStatus cap;
+        cuuint64_t id;
+        CUgraph graph;
+        graph_capture_info(hStream, &cap, &id, &graph);
+        released = cap == CU_STREAM_CAPTURE_STATUS_NONE;
+        if (!released) graph_mark_free(graph, dptr);
+    }
+    graph_free_end(entry, released);
     pthread_mutex_unlock(&mutex);
     memory_op_leave();
     module_graph_leave();
-    return tmp;
+    return res;
 }
 
 typedef struct graph_group {
@@ -889,7 +906,7 @@ struct graph_charge_entry {
     cuuint64_t capid;    /* stream capture it was recorded in, 0 for explicit nodes */
     int capturing;       /* that capture has not ended yet */
     int has_free;
-    int nexec;           /* live execs referencing the allocation */
+    int refs;            /* Executable graphs and external frees holding this entry. */
     int launched;        /* an exec of the graph was launched or uploaded */
     int launching;       /* admitted submissions not yet returned by the driver */
     int resident;
@@ -1458,26 +1475,51 @@ void graph_mark_free(CUgraph graph, CUdeviceptr ptr) {
     graph_unlock();
 }
 
-/** Update graph allocation lifetimes after an external pointer free. */
-void graph_ptr_freed(CUdeviceptr ptr) {
+/** Pin the allocation under graph_mutex and wait for its lifetime lock outside both global locks. */
+static graph_charge_entry *graph_free_begin(CUdeviceptr ptr) {
+    if (ptr == 0) return NULL;
     graph_lock();
-    for (graph_charge_entry *g = graph_charges, *n; g != NULL; g = n) {
-        n = g->next;
-        if (g->ptr != ptr) continue;
-        if (g->graph == NULL && g->nexec == 0 && g->launching == 0) {
-            graph_drop_entry(g);
-        } else {
-            g->launched = 0;
-            g->freed++;
-            graph_entry_update(g);
-            for (graph_exec_state *s = graph_states; s != NULL; s = s->next) {
-                for (graph_exec_link *l = s->entries; l != NULL; l = l->next) {
-                    if (l->entry == g) s->launched = 0;
-                }
+    graph_charge_entry *entry = graph_charges;
+    while (entry != NULL && entry->ptr != ptr) entry = entry->next;
+    if (entry != NULL) entry->refs++;
+    graph_unlock();
+    if (entry != NULL) pthread_mutex_lock(&entry->lifetime_mutex);
+    return entry;
+}
+
+/** Retire a detached allocation when no output, submission or free still needs it. */
+static void graph_entry_put(graph_charge_entry *entry) {
+    if (--entry->refs == 0 && entry->graph == NULL && !entry->launching && !entry->launched)
+        graph_drop_entry(entry);
+}
+
+/** Release the pinned output and older temporaries that shared its address in the same graph. */
+static void graph_free_end(graph_charge_entry *entry, int released) {
+    if (entry == NULL && !released) return;
+    graph_lock();
+    if (entry != NULL && released && !entry->capturing) {
+        entry->launched = 0;
+        entry->freed++;
+        graph_entry_update(entry);
+        if (entry->group->temporary[entry->dev] != 0) {
+            for (graph_charge_entry *g = entry->next; g != NULL; g = g->next) {
+                if (g->group != entry->group || g->ptr != entry->ptr || !g->has_free ||
+                    g->resident || g->freed) continue;
+                g->freed++;
+                graph_entry_update(g);
+            }
+        }
+        for (graph_exec_state *s = graph_states; s != NULL; s = s->next) {
+            for (graph_exec_link *l = s->entries; l != NULL; l = l->next) {
+                if (l->entry == entry) s->launched = 0;
             }
         }
     }
-    graph_refresh();
+    if (entry != NULL) {
+        pthread_mutex_unlock(&entry->lifetime_mutex);
+        graph_entry_put(entry);
+    }
+    if (released) graph_refresh();
     graph_rebalance(0);
     graph_unlock();
 }
@@ -1602,19 +1644,6 @@ cuuint64_t graph_capture_id_of(CUgraph graph) {
     return id;
 }
 
-/** Record a captured free node or release the pointer's ordinary graph charge. */
-void graph_ptr_freed_async(CUdeviceptr ptr, CUstream hStream) {
-    CUstreamCaptureStatus cap;
-    cuuint64_t id;
-    CUgraph graph;
-    graph_capture_info(hStream, &cap, &id, &graph);
-    if (cap != CU_STREAM_CAPTURE_STATUS_NONE) {
-        graph_mark_free(graph, ptr);
-    } else {
-        graph_ptr_freed(ptr);
-    }
-}
-
 /** Retain an allocation or external free in the executable's immutable snapshot. */
 static int graph_exec_link_entry(graph_exec_state *s, graph_charge_entry *e, int is_free) {
     graph_exec_link *l = calloc(1, sizeof(*l));
@@ -1625,7 +1654,7 @@ static int graph_exec_link_entry(graph_exec_state *s, graph_charge_entry *e, int
     l->free_done = 1;
     l->next = s->entries;
     s->entries = l;
-    e->nexec++;
+    e->refs++;
     return CUDA_SUCCESS;
 }
 
@@ -1764,7 +1793,7 @@ fail:
         while (s->entries != NULL) {
             graph_exec_link *l = s->entries;
             s->entries = l->next;
-            l->entry->nexec--;
+            graph_entry_put(l->entry);
             free(l);
         }
         graph_group_put(group);
@@ -1795,8 +1824,7 @@ static void graph_exec_maybe_free(graph_exec_state *s) {
             graph_charge_entry *e = l->entry;
             s->entries = l->next;
             free(l);
-            if (--e->nexec == 0 && e->graph == NULL && !e->launching &&
-                !e->launched) graph_drop_entry(e);
+            graph_entry_put(e);
         }
     }
     if (s->done != NULL) CUDA_OVERRIDE_CALL(cuda_library_entry, cuEventDestroy_v2, s->done);
@@ -2291,7 +2319,7 @@ void graph_capture_end(cuuint64_t capid, CUgraph graph) {
             g->launched = 0;
             g->freed++;
             graph_entry_update(g);
-            if (g->nexec == 0 && g->launching == 0) graph_drop_entry(g);
+            if (g->refs == 0 && g->launching == 0) graph_drop_entry(g);
         }
     }
     graph_refresh();
@@ -2307,7 +2335,7 @@ void graph_release(CUgraph graph) {
         if (g->graph != graph && g->group->owner != graph) continue;
         g->graph = NULL;
         /* Memory of a graph that never ran was never allocated. */
-        if (!g->launched && g->nexec == 0) graph_drop_entry(g);
+        if (!g->launched && g->refs == 0) graph_drop_entry(g);
     }
     for (graph_group *group = graph_groups; group != NULL; group = group->next) {
         if (group->owner == graph) {
@@ -2435,16 +2463,18 @@ static int mem_pool_lookup_device(CUmemoryPool pool, int *is_device, CUdevice *d
     return 0;
 }
 
-static void free_untracked_async_entry(allocated_list_entry *e,
-                                       CUstream hStream, int free_device_ptr) {
+static CUresult free_untracked_async_entry(allocated_list_entry *e,
+                                          CUstream hStream, int free_device_ptr) {
+    CUresult free_res = CUDA_SUCCESS;
     if (free_device_ptr) {
         uint64_t ptr_val = e->entry->address;
         if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemFreeAsync) == NULL) {
+            free_res = CUDA_ERROR_NOT_SUPPORTED;
             LOG_WARN("async alloc rollback: cuMemFreeAsync unavailable, ptr=%" PRIx64 " may remain live",
                      ptr_val);
         } else {
-            CUresult free_res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFreeAsync,
-                                                   e->entry->address, hStream);
+            free_res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFreeAsync,
+                                          e->entry->address, hStream);
             if (free_res != CUDA_SUCCESS) {
                 LOG_WARN("async alloc rollback: cuMemFreeAsync failed (res=%d) for ptr=%" PRIx64,
                          free_res, ptr_val);
@@ -2453,6 +2483,7 @@ static void free_untracked_async_entry(allocated_list_entry *e,
     }
     free(e->entry);
     free(e);
+    return free_res;
 }
 
 typedef struct async_pool_limit_entry {
@@ -2539,7 +2570,8 @@ void async_pool_limit_forget(CUmemoryPool pool) {
 }
 
 /* Track an allocated async chunk and account it against its (device, pool)'s
- * reserved high-water limit. Takes ownership of spare. Call with mutex held. */
+ * reserved high-water limit. Takes ownership of spare and the full quota
+ * reservation. Call with mutex held. */
 static int account_async_chunk(allocated_list_entry *e, size_t size,
                                CUmemoryPool pool, CUstream hStream,
                                async_pool_limit_entry *spare) {
@@ -2554,6 +2586,8 @@ static int account_async_chunk(allocated_list_entry *e, size_t size,
     graph_capture_info(hStream, &cap, &capid, &capgraph);
     if (cap != CU_STREAM_CAPTURE_STATUS_NONE) {
         free(spare);
+        /* Graph accounting makes its own reservation. */
+        release_device_memory(e->entry->dev, size);
         if (capgraph != NULL) {
             if (graph_record(capgraph, e->entry->dev, size, e->entry->address, capid) != 0) {
                 free_untracked_async_entry(e, hStream, 1);
@@ -2569,8 +2603,11 @@ static int account_async_chunk(allocated_list_entry *e, size_t size,
                              CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH, &poollimit);
     if (res != CUDA_SUCCESS) {
         LOG_ERROR("cuMemPoolGetAttribute failed res=%d", res);
+        CUdevice dev = e->entry->dev;
         free(spare);
-        free_untracked_async_entry(e, hStream, 1);
+        if (free_untracked_async_entry(e, hStream, 1) == CUDA_SUCCESS) {
+            release_device_memory(dev, size);
+        }
         return res;
     }
     async_pool_limit_entry *ps = async_pool_limit_acquire(e->entry->dev, pool, spare);
@@ -2578,13 +2615,16 @@ static int account_async_chunk(allocated_list_entry *e, size_t size,
         size_t delta = poollimit - ps->charged;
         size_t allocsize = delta < size ? delta : size;
         if (allocsize > 0) {
-            add_gpu_device_memory_usage(getpid(), e->entry->dev, allocsize, 2);
             ps->charged += allocsize;
             device_allocasync->limit += allocsize;
         }
         e->entry->length = allocsize;
     } else {
         e->entry->length = 0;
+    }
+    /* Pool reuse may require only part of the reservation. */
+    if (size > e->entry->length) {
+        release_device_memory(e->entry->dev, size - e->entry->length);
     }
     e->entry->pool = pool;
     ps->live_chunks++;
@@ -2692,15 +2732,17 @@ int add_chunk_async(CUdeviceptr *address, size_t size, CUstream hStream) {
     int capturing;
     res = allocate_captured(address, size, dev, NULL, hStream, 0, &capturing);
     if (capturing) return res;
-    if (oom_check(dev, size))
+    if (reserve_device_memory(dev, size) != CUDA_SUCCESS)
         return CUDA_ERROR_OUT_OF_MEMORY;
 
     allocated_list_entry *e;
     if (new_allocated_list_entry(&e, addr, size, dev) != 0) {
+        release_device_memory(dev, size);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     async_pool_limit_entry *spare = malloc(sizeof(*spare));
     if (spare == NULL) {
+        release_device_memory(dev, size);
         free_untracked_async_entry(e, hStream, 0);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
@@ -2709,6 +2751,7 @@ int add_chunk_async(CUdeviceptr *address, size_t size, CUstream hStream) {
         LOG_ERROR("cuMemAllocAsync failed res=%d", res);
         free(spare);
         free_untracked_async_entry(e, hStream, 0);
+        release_device_memory(dev, size);
         return res;
     }
     /* cuMemAllocAsync draws from the stream device's current pool. */
@@ -2719,7 +2762,9 @@ int add_chunk_async(CUdeviceptr *address, size_t size, CUstream hStream) {
     if (res != CUDA_SUCCESS) {
         LOG_ERROR("cuDeviceGetMemPool failed res=%d", res);
         free(spare);
-        free_untracked_async_entry(e, hStream, 1);
+        if (free_untracked_async_entry(e, hStream, 1) == CUDA_SUCCESS) {
+            release_device_memory(dev, size);
+        }
         return res;
     }
     CUdeviceptr allocated = e->entry->address;
@@ -2830,11 +2875,36 @@ static CUresult async_pool_device(CUmemoryPool pool, CUstream stream,
         }
 #endif
     }
-    *is_device = 1;
-    if (cuCtxGetDevice(dev) == CUDA_SUCCESS) {
+    /* An explicit pool can belong to neither the current nor the stream device.
+     * Query its location only outside capture, where pool attributes are legal. */
+#if CUDA_VERSION >= 13020
+    if (pool != NULL && CUDA_FIND_ENTRY(cuda_library_entry, cuMemPoolGetAttribute) != NULL) {
+        CUstreamCaptureStatus cap;
+        cuuint64_t id;
+        CUgraph graph;
+        CUresult res = graph_capture_info(stream, &cap, &id, &graph);
+        if (res != CUDA_SUCCESS) return res;
+        if (cap != CU_STREAM_CAPTURE_STATUS_NONE) return CUDA_ERROR_NOT_SUPPORTED;
+
+        CUmemLocationType type;
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolGetAttribute, pool,
+                                 CU_MEMPOOL_ATTR_LOCATION_TYPE, &type);
+        if (res != CUDA_SUCCESS) return res;
+        if (type == CU_MEM_LOCATION_TYPE_HOST || type == CU_MEM_LOCATION_TYPE_HOST_NUMA ||
+            type == CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT) {
+            *is_device = 0;
+            return CUDA_SUCCESS;
+        }
+        if (type != CU_MEM_LOCATION_TYPE_DEVICE) return CUDA_ERROR_NOT_SUPPORTED;
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolGetAttribute, pool,
+                                 CU_MEMPOOL_ATTR_LOCATION_ID, dev);
+        if (res != CUDA_SUCCESS) return res;
+        if (*dev < 0 || *dev >= CUDA_DEVICE_MAX_COUNT) return CUDA_ERROR_INVALID_DEVICE;
+        *is_device = 1;
         return CUDA_SUCCESS;
     }
-    return resolve_stream_device(stream, dev);
+#endif
+    return pool == NULL ? CUDA_ERROR_INVALID_VALUE : CUDA_ERROR_NOT_SUPPORTED;
 }
 
 /** Reserve captured allocation quota before native caller-pool allocation. */
@@ -2858,15 +2928,17 @@ int add_chunk_from_pool_async(CUdeviceptr *address, size_t size, CUmemoryPool po
     int capturing;
     res = allocate_captured(address, size, dev, pool, hStream, 1, &capturing);
     if (capturing) return res;
-    if (oom_check(dev, size))
+    if (reserve_device_memory(dev, size) != CUDA_SUCCESS)
         return CUDA_ERROR_OUT_OF_MEMORY;
 
     allocated_list_entry *e;
     if (new_allocated_list_entry(&e, addr, size, dev) != 0) {
+        release_device_memory(dev, size);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     async_pool_limit_entry *spare = malloc(sizeof(*spare));
     if (spare == NULL) {
+        release_device_memory(dev, size);
         free_untracked_async_entry(e, hStream, 0);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
@@ -2876,6 +2948,7 @@ int add_chunk_from_pool_async(CUdeviceptr *address, size_t size, CUmemoryPool po
         LOG_ERROR("cuMemAllocFromPoolAsync failed res=%d", res);
         free(spare);
         free_untracked_async_entry(e, hStream, 0);
+        release_device_memory(dev, size);
         return res;
     }
     CUdeviceptr allocated = e->entry->address;

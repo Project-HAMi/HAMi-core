@@ -18,6 +18,13 @@ int main(void) {
     g_log_level = 4; /* Evaluate debug log arguments, where the bug lived. */
     cuda_library_entry[OVERRIDE_cuDeviceGetCount].fn_ptr = driver_count;
 
+    /* No libcuda: cuDeviceGet must fail, not call a NULL entry. */
+    CUdevice dev = 7;
+    if (cuDeviceGet(&dev, 0) != CUDA_ERROR_NOT_INITIALIZED || dev != 7) {
+        fprintf(stderr, "cuDeviceGet without the driver entry did not fail cleanly\n");
+        return 1;
+    }
+
     /* With the original log statement, NULL causes a SIGSEGV here. */
     if (cuDeviceGetCount(NULL) != CUDA_ERROR_NOT_INITIALIZED) {
         fprintf(stderr, "failed count query did not return the driver error\n");

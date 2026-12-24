@@ -467,7 +467,9 @@ static void run_fd_cases(VkDevice dev, hami_device_dispatch_t *d,
 }
 
 int main(void) {
-    VkDevice dev = (VkDevice)0x1;
+    /* A dispatchable handle points at its dispatch key, read on registration. */
+    static void *dev_obj[1] = {(void *)0x1};
+    VkDevice dev = (VkDevice)dev_obj;
     hami_device_dispatch_t *d = hami_device_register(dev, (VkPhysicalDevice)0x2, NULL);
     d->AllocateMemory = fake_alloc;
     d->FreeMemory = fake_free;
@@ -523,7 +525,8 @@ int main(void) {
     /* A device group spanning GPU 0 and GPU 1: every allocation is charged
      * on both GPUs, whatever its device mask or memory type, and both are
      * rolled back if one does not fit. */
-    VkDevice gdev = (VkDevice)0x3;
+    static void *gdev_obj[1] = {(void *)0x3};
+    VkDevice gdev = (VkDevice)gdev_obj;
     hami_device_dispatch_t *gd = hami_device_register(gdev, (VkPhysicalDevice)0x2, NULL);
     gd->AllocateMemory = fake_alloc;
     gd->FreeMemory = fake_free;

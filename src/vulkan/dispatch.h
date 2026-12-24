@@ -29,6 +29,7 @@ typedef struct hami_instance_dispatch {
 
 typedef struct hami_device_dispatch {
     VkDevice handle;
+    void *key;
     VkPhysicalDevice physical;
     /* The physical devices the logical device spans: just `physical`, or the
      * members of VkDeviceGroupDeviceCreateInfo. Allocations are charged on
@@ -43,6 +44,10 @@ typedef struct hami_device_dispatch {
     PFN_vkAllocateMemory AllocateMemory;
     PFN_vkFreeMemory FreeMemory;
     PFN_vkGetMemoryFdKHR GetMemoryFdKHR;  /* NULL unless VK_KHR_external_memory_fd is enabled */
+    PFN_vkQueueSubmit QueueSubmit;
+    PFN_vkQueueSubmit2 QueueSubmit2;      /* NULL unless Vulkan 1.3 or VK_KHR_synchronization2 */
+    /* CUDA ordinal of `physical`, -1 when untracked, HAMI_VK_TRANSIENT until resolved. */
+    int cuda_dev;
     struct hami_device_dispatch *next;
 } hami_device_dispatch_t;
 
@@ -66,6 +71,13 @@ int hami_instance_snapshot_for(VkPhysicalDevice phys, hami_instance_dispatch_t *
 int hami_device_snapshot(VkDevice dev, hami_device_dispatch_t *out);
 hami_device_dispatch_t *hami_device_register(VkDevice dev, VkPhysicalDevice phys, PFN_vkGetDeviceProcAddr gdpa);
 void hami_device_unregister(VkDevice dev);
+
+/* Copies the dispatch of the device owning `queue` into *out. Returns 0 when found, -1 otherwise. */
+int hami_device_snapshot_for_queue(VkQueue queue, hami_device_dispatch_t *out);
+
+
+/* Replaces a HAMI_VK_TRANSIENT cuda_dev. Returns 1 only to the call that replaced it. */
+int hami_device_resolve_cuda_dev(VkDevice dev, int cuda_dev);
 
 #ifdef HAMI_VK_DISPATCH_TESTING
 /* Test hook compiled only into unit tests. */

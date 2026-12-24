@@ -31,11 +31,45 @@ static volatile int64_t g_total_cuda_cores[CUDA_DEVICE_MAX_COUNT] = {0};
 extern int pidfound;
 int cuda_to_nvml_map_array[CUDA_DEVICE_MAX_COUNT];
 
-/* The limits are fixed at startup. The watcher refreshes the switch. */
+/* Limit CUDA launches are charged against, 0 until the device has token capacity. */
 static int cached_sm_limit[CUDA_DEVICE_MAX_COUNT] = {0};
+/* Limit from the shared region; the Vulkan delay needs no token capacity. */
+static int g_sm_limit[CUDA_DEVICE_MAX_COUNT];
+/* The watcher refreshes the switch. */
 static _Atomic int cached_util_switch;
 /* Chosen at init, before the watcher thread starts. */
 static struct timespec watcher_interval;
+/* Set once started or found unnecessary, by the CUDA path or the Vulkan layer. */
+static int watcher_started = 0;
+
+/* No watcher runs after a failed start; let a later caller try again. */
+static void watcher_start_failed(void) {
+  __atomic_store_n(&watcher_started, 0, __ATOMIC_RELEASE);
+}
+
+/* Per-device wait before vkQueueSubmit, set by the watcher from pod SM utilization.
+ * 1 s holds a 10% limit for submits of up to about 110 ms. */
+#define VK_SUBMIT_DELAY_MAX_US 1000000
+static volatile uint32_t g_vk_submit_delay_us[CUDA_DEVICE_MAX_COUNT] = {0};
+static volatile int g_vk_active[CUDA_DEVICE_MAX_COUNT] = {0};
+
+/* Asked to find the host PID again while it is unknown (the Vulkan layer). */
+static void (*g_hostpid_retry)(void);
+
+void watcher_set_hostpid_retry(void (*retry)(void)) {
+  __atomic_store_n(&g_hostpid_retry, retry, __ATOMIC_RELEASE);
+}
+
+/* At most once a second: a retry may ask the broker, which can take 500 ms. */
+static void retry_host_pid(void) {
+  static struct timespec last;
+  struct timespec now;
+  void (*retry)(void) = __atomic_load_n(&g_hostpid_retry, __ATOMIC_ACQUIRE);
+  if (!retry || clock_gettime(CLOCK_MONOTONIC, &now) != 0) return;
+  if (last.tv_sec != 0 && now.tv_sec - last.tv_sec < 1) return;
+  last = now;
+  retry();
+}
 
 void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
   CUdevice device_id;
@@ -54,7 +88,8 @@ void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
                             : grids * blocks;
 
   /* Fast exit using cached values — no shared memory access needed */
-  if (cached_sm_limit[device_id] >= 100 || cached_sm_limit[device_id] == 0) {
+  int limit = __atomic_load_n(&cached_sm_limit[device_id], __ATOMIC_ACQUIRE);
+  if (limit >= 100 || limit == 0) {
       return;
   }
 
@@ -86,6 +121,30 @@ CHECK:
       }
       after_cuda_cores = before_cuda_cores - kernel_size;
   } while (!CAS(&g_cur_cuda_cores[device_id], before_cuda_cores, after_cuda_cores));
+}
+
+/* One step toward the limit per watcher tick, larger when far from it. */
+static uint32_t vk_delay_step(int up_limit, int user_current, uint32_t cur) {
+  int diff = abs(up_limit - user_current) < 5 ? 5 : abs(up_limit - user_current);
+  /* Gain scales with the delay and stays low: NVML averages 1 s, the watcher ticks every 120 ms. */
+  int64_t step = ((int64_t)cur + 5000) * diff / 512;
+  int64_t next = user_current > up_limit ? (int64_t)cur + step : (int64_t)cur - step;
+  if (next < 0) next = 0;
+  if (next > VK_SUBMIT_DELAY_MAX_US) next = VK_SUBMIT_DELAY_MAX_US;
+  return (uint32_t)next;
+}
+
+uint32_t vk_submit_delay_us(int device_id) {
+  if (device_id < 0 || device_id >= CUDA_DEVICE_MAX_COUNT) return 0;
+  int limit = __atomic_load_n(&g_sm_limit[device_id], __ATOMIC_RELAXED);
+  if (limit <= 0 || limit >= 100) return 0;
+  if (!__atomic_load_n(&g_vk_active[device_id], __ATOMIC_RELAXED))
+    __atomic_store_n(&g_vk_active[device_id], 1, __ATOMIC_RELAXED);
+  /* Publish activity to vGPUmonitor as rate_limiter does. */
+  int rk = get_recent_kernel();
+  if (rk >= 0 && rk != 2) cas_recent_kernel(rk, 2);
+  if (!atomic_load_explicit(&cached_util_switch, memory_order_relaxed)) return 0;
+  return __atomic_load_n(&g_vk_submit_delay_us[device_id], __ATOMIC_RELAXED);
 }
 
 static void change_token(int64_t delta, int device_id) {
@@ -208,25 +267,75 @@ static nvmlReturn_t get_process_utilization_samples(
   return NVML_SUCCESS;
 }
 
+/* Sized once, so after that only the watcher changes a device's token capacity. */
+static int g_sized[CUDA_DEVICE_MAX_COUNT];
+static pthread_mutex_t g_size_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Token capacity of one device; 0 while CUDA cannot answer for it. */
+static int size_device(unsigned int dev) {
+    CUdevice cu_dev;
+    int sm_num = 0, max_threads = 0, sized, cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    pthread_mutex_lock(&g_size_lock);
+    if (!g_sized[dev] && cuDeviceGet(&cu_dev, (int)dev) == CUDA_SUCCESS &&
+        cuDeviceGetAttribute(&sm_num, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, cu_dev) == CUDA_SUCCESS &&
+        cuDeviceGetAttribute(&max_threads, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR, cu_dev) ==
+            CUDA_SUCCESS) {
+        g_sm_num[dev] = sm_num;
+        g_max_thread_per_sm[dev] = max_threads;
+        g_total_cuda_cores[dev] = (int64_t)max_threads * sm_num * FACTOR;
+        LOG_INFO("setspec: device %u sm_num=%d max_threads_per_sm=%d total_cores=%ld FACTOR=%d",
+                 dev, sm_num, max_threads, g_total_cuda_cores[dev], FACTOR);
+        __atomic_store_n(&g_sized[dev], g_total_cuda_cores[dev] > 0, __ATOMIC_RELEASE);
+    }
+    sized = g_sized[dev];
+    pthread_mutex_unlock(&g_size_lock);
+    pthread_setcancelstate(cancel_state, NULL);
+    return sized;
+}
+
 int setspec() {
     unsigned int device_count;
 
     CHECK_NVML_API(nvmlInit());
     CHECK_NVML_API(nvmlDeviceGetCount(&device_count));
 
+    /* One device CUDA cannot size leaves the others sized. */
     for (unsigned int dev = 0; dev < device_count && dev < CUDA_DEVICE_MAX_COUNT; dev++) {
-        CUdevice cu_dev;
-        CHECK_CU_RESULT(cuDeviceGet(&cu_dev, dev));
-        CHECK_CU_RESULT(cuDeviceGetAttribute(&g_sm_num[dev],
-            CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, cu_dev));
-        CHECK_CU_RESULT(cuDeviceGetAttribute(&g_max_thread_per_sm[dev],
-            CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR, cu_dev));
-        g_total_cuda_cores[dev] =
-            (int64_t)g_max_thread_per_sm[dev] * g_sm_num[dev] * FACTOR;
-        LOG_INFO("setspec: device %d sm_num=%d max_threads_per_sm=%d total_cores=%ld FACTOR=%d",
-                 dev, g_sm_num[dev], g_max_thread_per_sm[dev], g_total_cuda_cores[dev], FACTOR);
+        if (!size_device(dev)) LOG_WARN("setspec: device %u not sized", dev);
     }
     return 0;
+}
+
+/* Whether the watcher limits `dev` this tick; a device without capacity is sized first. */
+static int device_limited(unsigned int dev) {
+    int limit = g_sm_limit[dev];
+    if (limit <= 0 || limit >= 100) return 0;
+    if (cached_sm_limit[dev] == 0 && size_device(dev)) {
+        __atomic_store_n(&cached_sm_limit[dev], limit, __ATOMIC_RELEASE);  /* launch threads read it unlocked */
+    }
+    return 1;
+}
+
+/* One tick for a limited device: CUDA tokens once it has capacity, the Vulkan delay always. */
+static void limit_device(unsigned int dev, int util, int64_t *share) {
+    int limit = g_sm_limit[dev];
+    int sized = cached_sm_limit[dev] != 0;
+
+    if (sized && *share == g_total_cuda_cores[dev] && g_cur_cuda_cores[dev] < 0) {
+        g_total_cuda_cores[dev] *= 2;
+        *share = g_total_cuda_cores[dev];
+    }
+    if (util < 0 || util > 100) return;
+    if (sized) {
+        *share = delta(limit, util, *share, dev);
+        change_token(*share, dev);
+    }
+    if (__atomic_load_n(&g_vk_active[dev], __ATOMIC_RELAXED)) {
+        uint32_t d = vk_delay_step(limit, util, __atomic_load_n(&g_vk_submit_delay_us[dev], __ATOMIC_RELAXED));
+        __atomic_store_n(&g_vk_submit_delay_us[dev], d, __ATOMIC_RELAXED);
+        LOG_INFO("device %u: vulkan submit delay %u us", dev, d);
+    }
 }
 
 int get_used_gpu_utilization(int *userutil,int *sysprocnum) {
@@ -321,6 +430,7 @@ void* utilization_watcher() {
     if (nvmlDeviceGetCount(&device_count) != NVML_SUCCESS) {
         cached_util_switch = 0;
         LOG_WARN("Cannot query devices in utilization watcher, disabling throttling");
+        watcher_start_failed();
         return NULL;
     }
 
@@ -332,6 +442,8 @@ void* utilization_watcher() {
         nanosleep(&watcher_interval, NULL);
         if (pidfound==0) {
           update_host_pid();
+          if (pidfound == 0)
+            retry_host_pid();
           if (pidfound==0)
             continue;
         }
@@ -342,31 +454,43 @@ void* utilization_watcher() {
 
         // Calculate independently for each device
         for (unsigned int dev = 0; dev < device_count && dev < CUDA_DEVICE_MAX_COUNT; dev++) {
-            if (cached_sm_limit[dev] <= 0 || cached_sm_limit[dev] >= 100) {
+            if (!device_limited(dev)) {
                 continue;
             }
-
-            if ((share[dev] == g_total_cuda_cores[dev]) && (g_cur_cuda_cores[dev] < 0)) {
-              g_total_cuda_cores[dev] *= 2;
-              share[dev] = g_total_cuda_cores[dev];
-            }
-
-            if ((userutil[dev] <= 100) && (userutil[dev] >= 0)) {
-              share[dev] = delta(cached_sm_limit[dev], userutil[dev], share[dev], dev);
-              change_token(share[dev], dev);
-            }
+            limit_device(dev, userutil[dev], &share[dev]);
 
             LOG_INFO("device %d: userutil=%d currentcores=%ld total=%ld limit=%d share=%ld\n",
                      dev, userutil[dev], g_cur_cuda_cores[dev], g_total_cuda_cores[dev],
-                     cached_sm_limit[dev], share[dev]);
+                     g_sm_limit[dev], share[dev]);
         }
     }
 }
 
+/* A forked child has no watcher thread; let it start its own. */
+static void watcher_after_fork_child(void) {
+    __atomic_store_n(&watcher_started, 0, __ATOMIC_RELAXED);
+    pthread_mutex_init(&g_size_lock, NULL);
+    for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
+        __atomic_store_n(&g_vk_submit_delay_us[dev], 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_vk_active[dev], 0, __ATOMIC_RELAXED);
+    }
+}
+
+static void watcher_register_atfork(void) {
+    pthread_atfork(NULL, NULL, watcher_after_fork_child);
+}
+
 void init_utilization_watcher() {
     unsigned int device_count;
+    static pthread_once_t atfork_once = PTHREAD_ONCE_INIT;
+    pthread_once(&atfork_once, watcher_register_atfork);
+    if (__atomic_load_n(&watcher_started, __ATOMIC_ACQUIRE) ||
+        __atomic_exchange_n(&watcher_started, 1, __ATOMIC_ACQ_REL)) {
+        return;
+    }
     if (nvmlDeviceGetCount(&device_count) != NVML_SUCCESS) {
         LOG_WARN("nvmlDeviceGetCount failed");
+        watcher_start_failed();
         return;
     }
 
@@ -375,21 +499,21 @@ void init_utilization_watcher() {
     // Initialize cached_sm_limit for each device
     int has_limit = 0;
     for (unsigned int dev = 0; dev < device_count && dev < CUDA_DEVICE_MAX_COUNT; dev++) {
-        cached_sm_limit[dev] = get_current_device_sm_limit(dev);
-        /* A device that setspec could not size cannot repay a token debit. */
-        if (cached_sm_limit[dev] > 0 && cached_sm_limit[dev] < 100 && g_total_cuda_cores[dev] == 0) {
-            LOG_WARN("device %u: no token capacity, disabling throttling", dev);
-            cached_sm_limit[dev] = 0;
-        }
-        LOG_INFO("device %d: core utilization limit = %d", dev, cached_sm_limit[dev]);
-        if (cached_sm_limit[dev] > 0 && cached_sm_limit[dev] <= 100) {
+        int limit = get_current_device_sm_limit(dev);
+        /* A device that setspec could not size cannot repay a token debit yet. */
+        int unsized = limit > 0 && limit < 100 && !__atomic_load_n(&g_sized[dev], __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_sm_limit[dev], limit, __ATOMIC_RELAXED);
+        __atomic_store_n(&cached_sm_limit[dev], unsized ? 0 : limit, __ATOMIC_RELEASE);
+        if (unsized) LOG_WARN("device %u: no token capacity yet, the watcher retries", dev);
+        LOG_INFO("device %d: core utilization limit = %d", dev, limit);
+        if (limit > 0 && limit <= 100) {
             has_limit = 1;
         }
     }
 
     pthread_t tid;
     if (has_limit) {
-        choose_watcher_interval(cached_sm_limit,
+        choose_watcher_interval(g_sm_limit,
                                 device_count < CUDA_DEVICE_MAX_COUNT ? device_count : CUDA_DEVICE_MAX_COUNT,
                                 &watcher_interval);
         LOG_INFO("utilization watcher polls every %d ms",
@@ -401,6 +525,9 @@ void init_utilization_watcher() {
         if (err != 0) {
             cached_util_switch = 0;
             LOG_WARN("Cannot start utilization watcher (%d), disabling throttling", err);
+            watcher_start_failed();
+        } else {
+            pthread_detach(tid);  /* a watcher that exits is not joined */
         }
     }
 }

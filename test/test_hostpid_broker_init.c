@@ -90,8 +90,10 @@ int lock_postinit(void) {
     return cache_lock_result;
 }
 
+static int probe_sets_pidfound;
 nvmlReturn_t set_task_pid(void) {
     record("probe");
+    if (probe_sets_pidfound) pidfound = 1;  // the Vulkan probe ran meanwhile
     check(cache_locked, "NVML discovery holds the cache lock");
     if (getenv("LIBVGPU_HOSTPID_BROKER") != NULL &&
         strcmp(getenv("LIBVGPU_HOSTPID_BROKER"), "1") == 0) {
@@ -164,6 +166,7 @@ static void reset(const char *gate) {
     node_locked = 0;
     cache_locked = 0;
     pidfound = -1;
+    probe_sets_pidfound = 0;
     env_utilization_switch = -1;
     post_cuinit_flag = PTHREAD_ONCE_INIT;
     hostpid_flag = PTHREAD_ONCE_INIT;
@@ -255,6 +258,25 @@ int main(void) {
     probe_result = NVML_ERROR_UNKNOWN;
     ensure_hostpid();
     expect(legacy, 0);
+
+    // A failed probe keeps a host PID the Vulkan layer found meanwhile.
+    reset(NULL);
+    probe_result = NVML_ERROR_UNKNOWN;
+    probe_sets_pidfound = 1;
+    ensure_hostpid();
+    expect(legacy, 1);
+
+    // The Vulkan layer found the host PID first: no NVML probe.
+    reset(NULL);
+    pidfound = 1;
+    ensure_hostpid();
+    expect("allocator map utilization watcher ", 1);
+
+    // Nor the broker: its PID would size the context from usage that includes Vulkan memory.
+    reset("1");
+    pidfound = 1;
+    ensure_hostpid();
+    expect("allocator map utilization watcher ", 1);
 
     reset("1");
     ensure_hostpid();

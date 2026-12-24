@@ -628,8 +628,23 @@ static const struct cuda_procedure *lookup_procedure(const char *name) {
     return procedure_slot(name, strlen(name));
 }
 
+CUresult _cuGetProcAddress(const char *, void **, int, cuuint64_t);
+CUresult _cuGetProcAddress_v2(const char *, void **, int, cuuint64_t, CUdriverProcAddressQueryResult *);
+
 static int resolve_indexed_procedure(const char *symbol, void **pfn, int version, cuuint64_t flags,
                                      CUdriverProcAddressQueryResult *status, int v2, CUresult *result) {
+    /* A self-lookup requests the four-argument ABI before CUDA 12 and the
+     * five-argument ABI from CUDA 12, regardless of which resolver was called. */
+    if (strcmp(symbol, "cuGetProcAddress") == 0) {
+        *result = v2
+            ? CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress_v2, symbol, pfn, version, flags, status)
+            : CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress, symbol, pfn, version, flags);
+        if (*result == CUDA_SUCCESS && *pfn != NULL &&
+            (!v2 || status == NULL || *status == CU_GET_PROC_ADDRESS_SUCCESS)) {
+            *pfn = version < 12000 ? (void *)_cuGetProcAddress : (void *)_cuGetProcAddress_v2;
+        }
+        return 1;
+    }
     const struct cuda_procedure *procedure = lookup_procedure(symbol);
     uint64_t candidates = procedure->streams | procedure->per_thread_streams;
     for (; candidates; candidates &= candidates - 1) {
@@ -713,13 +728,6 @@ CUresult cuGetProcAddress ( const char* symbol, void** pfn, int  cudaVersion, cu
     CUresult result;
     if (resolve_graph_proc(symbol, pfn, cudaVersion, flags, NULL, 0, &result)) return result;
     if (resolve_indexed_procedure(symbol, pfn, cudaVersion, flags, NULL, 0, &result)) return result;
-    if (strcmp(symbol,"cuGetProcAddress")==0) {
-        CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuGetProcAddress,symbol,pfn,cudaVersion,flags); 
-        if (res==CUDA_SUCCESS) {
-            *pfn=_cuGetProcAddress;
-        }
-        return res;
-    }
     if (*pfn==NULL){
         CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuGetProcAddress,symbol,pfn,cudaVersion,flags);
         return res;
@@ -729,24 +737,24 @@ CUresult cuGetProcAddress ( const char* symbol, void** pfn, int  cudaVersion, cu
     }
 }
 
+/* A successful driver query can still report an unavailable symbol via a
+ * NULL pointer. Only substitute the hook when the driver found an entry. */
+static CUresult finish_lookup_v2(const char *symbol, void **pfn, int version, cuuint64_t flags,
+                                 CUdriverProcAddressQueryResult *status) {
+    void *hook = *pfn;
+    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress_v2, symbol, pfn, version, flags, status);
+    if (hook && res == CUDA_SUCCESS && *pfn && (!status || *status == CU_GET_PROC_ADDRESS_SUCCESS))
+        *pfn = hook;
+    return res;
+}
+
 /** Preserve native graph status during indirect versioned lookups. */
 CUresult _cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, cuuint64_t flags, CUdriverProcAddressQueryResult *symbolStatus){
     LOG_INFO("into _cuGetProcAddress_v2 symbol=%s:%d",symbol,cudaVersion);
     CUresult result;
     if (resolve_graph_proc(symbol, pfn, cudaVersion, flags, symbolStatus, 1, &result)) return result;
     if (resolve_indexed_procedure(symbol, pfn, cudaVersion, flags, symbolStatus, 1, &result)) return result;
-    if (*pfn==NULL){
-        CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuGetProcAddress_v2,symbol,pfn,cudaVersion,flags,symbolStatus);
-        return res;
-    }else{
-        LOG_DEBUG("found symbol %s",symbol);
-        /* The caller reads *symbolStatus after a successful return, so hand it
-         * to the driver with a throwaway pfn rather than leaving it untouched.
-         * Same shape as cuGetProcAddress_v2 below. */
-        void *optr;
-        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress_v2, symbol,
-                                  &optr, cudaVersion, flags, symbolStatus);
-    }
+    return finish_lookup_v2(symbol, pfn, cudaVersion, flags, symbolStatus);
 }
 
 /** Preserve native graph status during versioned lookups. */
@@ -757,17 +765,11 @@ CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, cu
     if (resolve_indexed_procedure(symbol, pfn, cudaVersion, flags, symbolStatus, 1, &result)) return result;
     if (strcmp(symbol,"cuGetProcAddress_v2")==0) {
         CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuGetProcAddress_v2,symbol,pfn,cudaVersion,flags,symbolStatus); 
-        if (res==CUDA_SUCCESS) {
+        if (res == CUDA_SUCCESS && *pfn != NULL &&
+            (symbolStatus == NULL || *symbolStatus == CU_GET_PROC_ADDRESS_SUCCESS)) {
             *pfn=_cuGetProcAddress_v2;
         }
         return res;
     }
-    if (*pfn==NULL){
-        CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuGetProcAddress_v2,symbol,pfn,cudaVersion,flags,symbolStatus);
-        return res;
-    }else{
-        LOG_DEBUG("found symbol %s",symbol);
-        void *optr;
-        return CUDA_OVERRIDE_CALL(cuda_library_entry,cuGetProcAddress_v2,symbol,&optr,cudaVersion,flags,symbolStatus);
-    } 
+    return finish_lookup_v2(symbol, pfn, cudaVersion, flags, symbolStatus);
 }

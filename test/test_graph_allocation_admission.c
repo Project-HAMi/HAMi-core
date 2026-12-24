@@ -414,6 +414,8 @@ int main(void) {
     cuda_library_entry[OVERRIDE_cuMemAllocAsync].fn_ptr = native_allocate;
     cuda_library_entry[OVERRIDE_cuMemAllocFromPoolAsync].fn_ptr = native_pool_allocate;
     cuda_library_entry[OVERRIDE_cuMemFreeAsync].fn_ptr = native_free;
+    /* The explicit pool used during capture belongs to GPU 0. */
+    mem_pool_commit_device(mem_pool_prepare_device(0), (CUmemoryPool)7);
     for (int kind = 0; kind < 6; kind++) check_admission(kind);
     CUgraphNode node;
     REQUIRE(cuGraphAddNode(&node, (CUgraph)2, NULL, 0, NULL) == CUDA_ERROR_INVALID_VALUE);
@@ -443,6 +445,7 @@ int main(void) {
     end_result = CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
     REQUIRE(cuStreamEndCapture((CUstream)3, &graph) == end_result);
     REQUIRE(used == 256 * MIB);
+    mem_pool_forget((CUmemoryPool)7);
     check_async_stream_device();
     puts("PASS: graph allocation admission, rollback, and concurrent reservation");
     return 0;

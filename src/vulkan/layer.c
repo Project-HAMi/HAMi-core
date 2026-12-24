@@ -1,12 +1,15 @@
 #include "vulkan/layer.h"
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
 #include "vulkan/dispatch.h"
+#include "vulkan/physdev_index.h"
+#include "include/hami_core_export.h"
 
 /* Debug trace gated by HAMI_VK_TRACE=1.
  * Used to localize where the dispatch chain breaks; safe to leave in
@@ -292,8 +295,18 @@ hami_vkCreateDevice(VkPhysicalDevice physicalDevice,
 
     set_first_gipa(next_gipa);
     set_first_gdpa(next_gdpa);
+    /* Finds the host PID the SM limit needs. Cancellation stays off until the
+     * device is registered and returned, so a cancel cannot lose the device. */
+    int cuda_dev = hami_vk_physdev_index(physicalDevice);
+    int cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    if (cuda_dev >= 0) hami_core_vk_create_device_begin(cuda_dev);
     VkResult r = next_create(physicalDevice, pCreateInfo, pAllocator, pDevice);
-    if (r != VK_SUCCESS) return r;
+    if (cuda_dev >= 0) hami_core_vk_create_device_end(cuda_dev, r == VK_SUCCESS);
+    if (r != VK_SUCCESS) {
+        pthread_setcancelstate(cancel_state, NULL);
+        return r;
+    }
 
     hami_device_dispatch_t *d = hami_device_register(*pDevice, physicalDevice, next_gdpa);
     if (!d) {
@@ -301,8 +314,10 @@ hami_vkCreateDevice(VkPhysicalDevice physicalDevice,
             (PFN_vkDestroyDevice)next_gdpa(*pDevice, "vkDestroyDevice");
         if (destroy) destroy(*pDevice, pAllocator);
         *pDevice = VK_NULL_HANDLE;
+        pthread_setcancelstate(cancel_state, NULL);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
+    d->cuda_dev = cuda_dev;
     /* Only memory types backed by a device-local heap count toward the pod
      * limit, the same as cuMemAlloc; a host-memory type is system RAM. The
      * device is not handed to the application yet, so no allocation can
@@ -340,6 +355,7 @@ hami_vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         break;
     }
+    pthread_setcancelstate(cancel_state, NULL);
     return VK_SUCCESS;
 }
 
@@ -372,6 +388,11 @@ VKAPI_ATTR void VKAPI_CALL hami_vkFreeMemory(
     VkDevice, VkDeviceMemory, const VkAllocationCallbacks*);
 VKAPI_ATTR VkResult VKAPI_CALL hami_vkGetMemoryFdKHR(
     VkDevice, const VkMemoryGetFdInfoKHR*, int*);
+/* Implemented in hooks_submit.c. */
+VKAPI_ATTR VkResult VKAPI_CALL hami_vkQueueSubmit(
+    VkQueue, uint32_t, const VkSubmitInfo*, VkFence);
+VKAPI_ATTR VkResult VKAPI_CALL hami_vkQueueSubmit2(
+    VkQueue, uint32_t, const VkSubmitInfo2*, VkFence);
 
 /* Vulkan layer name advertised in /etc/vulkan/implicit_layer.d/hami.json. */
 #define HAMI_LAYER_NAME "VK_LAYER_HAMI_vgpu"
@@ -483,6 +504,8 @@ hami_vkEnumerateDeviceLayerProperties(VkPhysicalDevice physicalDevice,
     }                                                                              \
 } while (0)
 
+static PFN_vkVoidFunction next_instance_proc(VkInstance instance, const char *pName);
+
 PFN_vkVoidFunction VKAPI_CALL
 hami_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
     if (!pName) {
@@ -503,6 +526,11 @@ hami_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
      * limit or leave a reservation unreleased. */
     HAMI_HOOK(AllocateMemory);
     HAMI_HOOK(FreeMemory);
+    HAMI_HOOK(QueueSubmit);
+    /* Only when the next layer has it. */
+    if (strcmp(pName, "vkQueueSubmit2") == 0 || strcmp(pName, "vkQueueSubmit2KHR") == 0) {
+        return next_instance_proc(instance, pName) ? (PFN_vkVoidFunction)hami_vkQueueSubmit2 : NULL;
+    }
     /* Spec-required global entry points that the loader queries with
      * instance=NULL during layer initialization. Returning NULL here
      * caused libcarb.graphics-vulkan to SegFault while assembling the
@@ -511,7 +539,11 @@ hami_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
     HAMI_HOOK(EnumerateInstanceLayerProperties);
     HAMI_HOOK(EnumerateDeviceExtensionProperties);
     HAMI_HOOK(EnumerateDeviceLayerProperties);
+    return next_instance_proc(instance, pName);
+}
 
+/* What the next layer returns for pName on instance. */
+static PFN_vkVoidFunction next_instance_proc(VkInstance instance, const char *pName) {
     hami_instance_dispatch_t d;
     if (hami_instance_snapshot(instance, &d) == 0) {
         return d.next_gipa ? d.next_gipa(instance, pName) : NULL;
@@ -552,8 +584,14 @@ hami_vkGetDeviceProcAddr(VkDevice device, const char *pName) {
     HAMI_HOOK(AllocateMemory);
     HAMI_HOOK(FreeMemory);
 
+    HAMI_HOOK(QueueSubmit);
+
     hami_device_dispatch_t d;
     int found = hami_device_snapshot(device, &d) == 0;
+    /* Each name only when the next layer has it: vkQueueSubmit2KHR needs VK_KHR_synchronization2 even on 1.3. */
+    if (found && (strcmp(pName, "vkQueueSubmit2") == 0 || strcmp(pName, "vkQueueSubmit2KHR") == 0)) {
+        return d.next_gdpa && d.next_gdpa(device, pName) ? (PFN_vkVoidFunction)hami_vkQueueSubmit2 : NULL;
+    }
     /* Only when the device enabled VK_KHR_external_memory_fd; otherwise the
      * command must stay unavailable. */
     if (found && d.GetMemoryFdKHR && strcmp(pName, "vkGetMemoryFdKHR") == 0) {

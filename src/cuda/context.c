@@ -6,7 +6,6 @@
 #include "multiprocess/multiprocess_memory_limit.h"
 
 extern size_t context_size;
-extern int ctx_activate[16];
 void size_primary_context_lazily(int cudadev);
 
 
@@ -290,6 +289,15 @@ static void created_context_add_ref(CUcontext ctx, cuuint64_t id, int delta) {
     pthread_mutex_unlock(&created_context_mutex);
 }
 
+int created_context_on(int dev) {
+    int found = 0;
+    pthread_mutex_lock(&created_context_mutex);
+    for (created_context_t *entry = created_contexts; entry != NULL && !found; entry = entry->next)
+        found = entry->dev == dev;
+    pthread_mutex_unlock(&created_context_mutex);
+    return found;
+}
+
 /* Successful retains minus releases through this hook, per device. */
 static int primary_context_retains[CUDA_DEVICE_MAX_COUNT];
 
@@ -438,10 +446,10 @@ CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
         // leaves another reference does not uncount it.
         if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuDevicePrimaryCtxGetState, dev,
                                &flags, &active) == CUDA_SUCCESS && !active) {
-            if (ctx_activate[dev] == 1) {
-                rm_gpu_device_memory_usage(getpid(),dev,context_size,0);
+            if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT && ctx_activate[dev] == 1) {
+                rm_gpu_device_memory_usage(getpid(), dev, context_size, 0);
+                ctx_activate[dev] = 0;
             }
-            ctx_activate[dev] = 0;
             graph_primary_context_released(dev, 0);
             module_primary_context_released(dev, 0);
             array_primary_context_released(dev, 0);

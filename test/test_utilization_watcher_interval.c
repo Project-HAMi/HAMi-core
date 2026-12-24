@@ -9,21 +9,26 @@
 #include <time.h>
 
 /* Hold the watcher before its first poll, independently of thread timing. */
-static int thread_result;
-#define pthread_create(tid, attr, start, arg) ((void)(tid), thread_result)
+static int thread_result, thread_starts, thread_detaches;
+#define pthread_create(tid, attr, start, arg) ((void)(tid), thread_starts++, thread_result)
+#define pthread_detach(tid) ((void)(tid), thread_detaches++, 0)
 #include "multiprocess/multiprocess_utilization_watcher.c"  // NOLINT(build/include)
 #undef pthread_create
+#undef pthread_detach
 
 static int policy_switch;
 static CUresult attribute_result;
+static unsigned int device_count = 1;
+static int missing_dev = -1;  /* the CUDA ordinal cuDeviceGet does not know */
 int get_utilization_switch(void) { return policy_switch; }
 int get_current_device_sm_limit(int dev) { (void)dev; return 50; }
 nvmlReturn_t nvmlInit(void) { return NVML_SUCCESS; }
 nvmlReturn_t nvmlDeviceGetCount(unsigned int *count) {
-    *count = 1;
+    *count = device_count;
     return NVML_SUCCESS;
 }
 CUresult cuDeviceGet(CUdevice *device, int ordinal) {
+    if (ordinal == missing_dev) return CUDA_ERROR_INVALID_DEVICE;
     *device = ordinal;
     return CUDA_SUCCESS;
 }
@@ -73,20 +78,61 @@ int main(void) {
     check(polls_every(out_of_range, 2, &g_idle_wait), "limits outside 1..99 do not need the limiter: 1 s");
     check(polls_every(one_limited, 2, &g_idle_wait), "devices past count are ignored: 1 s");
 
+    /* Each case starts the watcher as a fresh process does. */
     policy_switch = 1;
     attribute_result = CUDA_ERROR_INVALID_DEVICE;
+    watcher_started = 0;
     init_utilization_watcher();
-    check(cached_sm_limit[0] == 0, "no throttling when device capacity is unavailable");
+    check(device_limited(0) && cached_sm_limit[0] == 0 && g_sm_limit[0] == 50,
+          "a device without capacity keeps its limit, but CUDA launches are not charged yet");
+    check(thread_starts == 1, "the watcher starts to size it later");
     attribute_result = CUDA_SUCCESS;
+    check(device_limited(0) && cached_sm_limit[0] == 50, "the watcher sizes the device once CUDA answers");
+
+    /* Two devices, the second unknown to CUDA at first. */
+    device_count = 3;
+    missing_dev = 1;
+    thread_starts = 0;
+    watcher_started = 0;
+    for (int dev = 0; dev < 3; dev++) {
+        g_total_cuda_cores[dev] = 0;
+        g_sized[dev] = 0;
+    }
+    init_utilization_watcher();
+    check(g_total_cuda_cores[0] > 0 && g_total_cuda_cores[1] == 0 && g_total_cuda_cores[2] > 0,
+          "setspec sizes the devices after one it cannot size");
+    check(thread_starts == 1 && device_limited(1) && cached_sm_limit[1] == 0,
+          "one watcher starts; the device CUDA cannot size takes no CUDA tokens yet");
+    init_utilization_watcher();
+    check(thread_starts == 1, "a later call does not start a second watcher");
+    missing_dev = -1;
+    check(device_limited(1) && cached_sm_limit[1] == 50, "the running watcher sizes the device later");
+    g_total_cuda_cores[0] *= 2;
+    int64_t doubled = g_total_cuda_cores[0];
+    setspec();  /* as set_host_pid runs it on a CUDA thread */
+    check(g_total_cuda_cores[0] == doubled, "setspec leaves a sized device to the running watcher");
+    device_count = 1;
+    watcher_started = 0;
     init_utilization_watcher();
     check(cached_util_switch == 1, "enforcement enabled before the first poll");
     policy_switch = 0;
+    watcher_started = 0;
     init_utilization_watcher();
     check(cached_util_switch == 0, "disabled policy respected at startup");
     policy_switch = 1;
     thread_result = EAGAIN;
+    thread_detaches = 0;
+    watcher_started = 0;
     init_utilization_watcher();
     check(cached_util_switch == 0, "failed watcher startup cannot block launches on missing refills");
+    check(thread_detaches == 0, "a watcher that did not start is not detached");
+    thread_result = 0;
+    init_utilization_watcher();
+    check(cached_util_switch == 1, "a later caller starts the watcher after a failed start");
+    check(thread_detaches == 1, "a started watcher is detached, so one that exits is not left unjoined");
+    thread_result = EAGAIN;
+    init_utilization_watcher();
+    check(cached_util_switch == 1, "a running watcher is not started twice");
 
     printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;

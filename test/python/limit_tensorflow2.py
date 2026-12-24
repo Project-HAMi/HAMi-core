@@ -20,8 +20,10 @@ def app(args):
     print("Test use float device tensor: (%s)" % ", ".join([str(_) for _ in shape])) 
 
     print("Tensorflow version: " + tf.__version__)
-    data = tf.ones(shape=shape, dtype=tf.float32)
-    summation = tf.reduce_sum(data)  
+    tf.config.set_soft_device_placement(False)
+    with tf.device(f"/GPU:{args.device}"):
+        data = tf.ones(shape=shape, dtype=tf.float32)
+        summation = tf.reduce_sum(data)
     print("Tensor sum: " + str(summation.numpy()))
 
 
