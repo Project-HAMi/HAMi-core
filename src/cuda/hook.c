@@ -765,7 +765,8 @@ CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, cu
     if (resolve_indexed_procedure(symbol, pfn, cudaVersion, flags, symbolStatus, 1, &result)) return result;
     if (strcmp(symbol,"cuGetProcAddress_v2")==0) {
         CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuGetProcAddress_v2,symbol,pfn,cudaVersion,flags,symbolStatus); 
-        if (res==CUDA_SUCCESS) {
+        if (res == CUDA_SUCCESS && *pfn != NULL &&
+            (symbolStatus == NULL || *symbolStatus == CU_GET_PROC_ADDRESS_SUCCESS)) {
             *pfn=_cuGetProcAddress_v2;
         }
         return res;

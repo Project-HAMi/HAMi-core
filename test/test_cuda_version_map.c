@@ -147,6 +147,22 @@ static int check_proc_address_abi(void) {
             }
         }
     }
+
+    /* Explicit spelling can return CUDA_SUCCESS without an entry point. */
+    void *native = lookup_pointer;
+    for (int i = 0; i < 3; i++) {
+        void *pfn = NULL;
+        CUdriverProcAddressQueryResult status = STATUS_POISON;
+        lookup_pointer = i == 2 ? native : NULL;
+        lookup_status = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
+        CUresult res = cuGetProcAddress_v2("cuGetProcAddress_v2", &pfn, 12000, 0, i ? &status : NULL);
+        if (res != CUDA_SUCCESS || pfn != lookup_pointer || (i && status != lookup_status)) {
+            printf("FAIL explicit cuGetProcAddress_v2 lookup: case=%d\n", i);
+            failures++;
+        }
+    }
+    lookup_pointer = native;
+    lookup_status = CU_GET_PROC_ADDRESS_SUCCESS;
     return failures;
 }
 
