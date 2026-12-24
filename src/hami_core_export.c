@@ -294,6 +294,11 @@ HAMI_EXPORT void hami_core_vk_create_device_begin(int dev) {
     g_vk_listed = 0;
     if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) == 1) return;  /* unlocked in _end */
     if (host_pid_from_broker() || vk_nvml_device(dev, &g_vk_probe_dev) != 0) return;
+    /* A device made here earlier already lists us: no PID can be taken, so wait for no lock. */
+    if (vk_has_device(dev) && !in_init_pid_ns()) {
+        LOG_WARN("host pid from vkCreateDevice: already listed in a PID namespace, not probing");
+        return;
+    }
     /* Taken before anything else: a CUDA thread of this process may be probing under them. */
     if (hostpid_broker_enabled(getenv("LIBVGPU_HOSTPID_BROKER"))) {
         g_vk_fallback_locked = vk_lock_fallback();

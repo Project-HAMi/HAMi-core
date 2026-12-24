@@ -284,6 +284,15 @@ int main(void) {
               what[kind]);
     }
 
+    /* A device made here earlier already lists us: no lock is worth waiting for. */
+    reset();
+    g_pid_ns = "pid:[4026532123]";
+    g_broker_on = 1;
+    g_vk_devs = 1u;
+    probe(0, 1);
+    check(g_order[0] == 0 && g_queries == 0 && g_set_calls == 0,
+          "a process with a Vulkan device on the GPU takes no lock in a PID namespace");
+
     /* A CUDA thread of this process may be probing: wait for it before creating the device. */
     reset();
     g_pid_ns = "pid:[4026532123]";
