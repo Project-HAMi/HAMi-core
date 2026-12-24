@@ -136,6 +136,51 @@ static int check_symbol_status(void) {
     return 0;
 }
 
+static int check_proc_address_abi(void) {
+    cuda_library_entry[OVERRIDE_cuGetProcAddress].fn_ptr = stub_get_proc_address;
+    cuda_library_entry[OVERRIDE_cuGetProcAddress_v2].fn_ptr = stub_get_proc_address_v2;
+    g_present[0] = "cuGetProcAddress";
+    g_present[1] = "cuGetProcAddress_v2";
+    g_present[2] = NULL;
+    int failures = 0;
+    for (int entry = 0; entry < 4; entry++) {
+        for (int v2 = 0; v2 <= 1; v2++) {
+            int version = v2 ? 12000 : 11030;
+            void *pfn = NULL;
+            void *indirect = v2 ? (void *)_cuGetProcAddress_v2 : (void *)_cuGetProcAddress;
+            CUdriverProcAddressQueryResult status = STATUS_POISON;
+            CUresult res;
+            if (entry == 0) res = cuGetProcAddress("cuGetProcAddress", &pfn, version, 0);
+            else if (entry == 1) res = _cuGetProcAddress("cuGetProcAddress", &pfn, version, 0);
+            else if (entry == 2) res = cuGetProcAddress_v2("cuGetProcAddress", &pfn, version, 0, &status);
+            else res = _cuGetProcAddress_v2("cuGetProcAddress", &pfn, version, 0, &status);
+            /* The fixture identifies public wrappers by name and indirect ones by address. */
+            if (res != CUDA_SUCCESS || (pfn != indirect && pfn != g_present[v2]) ||
+                (entry >= 2 && status != CU_GET_PROC_ADDRESS_SUCCESS)) {
+                printf("FAIL cuGetProcAddress ABI: entry=%d version=%d\n", entry, version);
+                failures++;
+            }
+        }
+    }
+
+    /* Explicit spelling can return CUDA_SUCCESS without an entry point. */
+    void *native = lookup_pointer;
+    for (int i = 0; i < 3; i++) {
+        void *pfn = NULL;
+        CUdriverProcAddressQueryResult status = STATUS_POISON;
+        lookup_pointer = i == 2 ? native : NULL;
+        lookup_status = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
+        CUresult res = cuGetProcAddress_v2("cuGetProcAddress_v2", &pfn, 12000, 0, i ? &status : NULL);
+        if (res != CUDA_SUCCESS || pfn != lookup_pointer || (i && status != lookup_status)) {
+            printf("FAIL explicit cuGetProcAddress_v2 lookup: case=%d\n", i);
+            failures++;
+        }
+    }
+    lookup_pointer = native;
+    lookup_status = CU_GET_PROC_ADDRESS_SUCCESS;
+    return failures;
+}
+
 /* Replaces the wrapper context.c provides in libvgpu.so, to see what it gets. */
 static void *wrapped_native;
 static char legacy_wrapper[] = "legacy reset wrapper";
@@ -472,6 +517,7 @@ int main(void) {
     failures += check_cases("cuMemPrefetchAsync", prefetch13, "cuda13 build",
                             prefetch_on13, 3);
     failures += check_symbol_status();
+    failures += check_proc_address_abi();
     failures += check_graph_stream_flags();
     failures += check_graph_lookup_failures();
     failures += check_legacy_primary_reset();
