@@ -45,7 +45,8 @@
 
 #define CHECK_ALLOC_TEST(f) {				  \
 	fprintf(stderr,"Testing %s\n",#f);	 	  \
-	(f);									 \
+    int status = (f); \
+    if (status != 0) return status; \
 	fprintf(stderr,"Test %s succeed\n",#f);	 \
 }
 
