@@ -99,8 +99,10 @@ int lock_postinit(void) {
 }
 
 static int probe_sets_pidfound;
+static int probe_ran;
 nvmlReturn_t set_task_pid(void) {
     record("probe");
+    probe_ran = 1;
     if (probe_sets_pidfound) pidfound = 1;  // the Vulkan probe ran meanwhile
     check(cache_locked, "NVML discovery holds the cache lock");
     if (getenv("LIBVGPU_HOSTPID_BROKER") != NULL &&
@@ -113,6 +115,9 @@ nvmlReturn_t set_task_pid(void) {
 void unlock_postinit(void) {
     record("cache_unlock");
     check(cache_locked, "only an acquired cache lock is released");
+    if (probe_ran && probe_result == NVML_SUCCESS) {
+        check(pidfound == 1, "a found host PID is recorded before the cache lock is released");
+    }
     cache_locked = 0;
 }
 
@@ -177,6 +182,7 @@ static void reset(const char *gate) {
     cache_locked = 0;
     pidfound = -1;
     probe_sets_pidfound = 0;
+    probe_ran = 0;
     env_utilization_switch = -1;
     post_cuinit_flag = PTHREAD_ONCE_INIT;
     hostpid_flag = PTHREAD_ONCE_INIT;

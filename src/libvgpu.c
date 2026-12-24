@@ -1114,6 +1114,8 @@ static void hostpidInit(void) {
                 if (lock_acquired) {
                     // That probe may have found it meanwhile: probing again would fail.
                     res = __atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) == 1 ? NVML_SUCCESS : set_task_pid();
+                    // Recorded under the lock, so a Vulkan probe waiting for it sees it.
+                    if (res == NVML_SUCCESS) __atomic_store_n(&pidfound, 1, __ATOMIC_RELEASE);
                     unlock_postinit();
                 } else {
                     LOG_WARN("Skipped host PID detection because the postinit "
@@ -1137,6 +1139,7 @@ static void hostpidInit(void) {
 
         if (lock_acquired) {
             res = set_task_pid();
+            if (res == NVML_SUCCESS) __atomic_store_n(&pidfound, 1, __ATOMIC_RELEASE);
             unlock_postinit();
         } else {
             LOG_WARN("Skipped host PID detection because the postinit lock failed");
