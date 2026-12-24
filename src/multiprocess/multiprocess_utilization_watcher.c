@@ -508,6 +508,8 @@ void init_utilization_watcher() {
             cached_util_switch = 0;
             LOG_WARN("Cannot start utilization watcher (%d), disabling throttling", err);
             watcher_start_failed();
+        } else {
+            pthread_detach(tid);  /* a watcher that exits is not joined */
         }
     }
 }

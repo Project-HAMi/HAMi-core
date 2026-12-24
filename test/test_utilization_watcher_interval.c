@@ -9,10 +9,12 @@
 #include <time.h>
 
 /* Hold the watcher before its first poll, independently of thread timing. */
-static int thread_result, thread_starts;
+static int thread_result, thread_starts, thread_detaches;
 #define pthread_create(tid, attr, start, arg) ((void)(tid), thread_starts++, thread_result)
+#define pthread_detach(tid) ((void)(tid), thread_detaches++, 0)
 #include "multiprocess/multiprocess_utilization_watcher.c"  // NOLINT(build/include)
 #undef pthread_create
+#undef pthread_detach
 
 static int policy_switch;
 static CUresult attribute_result;
@@ -111,12 +113,15 @@ int main(void) {
     check(cached_util_switch == 0, "disabled policy respected at startup");
     policy_switch = 1;
     thread_result = EAGAIN;
+    thread_detaches = 0;
     watcher_started = 0;
     init_utilization_watcher();
     check(cached_util_switch == 0, "failed watcher startup cannot block launches on missing refills");
+    check(thread_detaches == 0, "a watcher that did not start is not detached");
     thread_result = 0;
     init_utilization_watcher();
     check(cached_util_switch == 1, "a later caller starts the watcher after a failed start");
+    check(thread_detaches == 1, "a started watcher is detached, so one that exits is not left unjoined");
     thread_result = EAGAIN;
     init_utilization_watcher();
     check(cached_util_switch == 1, "a running watcher is not started twice");
