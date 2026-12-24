@@ -94,7 +94,10 @@ int main(void) {
     missing_dev = 1;
     thread_starts = 0;
     watcher_started = 0;
-    for (int dev = 0; dev < 3; dev++) g_total_cuda_cores[dev] = 0;
+    for (int dev = 0; dev < 3; dev++) {
+        g_total_cuda_cores[dev] = 0;
+        g_sized[dev] = 0;
+    }
     init_utilization_watcher();
     check(g_total_cuda_cores[0] > 0 && g_total_cuda_cores[1] == 0 && g_total_cuda_cores[2] > 0,
           "setspec sizes the devices after one it cannot size");
@@ -104,6 +107,10 @@ int main(void) {
     check(thread_starts == 1, "a later call does not start a second watcher");
     missing_dev = -1;
     check(device_limited(1) && cached_sm_limit[1] == 50, "the running watcher sizes the device later");
+    g_total_cuda_cores[0] *= 2;
+    int64_t doubled = g_total_cuda_cores[0];
+    setspec();  /* as set_host_pid runs it on a CUDA thread */
+    check(g_total_cuda_cores[0] == doubled, "setspec leaves a sized device to the running watcher");
     device_count = 1;
     watcher_started = 0;
     init_utilization_watcher();

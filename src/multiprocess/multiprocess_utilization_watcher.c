@@ -267,22 +267,31 @@ static nvmlReturn_t get_process_utilization_samples(
   return NVML_SUCCESS;
 }
 
+/* Sized once, so after that only the watcher changes a device's token capacity. */
+static int g_sized[CUDA_DEVICE_MAX_COUNT];
+static pthread_mutex_t g_size_lock = PTHREAD_MUTEX_INITIALIZER;
+
 /* Token capacity of one device; 0 while CUDA cannot answer for it. */
 static int size_device(unsigned int dev) {
     CUdevice cu_dev;
-    int sm_num = 0, max_threads = 0;
-    if (cuDeviceGet(&cu_dev, (int)dev) != CUDA_SUCCESS ||
-        cuDeviceGetAttribute(&sm_num, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, cu_dev) != CUDA_SUCCESS ||
-        cuDeviceGetAttribute(&max_threads, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR, cu_dev) !=
+    int sm_num = 0, max_threads = 0, sized, cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    pthread_mutex_lock(&g_size_lock);
+    if (!g_sized[dev] && cuDeviceGet(&cu_dev, (int)dev) == CUDA_SUCCESS &&
+        cuDeviceGetAttribute(&sm_num, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, cu_dev) == CUDA_SUCCESS &&
+        cuDeviceGetAttribute(&max_threads, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR, cu_dev) ==
             CUDA_SUCCESS) {
-        return 0;
+        g_sm_num[dev] = sm_num;
+        g_max_thread_per_sm[dev] = max_threads;
+        g_total_cuda_cores[dev] = (int64_t)max_threads * sm_num * FACTOR;
+        LOG_INFO("setspec: device %u sm_num=%d max_threads_per_sm=%d total_cores=%ld FACTOR=%d",
+                 dev, sm_num, max_threads, g_total_cuda_cores[dev], FACTOR);
+        __atomic_store_n(&g_sized[dev], g_total_cuda_cores[dev] > 0, __ATOMIC_RELEASE);
     }
-    g_sm_num[dev] = sm_num;
-    g_max_thread_per_sm[dev] = max_threads;
-    g_total_cuda_cores[dev] = (int64_t)max_threads * sm_num * FACTOR;
-    LOG_INFO("setspec: device %u sm_num=%d max_threads_per_sm=%d total_cores=%ld FACTOR=%d",
-             dev, sm_num, max_threads, g_total_cuda_cores[dev], FACTOR);
-    return g_total_cuda_cores[dev] > 0;
+    sized = g_sized[dev];
+    pthread_mutex_unlock(&g_size_lock);
+    pthread_setcancelstate(cancel_state, NULL);
+    return sized;
 }
 
 int setspec() {
@@ -460,6 +469,7 @@ void* utilization_watcher() {
 /* A forked child has no watcher thread; let it start its own. */
 static void watcher_after_fork_child(void) {
     __atomic_store_n(&watcher_started, 0, __ATOMIC_RELAXED);
+    pthread_mutex_init(&g_size_lock, NULL);
     for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
         __atomic_store_n(&g_vk_submit_delay_us[dev], 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_vk_active[dev], 0, __ATOMIC_RELAXED);
@@ -491,7 +501,7 @@ void init_utilization_watcher() {
     for (unsigned int dev = 0; dev < device_count && dev < CUDA_DEVICE_MAX_COUNT; dev++) {
         int limit = get_current_device_sm_limit(dev);
         /* A device that setspec could not size cannot repay a token debit yet. */
-        int unsized = limit > 0 && limit < 100 && g_total_cuda_cores[dev] == 0;
+        int unsized = limit > 0 && limit < 100 && !__atomic_load_n(&g_sized[dev], __ATOMIC_ACQUIRE);
         __atomic_store_n(&g_sm_limit[dev], limit, __ATOMIC_RELAXED);
         __atomic_store_n(&cached_sm_limit[dev], unsized ? 0 : limit, __ATOMIC_RELEASE);
         if (unsized) LOG_WARN("device %u: no token capacity yet, the watcher retries", dev);
