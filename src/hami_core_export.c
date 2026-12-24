@@ -140,7 +140,7 @@ static int g_vk_probing;
 static int g_vk_postinit_locked;
 /* This process held a context on the GPU before vkCreateDevice, so NVML listed it already. */
 static int g_vk_listed;
-/* Bit per CUDA ordinal with a Vulkan device of this process, set under g_vk_probe_lock. */
+/* Bit per CUDA ordinal with a Vulkan device of this process; _end sets it under g_vk_probe_lock. */
 static uint32_t g_vk_devs;
 
 /* The child has no thread inside a probe. */
@@ -247,11 +247,11 @@ static void vk_retry_host_pid(void) {
 }
 
 static int vk_has_device(int dev) {
-    return dev < CUDA_DEVICE_MAX_COUNT && (__atomic_load_n(&g_vk_devs, __ATOMIC_ACQUIRE) & (1u << dev));
+    return dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT && (__atomic_load_n(&g_vk_devs, __ATOMIC_ACQUIRE) & (1u << dev));
 }
 
 static void vk_mark_device(int dev) {
-    if (dev < CUDA_DEVICE_MAX_COUNT) __atomic_or_fetch(&g_vk_devs, 1u << dev, __ATOMIC_RELEASE);
+    if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT) __atomic_or_fetch(&g_vk_devs, 1u << dev, __ATOMIC_RELEASE);
 }
 
 static void vk_device_ready(void) {
@@ -349,6 +349,11 @@ HAMI_EXPORT void hami_core_vk_device_resolved(int dev) {
 }
 
 HAMI_EXPORT uint32_t hami_core_vk_submit_delay_us(int dev) {
+    /* A group member first seen here gets the host PID retry too. */
+    if (dev >= 0 && !vk_has_device(dev)) {
+        vk_mark_device(dev);
+        watcher_set_hostpid_retry(vk_retry_host_pid);
+    }
     init_utilization_watcher();  /* retries a failed start */
     return vk_submit_delay_us(dev);
 }

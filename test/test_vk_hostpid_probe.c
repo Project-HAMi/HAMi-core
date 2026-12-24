@@ -445,6 +445,16 @@ int main(void) {
     check(hami_core_vk_submit_delay_us(3) == 3 && g_watcher_starts == 1,
           "a submit asks for the watcher, so a failed start is retried");
 
+    /* A device group member resolved only at submit, after a creator the layer could not map. */
+    reset();
+    g_retry = NULL;
+    g_n_before = 1;
+    g_before[0] = self;
+    hami_core_vk_submit_delay_us(2);
+    check(g_retry != NULL, "a submit to a group member leaves a retry to the watcher");
+    if (g_retry) g_retry();
+    check(g_host_pid == (int)self && pidfound == 1, "the retry finds our own PID on that member");
+
     /* A second probe waits until the first one ends. */
     reset();
     pidfound = 1;
