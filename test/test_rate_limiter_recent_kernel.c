@@ -143,6 +143,15 @@ int main(void) {
     rate_limiter(INT64_MAX / 2 + 1, 4, NULL);
     check(g_cur_cuda_cores[0] < 0, "huge launch saturates instead of wrapping");
 
+    run(50, 1, 0);
+    g_total_cuda_cores[0] = 4000;
+    rate_limiter(8192, 8192, NULL);
+    check(g_cur_cuda_cores[0] == -4000, "a launch larger than the bucket leaves one bucket of debt");
+    g_cur_cuda_cores[0] = 1000;
+    rate_limiter(100, 30, NULL);
+    check(g_cur_cuda_cores[0] == -2000, "a smaller debt is charged in full");
+    g_total_cuda_cores[0] = 0;
+
     run(100, 0, 0);
     check(fake_recent_kernel == 0, "no limit: recent_kernel untouched");
     run(0, 0, 0);
