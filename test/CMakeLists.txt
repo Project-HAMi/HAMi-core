@@ -338,6 +338,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections")
     elseif (TEST_TARGET_NAME STREQUAL "test_sm_limiter_step"
+            OR TEST_TARGET_NAME STREQUAL "test_sm_bucket_resize"
             OR TEST_TARGET_NAME STREQUAL "test_utilization_watcher_interval"
             OR TEST_TARGET_NAME STREQUAL "test_vk_submit_delay")
         # Includes the watcher source to reach its static helpers and stubs
@@ -513,6 +514,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_array_memory_accounting")
         target_link_libraries(${TEST_TARGET_NAME} -lpthread)
     elseif (TEST_TARGET_NAME STREQUAL "test_sm_limiter_step"
+            OR TEST_TARGET_NAME STREQUAL "test_sm_bucket_resize"
             OR TEST_TARGET_NAME STREQUAL "test_utilization_watcher_interval"
             OR TEST_TARGET_NAME STREQUAL "test_vk_submit_delay"
             OR TEST_TARGET_NAME STREQUAL "test_vk_hostpid_probe")
@@ -871,6 +873,12 @@ set_tests_properties(array_memory_accounting PROPERTIES TIMEOUT 10)
 add_test(NAME sm_limiter_step
     COMMAND test_sm_limiter_step)
 set_tests_properties(sm_limiter_step PROPERTIES TIMEOUT 10)
+
+# One launch larger than the token bucket must not grow it, and a grown bucket
+# shrinks back (issue #421).
+add_test(NAME sm_bucket_resize
+    COMMAND test_sm_bucket_resize)
+set_tests_properties(sm_bucket_resize PROPERTIES TIMEOUT 10)
 
 # The watcher polls every 120 ms only when a device has a core limit from 1
 # to 99, and every second otherwise.

@@ -28,6 +28,15 @@ static int g_sm_num[CUDA_DEVICE_MAX_COUNT];
 static int g_max_thread_per_sm[CUDA_DEVICE_MAX_COUNT];
 static volatile int64_t g_cur_cuda_cores[CUDA_DEVICE_MAX_COUNT] = {0};
 static volatile int64_t g_total_cuda_cores[CUDA_DEVICE_MAX_COUNT] = {0};
+static int64_t g_base_cuda_cores[CUDA_DEVICE_MAX_COUNT] = {0};
+
+#define BUCKET_GROW_DEBT_TICKS 3
+#define BUCKET_SHRINK_WINDOW_TICKS 25
+static int g_debt_ticks[CUDA_DEVICE_MAX_COUNT];
+static int64_t g_debt_balance[CUDA_DEVICE_MAX_COUNT];
+static int g_window_ticks[CUDA_DEVICE_MAX_COUNT];
+static int64_t g_window_peak_used[CUDA_DEVICE_MAX_COUNT];
+static int64_t g_after_refill[CUDA_DEVICE_MAX_COUNT];
 extern int pidfound;
 int cuda_to_nvml_map_array[CUDA_DEVICE_MAX_COUNT];
 
@@ -120,6 +129,10 @@ CHECK:
         goto CHECK;
       }
       after_cuda_cores = before_cuda_cores - kernel_size;
+      int64_t total_cuda_cores = g_total_cuda_cores[device_id];
+      if (total_cuda_cores > 0 && after_cuda_cores < -total_cuda_cores) {
+        after_cuda_cores = -total_cuda_cores;
+      }
   } while (!CAS(&g_cur_cuda_cores[device_id], before_cuda_cores, after_cuda_cores));
 }
 
@@ -148,17 +161,25 @@ uint32_t vk_submit_delay_us(int device_id) {
 }
 
 static void change_token(int64_t delta, int device_id) {
-  int64_t cuda_cores_before = 0, cuda_cores_after = 0;
+  int64_t cuda_cores_before = 0, cuda_cores_after = 0, used;
+  int64_t total_cuda_cores = g_total_cuda_cores[device_id];
 
   LOG_DEBUG("device %d: delta: %ld, curr: %ld", device_id, delta, g_cur_cuda_cores[device_id]);
   do {
     cuda_cores_before = g_cur_cuda_cores[device_id];
     cuda_cores_after = cuda_cores_before + delta;
 
-    if (cuda_cores_after > g_total_cuda_cores[device_id]) {
-      cuda_cores_after = g_total_cuda_cores[device_id];
+    if (cuda_cores_after > total_cuda_cores) {
+      cuda_cores_after = total_cuda_cores;
+    }
+    if (total_cuda_cores > 0 && cuda_cores_after < -total_cuda_cores) {
+      cuda_cores_after = -total_cuda_cores;
     }
   } while (!CAS(&g_cur_cuda_cores[device_id], cuda_cores_before, cuda_cores_after));
+
+  used = g_after_refill[device_id] - cuda_cores_before;
+  if (used > g_window_peak_used[device_id]) g_window_peak_used[device_id] = used;
+  g_after_refill[device_id] = cuda_cores_after;
 }
 
 static int64_t delta(int up_limit, int user_current, int64_t share, int device_id) {
@@ -284,6 +305,7 @@ static int size_device(unsigned int dev) {
         g_sm_num[dev] = sm_num;
         g_max_thread_per_sm[dev] = max_threads;
         g_total_cuda_cores[dev] = (int64_t)max_threads * sm_num * FACTOR;
+        g_base_cuda_cores[dev] = g_total_cuda_cores[dev];
         LOG_INFO("setspec: device %u sm_num=%d max_threads_per_sm=%d total_cores=%ld FACTOR=%d",
                  dev, sm_num, max_threads, g_total_cuda_cores[dev], FACTOR);
         __atomic_store_n(&g_sized[dev], g_total_cuda_cores[dev] > 0, __ATOMIC_RELEASE);
@@ -319,6 +341,53 @@ static int device_limited(unsigned int dev) {
 
 #define UTIL_UNAVAILABLE (-1)
 
+static void set_bucket(unsigned int dev, int64_t total, int64_t *share) {
+    LOG_INFO("device %u: token bucket %ld -> %ld", dev, g_total_cuda_cores[dev], total);
+    g_total_cuda_cores[dev] = total;
+    if (*share > total) *share = total;
+}
+
+static void grow_bucket(unsigned int dev, int64_t *share) {
+    int64_t total = g_total_cuda_cores[dev];
+    int64_t balance = g_cur_cuda_cores[dev];
+
+    if (*share != total || balance >= 0) {
+        g_debt_ticks[dev] = 0;
+        return;
+    }
+    /* Debt left by one oversized launch is smaller at every tick than it has
+     * been before, so those ticks do not count toward growth. Demand the
+     * bucket cannot cover keeps falling back to an earlier depth. */
+    if (g_debt_ticks[dev] > 0 && balance > g_debt_balance[dev]) {
+        g_debt_balance[dev] = balance;
+        g_debt_ticks[dev]--;
+    } else if (g_debt_ticks[dev] == 0) {
+        g_debt_balance[dev] = balance;
+    }
+    /* The bound keeps total * utilization_diff in delta() within int64_t. */
+    if (++g_debt_ticks[dev] >= BUCKET_GROW_DEBT_TICKS && total <= INT64_MAX / 200) {
+        set_bucket(dev, total * 2, share);
+        *share = total * 2;
+    }
+}
+
+static void shrink_bucket(unsigned int dev, int64_t *share) {
+    int64_t total = g_total_cuda_cores[dev];
+    int64_t base = g_base_cuda_cores[dev];
+    int64_t peak = g_window_peak_used[dev];
+
+    if (++g_window_ticks[dev] < BUCKET_SHRINK_WINDOW_TICKS) return;
+    g_window_ticks[dev] = 0;
+    g_window_peak_used[dev] = 0;
+    while (peak > 0 && base > 0 && total / 2 >= base && peak < total / 4) {
+        total /= 2;
+    }
+    if (total != g_total_cuda_cores[dev]) {
+        set_bucket(dev, total, share);
+        change_token(0, dev);
+    }
+}
+
 /* One tick for a limited device: CUDA tokens once it has capacity, the Vulkan delay always. */
 static void limit_device(unsigned int dev, int util, int64_t *share) {
     int limit = g_sm_limit[dev];
@@ -326,6 +395,7 @@ static void limit_device(unsigned int dev, int util, int64_t *share) {
 
     if (util == UTIL_UNAVAILABLE) {
         if (!sized) return;
+        if (*share != g_total_cuda_cores[dev] || g_cur_cuda_cores[dev] >= 0) g_debt_ticks[dev] = 0;
         if (*share > 0) {
             change_token(*share, dev);
         } else {
@@ -341,14 +411,12 @@ static void limit_device(unsigned int dev, int util, int64_t *share) {
         return;
     }
 
-    if (sized && *share == g_total_cuda_cores[dev] && g_cur_cuda_cores[dev] < 0) {
-        g_total_cuda_cores[dev] *= 2;
-        *share = g_total_cuda_cores[dev];
-    }
+    if (sized) grow_bucket(dev, share);
     if (util < 0 || util > 100) return;
     if (sized) {
         *share = delta(limit, util, *share, dev);
         change_token(*share, dev);
+        shrink_bucket(dev, share);
     }
     if (__atomic_load_n(&g_vk_active[dev], __ATOMIC_RELAXED)) {
         uint32_t d = vk_delay_step(limit, util, __atomic_load_n(&g_vk_submit_delay_us[dev], __ATOMIC_RELAXED));
