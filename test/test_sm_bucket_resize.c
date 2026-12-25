@@ -88,6 +88,15 @@ static void test_one_big_launch(void) {
         if (g_total_cuda_cores[0] > largest) largest = g_total_cuda_cores[0];
     }
     check(largest == BASE, "one big launch at startup does not grow the bucket");
+
+    setup();
+    idle_until_full_share();
+    launch((int64_t)8192 * 8192);
+    for (int i = 0; i < 200; i++) {
+        tick(40, BASE * 6 / 10, BASE * 6 / 10);
+        if (g_total_cuda_cores[0] > largest) largest = g_total_cuda_cores[0];
+    }
+    check(largest == BASE, "debt that is being repaid does not grow the bucket");
 }
 
 static int64_t grow(void) {
@@ -148,6 +157,15 @@ static void test_unavailable_polls(void) {
         limit_device(0, 0, &share);
     }
     check(g_total_cuda_cores[0] == grown, "usage before an unavailable poll still counts");
+
+    setup();
+    idle_until_full_share();
+    for (int i = 0; i < 2 * BUCKET_GROW_DEBT_TICKS; i++) {
+        launch(BASE + 1);
+        limit_device(0, 0, &share);
+        limit_device(0, UTIL_UNAVAILABLE, &share);
+    }
+    check(g_total_cuda_cores[0] == BASE, "an unavailable poll without debt ends the debt streak");
 }
 
 static void test_stale_debt(void) {
@@ -155,6 +173,15 @@ static void test_stale_debt(void) {
     g_cur_cuda_cores[0] = -8 * BASE;
     limit_device(0, 100, &share);
     check(g_cur_cuda_cores[0] == -BASE, "a refill bounds older debt to one bucket");
+
+    setup();
+    g_total_cuda_cores[0] = INT64_MAX / 200 + 1;
+    for (int i = 0; i < 2 * BUCKET_GROW_DEBT_TICKS; i++) {
+        g_cur_cuda_cores[0] = -1;
+        share = g_total_cuda_cores[0];
+        limit_device(0, LIMIT, &share);
+    }
+    check(g_total_cuda_cores[0] == INT64_MAX / 200 + 1, "growth stops before delta() can overflow");
 }
 
 int main(void) {

@@ -33,6 +33,7 @@ static int64_t g_base_cuda_cores[CUDA_DEVICE_MAX_COUNT] = {0};
 #define BUCKET_GROW_DEBT_TICKS 3
 #define BUCKET_SHRINK_WINDOW_TICKS 25
 static int g_debt_ticks[CUDA_DEVICE_MAX_COUNT];
+static int64_t g_debt_balance[CUDA_DEVICE_MAX_COUNT];
 static int g_window_ticks[CUDA_DEVICE_MAX_COUNT];
 static int64_t g_window_peak_used[CUDA_DEVICE_MAX_COUNT];
 static int64_t g_after_refill[CUDA_DEVICE_MAX_COUNT];
@@ -348,12 +349,20 @@ static void set_bucket(unsigned int dev, int64_t total, int64_t *share) {
 
 static void grow_bucket(unsigned int dev, int64_t *share) {
     int64_t total = g_total_cuda_cores[dev];
+    int64_t balance = g_cur_cuda_cores[dev];
 
-    if (*share != total || g_cur_cuda_cores[dev] >= 0) {
+    if (*share != total || balance >= 0) {
         g_debt_ticks[dev] = 0;
         return;
     }
-    if (++g_debt_ticks[dev] >= BUCKET_GROW_DEBT_TICKS && total <= INT64_MAX / 2) {
+    /* Debt left by one oversized launch gets smaller every tick, so it does
+     * not count toward growth; demand the bucket cannot cover keeps it. */
+    if (g_debt_ticks[dev] < BUCKET_GROW_DEBT_TICKS && balance > g_debt_balance[dev]) {
+        g_debt_ticks[dev] = 0;
+    }
+    g_debt_balance[dev] = balance;
+    /* The bound keeps total * utilization_diff in delta() within int64_t. */
+    if (++g_debt_ticks[dev] >= BUCKET_GROW_DEBT_TICKS && total <= INT64_MAX / 200) {
         set_bucket(dev, total * 2, share);
         *share = total * 2;
     }
@@ -383,6 +392,7 @@ static void limit_device(unsigned int dev, int util, int64_t *share) {
 
     if (util == UTIL_UNAVAILABLE) {
         if (!sized) return;
+        if (*share != g_total_cuda_cores[dev] || g_cur_cuda_cores[dev] >= 0) g_debt_ticks[dev] = 0;
         if (*share > 0) {
             change_token(*share, dev);
         } else {
