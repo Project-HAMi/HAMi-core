@@ -38,9 +38,10 @@ static void wait_before_submit(const hami_device_dispatch_t *d, uint32_t mask) {
     wait_us(us);
 }
 
-/* Without VkDeviceGroupSubmitInfo a batch runs on device index 0. */
+/* Without VkDeviceGroupSubmitInfo (or with empty/zero masks) a batch runs on device index 0. */
 static uint32_t submit_mask(uint32_t n, const VkSubmitInfo *s) {
     uint32_t mask = 0;
+    if (!s) return 0;
     for (uint32_t i = 0; i < n; i++) {
         const VkBaseInStructure *p = (const VkBaseInStructure *)s[i].pNext;
         while (p && p->sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO) p = p->pNext;
@@ -49,7 +50,14 @@ static uint32_t submit_mask(uint32_t n, const VkSubmitInfo *s) {
             continue;
         }
         const VkDeviceGroupSubmitInfo *g = (const VkDeviceGroupSubmitInfo *)p;
-        for (uint32_t j = 0; j < g->commandBufferCount; j++) mask |= g->pCommandBufferDeviceMasks[j];
+        if (g->commandBufferCount == 0 || !g->pCommandBufferDeviceMasks) {
+            mask |= 1;
+            continue;
+        }
+        for (uint32_t j = 0; j < g->commandBufferCount; j++) {
+            uint32_t m = g->pCommandBufferDeviceMasks[j];
+            mask |= m ? m : 1;
+        }
     }
     return mask;
 }
@@ -57,7 +65,11 @@ static uint32_t submit_mask(uint32_t n, const VkSubmitInfo *s) {
 /* A deviceMask of 0 selects every device in the group. */
 static uint32_t submit2_mask(uint32_t n, const VkSubmitInfo2 *s) {
     uint32_t mask = 0;
+    if (!s) return 0;
     for (uint32_t i = 0; i < n; i++) {
+        if (s[i].commandBufferInfoCount == 0 || !s[i].pCommandBufferInfos) {
+            continue;
+        }
         for (uint32_t j = 0; j < s[i].commandBufferInfoCount; j++) {
             uint32_t m = s[i].pCommandBufferInfos[j].deviceMask;
             mask |= m ? m : UINT32_MAX;
@@ -72,7 +84,9 @@ hami_vkQueueSubmit(VkQueue queue, uint32_t submitCount,
     hami_device_dispatch_t d;
     if (hami_device_snapshot_for_queue(queue, &d) != 0 || !d.QueueSubmit)
         return VK_ERROR_DEVICE_LOST;
-    if (submitCount > 0) wait_before_submit(&d, submit_mask(submitCount, pSubmits));
+    if (submitCount > 0 && pSubmits != NULL) {
+        wait_before_submit(&d, submit_mask(submitCount, pSubmits));
+    }
     return d.QueueSubmit(queue, submitCount, pSubmits, fence);
 }
 
@@ -82,6 +96,8 @@ hami_vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
     hami_device_dispatch_t d;
     if (hami_device_snapshot_for_queue(queue, &d) != 0 || !d.QueueSubmit2)
         return VK_ERROR_DEVICE_LOST;
-    if (submitCount > 0) wait_before_submit(&d, submit2_mask(submitCount, pSubmits));
+    if (submitCount > 0 && pSubmits != NULL) {
+        wait_before_submit(&d, submit2_mask(submitCount, pSubmits));
+    }
     return d.QueueSubmit2(queue, submitCount, pSubmits, fence);
 }

@@ -293,6 +293,58 @@ int main(void) {
               g_resolved_calls == resolved,
           "a group whose creator is not resolved yet waits for the member a submit selects");
 
+    /* NULL output pointer in queue snapshot helper must return -1 cleanly. */
+    CHECK(hami_device_snapshot_for_queue((VkQueue)queue_a, NULL) == -1,
+          "hami_device_snapshot_for_queue rejects NULL out");
+
+    /* NULL pSubmits with submitCount > 0 must forward without crashing. */
+    reset(30000);
+    hami_vkQueueSubmit((VkQueue)queue_a, 1, NULL, fence);
+    CHECK(g_delay_calls == 0 && g_sleeps == 0 && g_next_calls == 1,
+          "vkQueueSubmit forwards NULL pSubmits without crashing");
+
+    reset(30000);
+    hami_vkQueueSubmit2((VkQueue)queue_a, 1, NULL, fence);
+    CHECK(g_delay_calls == 0 && g_sleeps == 0 && g_next_calls == 1,
+          "vkQueueSubmit2 forwards NULL pSubmits without crashing");
+
+    /* NULL device-mask / command-buffer arrays must not crash and default to device 0. */
+    VkDeviceGroupSubmitInfo null_masks = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO,
+                                          .commandBufferCount = 1,
+                                          .pCommandBufferDeviceMasks = NULL};
+    VkSubmitInfo null_masks_submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &null_masks,
+                                      .commandBufferCount = 1};
+    reset(10000);
+    g_member_delay_us = 40000;
+    hami_vkQueueSubmit((VkQueue)queue_i, 1, &null_masks_submit, fence);
+    CHECK(g_delay_devs == 1u && g_slept_before_next == 10000 && g_next_calls == 1,
+          "NULL pCommandBufferDeviceMasks defaults safely to device 0");
+
+    VkSubmitInfo2 null_cb_submit2 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                                     .commandBufferInfoCount = 1,
+                                     .pCommandBufferInfos = NULL};
+    reset(10000);
+    g_member_delay_us = 40000;
+    hami_vkQueueSubmit2((VkQueue)queue_i, 1, &null_cb_submit2, fence);
+    CHECK(g_delay_devs == 1u && g_slept_before_next == 10000 && g_next_calls == 1,
+          "NULL pCommandBufferInfos defaults safely to device 0");
+
+    /* A batch with empty or zero VkDeviceGroupSubmitInfo masks still targets device 0
+     * alongside another batch targeting a different group member. */
+    uint32_t zero_mask = 0;
+    VkDeviceGroupSubmitInfo zero_group = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO,
+                                          .commandBufferCount = 1,
+                                          .pCommandBufferDeviceMasks = &zero_mask};
+    VkSubmitInfo mixed_submits[2] = {
+        {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &zero_group, .commandBufferCount = 1},
+        {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &group_info, .commandBufferCount = 1},
+    };
+    reset(50000);
+    g_member_delay_us = 10000;
+    hami_vkQueueSubmit((VkQueue)queue_i, 2, mixed_submits, fence);
+    CHECK(g_delay_devs == (1u | 1u << MEMBER_DEV) && g_slept_before_next == 50000,
+          "zero device mask still charges device 0 alongside another member batch");
+
     printf("vulkan submit hook tests passed\n");
     return 0;
 }

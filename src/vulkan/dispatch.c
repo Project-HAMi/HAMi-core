@@ -194,7 +194,7 @@ int hami_device_snapshot(VkDevice dev, hami_device_dispatch_t *out) {
 int hami_device_snapshot_for_queue(VkQueue queue, hami_device_dispatch_t *out) {
     void *key = hami_dispatch_key(queue);
     int found = -1;
-    if (!key) return -1;
+    if (!key || !out) return -1;
     dispatch_lock();
     for (hami_device_dispatch_t *p = g_dev_head; p; p = p->next) {
         if (p->key == key) {
