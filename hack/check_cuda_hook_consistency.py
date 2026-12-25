@@ -30,6 +30,9 @@ OPTIONAL_WRAPPER_SYMBOLS.add("cuGraphNodeGetParams")
 # Only called internally to read a launched CUkernel's local memory size.
 OPTIONAL_DLSYM_SYMBOLS.add("cuKernelGetAttribute")
 OPTIONAL_WRAPPER_SYMBOLS.add("cuKernelGetAttribute")
+# Only called internally to check a cooperative launch before raising its stack.
+OPTIONAL_DLSYM_SYMBOLS.add("cuOccupancyMaxActiveBlocksPerMultiprocessor")
+OPTIONAL_WRAPPER_SYMBOLS.add("cuOccupancyMaxActiveBlocksPerMultiprocessor")
 # Only called internally to identify CUDA 13+ managed/host memory pools.
 OPTIONAL_DLSYM_SYMBOLS.update({"cuMemGetDefaultMemPool", "cuMemGetMemPool"})
 OPTIONAL_WRAPPER_SYMBOLS.update({"cuMemGetDefaultMemPool", "cuMemGetMemPool"})

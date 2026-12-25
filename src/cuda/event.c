@@ -1,5 +1,6 @@
 #include <pthread.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
@@ -901,10 +902,10 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
  * While a capture is in progress nothing is changed, because a limit change
  * could invalidate it; the launch then grows the limit as without HAMi.
  *
- * The driver rejects a launch with an empty grid or block before it touches
- * the stack, so such a launch is passed through unchanged. Any other launch
- * the driver rejects after the raise gets the old limit back from
- * launch_finish_local_memory, which refunds the charge. */
+ * The driver rejects a launch past the device or kernel limits (launch_rejected)
+ * before it touches the stack, so such a launch is passed through unchanged.
+ * Any other launch the driver rejects after the raise gets the old limit back
+ * from launch_finish_local_memory, which refunds the charge. */
 #define LAUNCH_STACK_SLOTS 64
 typedef struct {
     CUfunction f;
@@ -1030,13 +1031,103 @@ static CUresult charge_stack_growth(CUcontext ctx, size_t need, launch_stack_rai
     return res;
 }
 
+static int launch_geometry_empty(const launch_geometry_t *geo) {
+    return geo != NULL && (geo->grid[0] == 0 || geo->grid[1] == 0 || geo->grid[2] == 0 ||
+                           geo->block[0] == 0 || geo->block[1] == 0 || geo->block[2] == 0);
+}
+
+static int launch_geometry_cooperative(const launch_geometry_t *geo) {
+    if (geo->cooperative) {
+        return 1;
+    }
+    for (unsigned int i = 0; geo->attrs != NULL && i < geo->num_attrs; i++) {
+        if (geo->attrs[i].id == CU_LAUNCH_ATTRIBUTE_COOPERATIVE &&
+            geo->attrs[i].value.cooperative) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int device_attribute(CUdevice_attribute attr, CUdevice dev, int *value) {
+    return CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetAttribute) != NULL &&
+           CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetAttribute, value, attr, dev) ==
+               CUDA_SUCCESS;
+}
+
+/* An attribute of f, which the CUDA runtime passes as a CUkernel. */
+static int kernel_attribute(CUfunction f, CUfunction_attribute attr, CUdevice dev, int *value) {
+    if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuFuncGetAttribute, value, attr, f) ==
+        CUDA_SUCCESS) {
+        return 1;
+    }
+#if CUDA_VERSION >= 12000
+    return CUDA_FIND_ENTRY(cuda_library_entry, cuKernelGetAttribute) != NULL &&
+           CUDA_OVERRIDE_CALL(cuda_library_entry, cuKernelGetAttribute, value, attr,
+                              (CUkernel)f, dev) == CUDA_SUCCESS;
+#else
+    (void)dev;
+    return 0;
+#endif
+}
+
+/* Whether the driver refuses the launch before it touches the stack: a block
+ * or grid past the device limits, more threads per block than the kernel
+ * allows (its __launch_bounds__ or the device maximum), more dynamic shared
+ * memory than the kernel may use, or a cooperative grid larger than the
+ * device holds at once. Such a launch is left to the driver, which returns
+ * its own error, instead of a raise for it being refused or charged. A limit
+ * that cannot be read does not refuse. Reads the current context's device. */
+static int launch_rejected(CUfunction f, const launch_geometry_t *geo) {
+    static const CUdevice_attribute dims[6] = {
+        CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y,
+        CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
+        CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z,
+    };
+    CUdevice dev;
+    if (geo == NULL || CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetDevice, &dev) !=
+                           CUDA_SUCCESS) {
+        return 0;
+    }
+    const unsigned int size[6] = {geo->block[0], geo->block[1], geo->block[2],
+                                  geo->grid[0], geo->grid[1], geo->grid[2]};
+    int limit;
+    for (int i = 0; i < 6; i++) {
+        if (device_attribute(dims[i], dev, &limit) && limit > 0 && size[i] > (unsigned int)limit) {
+            return 1;
+        }
+    }
+    uint64_t threads = (uint64_t)geo->block[0] * geo->block[1] * geo->block[2];
+    if (kernel_attribute(f, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, dev, &limit) && limit > 0 &&
+        threads > (uint64_t)limit) {
+        return 1;
+    }
+    if (kernel_attribute(f, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, dev, &limit) &&
+        limit >= 0 && geo->shared > (unsigned int)limit) {
+        return 1;
+    }
+    int per_sm = 0;
+    int sms = 0;
+    if (threads <= INT_MAX && launch_geometry_cooperative(geo) &&
+        CUDA_FIND_ENTRY(cuda_library_entry, cuOccupancyMaxActiveBlocksPerMultiprocessor) != NULL &&
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuOccupancyMaxActiveBlocksPerMultiprocessor,
+                           &per_sm, f, (int)threads, (size_t)geo->shared) == CUDA_SUCCESS &&
+        device_attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev, &sms) && sms > 0) {
+        uint64_t blocks = (uint64_t)geo->grid[0] * geo->grid[1] * geo->grid[2];
+        if (blocks > (uint64_t)per_sm * (uint64_t)sms) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Raises the stack for a kernel in the current context, the launch context. */
-static CUresult raise_stack_for_launch(CUcontext ctx, size_t need, uint64_t gen,
-                                       int other_capture, launch_stack_raise_t *raise,
-                                       int *covered) {
+static CUresult raise_stack_for_launch(CUfunction f, const launch_geometry_t *geo, CUcontext ctx,
+                                       size_t need, uint64_t gen, int other_capture,
+                                       launch_stack_raise_t *raise, int *covered) {
     *covered = 0;
     if (other_capture) {
-        return charge_stack_growth(ctx, need, raise);
+        return launch_rejected(f, geo) ? CUDA_SUCCESS : charge_stack_growth(ctx, need, raise);
     }
     size_t stack = 0;
     if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit, &stack,
@@ -1044,6 +1135,9 @@ static CUresult raise_stack_for_launch(CUcontext ctx, size_t need, uint64_t gen,
         return CUDA_SUCCESS;
     }
     uint64_t expect = gen;
+    if (need > stack && launch_rejected(f, geo)) {
+        return CUDA_SUCCESS;
+    }
     if (need > stack) {
         uint64_t limit_before = atomic_load(&stack_limit_gen);
         int64_t charged = 0;
@@ -1096,12 +1190,12 @@ static int launch_context_device(CUcontext ctx, CUdevice *dev) {
     return ok;
 }
 
-CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, int empty_launch,
+CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, const launch_geometry_t *geo,
                                      launch_stack_raise_t *raise) {
     if (raise != NULL) {
         memset(raise, 0, sizeof(*raise));
     }
-    if (f == NULL || empty_launch ||
+    if (f == NULL || launch_geometry_empty(geo) ||
         CUDA_FIND_ENTRY(cuda_library_entry, cuFuncGetAttribute) == NULL ||
         CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetLimit) == NULL) {
         return CUDA_SUCCESS;
@@ -1167,7 +1261,7 @@ CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, int empty_la
         pushed = 1;
     }
     int covered = 0;
-    CUresult res = raise_stack_for_launch(ctx, (size_t)seen->local, gen, other_capture,
+    CUresult res = raise_stack_for_launch(f, geo, ctx, (size_t)seen->local, gen, other_capture,
                                           raise, &covered);
     if (pushed) {
         CUcontext popped;

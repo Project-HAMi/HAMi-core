@@ -25,11 +25,11 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
 }
 
 /* Its launch-time stack reservation is tested in test_module_accounting. */
-CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, int empty_launch,
+CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, const launch_geometry_t *geo,
                                      launch_stack_raise_t *raise) {
     (void)f;
     (void)stream;
-    (void)empty_launch;
+    (void)geo;
     if (raise != NULL) {
         raise->raised = 0;
     }

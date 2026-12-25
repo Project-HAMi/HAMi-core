@@ -302,9 +302,19 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
                                  CUresult (*call)(void *), void *arg);
 /* Before a launch, raises the stack limit to what the kernel needs through
  * cuCtxSetLimit, so the local memory the driver would add is charged
- * (src/cuda/event.c). A launch with an empty grid or block is left to the
- * driver. raise records a raise, so launch_finish_local_memory can put the
- * old limit back when the launch fails. */
+ * (src/cuda/event.c). A launch the driver refuses before it touches the
+ * stack (geo past the device or kernel limits) is left to the driver. raise
+ * records a raise, so launch_finish_local_memory can put the old limit back
+ * when the launch fails. */
+typedef struct {
+    unsigned int grid[3];
+    unsigned int block[3];
+    unsigned int shared;  /* dynamic shared memory, bytes */
+    int cooperative;      /* cuLaunchCooperativeKernel */
+    /* cuLaunchKernelEx attributes, read only when a raise is checked */
+    const CUlaunchAttribute *attrs;
+    unsigned int num_attrs;
+} launch_geometry_t;
 typedef struct {
     int raised;          /* the limit was raised for this launch */
     size_t old_stack;    /* the limit before the raise */
@@ -317,7 +327,7 @@ typedef struct {
     CUdevice dev;
     int pending;         /* holds a use of the context's pending stack growth */
 } launch_stack_raise_t;
-CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, int empty_launch,
+CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, const launch_geometry_t *geo,
                                      launch_stack_raise_t *raise);
 CUresult launch_finish_local_memory(const launch_stack_raise_t *raise, CUresult res);
 void module_context_created(CUcontext ctx, CUdevice dev);

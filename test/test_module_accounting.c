@@ -1450,6 +1450,13 @@ static int fake_is_kernel(CUfunction f) {
     return 0;
 }
 
+/* The kernel limits the fake driver reports and enforces (0: none set). */
+static CUfunction fake_limit_fn;
+static int fake_limit_max_threads;
+static int fake_limit_max_dyn_shared = -1;
+
+static int fake_func_attr(CUfunction f, CUfunction_attribute attrib);
+
 static int fake_local_of(CUfunction f) {
     for (int i = 0; i < FAKE_LOCAL_FNS; i++) {
         if (fake_local_fn[i] == f) {
@@ -1459,21 +1466,40 @@ static int fake_local_of(CUfunction f) {
     return 0;
 }
 
-/* Like the driver, it rejects a CUkernel; cuKernelGetAttribute takes those. */
+static int fake_func_attr(CUfunction f, CUfunction_attribute attrib) {
+    if (attrib == CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES) {
+        return fake_local_of(f);
+    }
+    if (f == fake_limit_fn && attrib == CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK) {
+        return fake_limit_max_threads;
+    }
+    if (f == fake_limit_fn && attrib == CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES &&
+        fake_limit_max_dyn_shared >= 0) {
+        return fake_limit_max_dyn_shared;
+    }
+    return 0;
+}
+
+/* Like the driver, it rejects a CUkernel; cuKernelGetAttribute takes those.
+ * The counters count local memory reads. */
 static CUresult stub_func_get_attribute(int *pi, CUfunction_attribute attrib, CUfunction f) {
-    func_attr_calls++;
+    if (attrib == CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES) {
+        func_attr_calls++;
+    }
     if (fake_is_kernel(f)) {
         return CUDA_ERROR_INVALID_HANDLE;
     }
-    *pi = attrib == CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES ? fake_local_of(f) : 0;
+    *pi = fake_func_attr(f, attrib);
     return CUDA_SUCCESS;
 }
 
 static CUresult stub_kernel_get_attribute(int *pi, CUfunction_attribute attrib, CUkernel k,
                                           CUdevice dev) {
     (void)dev;
-    kernel_attr_calls++;
-    *pi = attrib == CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES ? fake_local_of((CUfunction)k) : 0;
+    if (attrib == CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES) {
+        kernel_attr_calls++;
+    }
+    *pi = fake_func_attr((CUfunction)k, attrib);
     return CUDA_SUCCESS;
 }
 
@@ -1483,8 +1509,50 @@ static int fake_sm_count = 1;
 
 static CUresult stub_device_get_attribute(int *pi, CUdevice_attribute attrib, CUdevice dev) {
     (void)dev;
-    *pi = attrib == CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT ? fake_sm_count
-        : attrib == CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR ? 1024 : 0;
+    switch (attrib) {
+    case CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: *pi = fake_sm_count; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR: *pi = 1024; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X: *pi = 1024; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y: *pi = 1024; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z: *pi = 64; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X: *pi = 2147483647; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y: *pi = 65535; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z: *pi = 65535; break;
+    default: *pi = 0; break;
+    }
+    return CUDA_SUCCESS;
+}
+
+/* Blocks of a kernel one SM holds at once, for cooperative launches. */
+static int fake_blocks_per_sm = 2;
+
+static CUresult stub_occupancy(int *blocks, CUfunction f, int threads, size_t shared) {
+    (void)f; (void)threads; (void)shared;
+    *blocks = fake_blocks_per_sm;
+    return CUDA_SUCCESS;
+}
+
+/* With fake_check_limits set, the fake driver refuses a launch past the
+ * device or kernel limits before it touches the stack, as the driver does. */
+static int fake_check_limits;
+
+static CUresult fake_launch_check(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
+                                  unsigned int bx, unsigned int by, unsigned int bz,
+                                  unsigned int shared, int cooperative) {
+    if (!fake_check_limits) {
+        return CUDA_SUCCESS;
+    }
+    uint64_t threads = (uint64_t)bx * by * bz;
+    int max_threads = fake_func_attr(f, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK);
+    if (bx > 1024 || by > 1024 || bz > 64 || gy > 65535 || gz > 65535 || threads > 1024 ||
+        (max_threads > 0 && threads > (uint64_t)max_threads) ||
+        (f == fake_limit_fn && fake_limit_max_dyn_shared >= 0 &&
+         shared > (unsigned int)fake_limit_max_dyn_shared)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (cooperative && (uint64_t)gx * gy * gz > (uint64_t)fake_blocks_per_sm * fake_sm_count) {
+        return CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE;
+    }
     return CUDA_SUCCESS;
 }
 
@@ -1514,10 +1582,14 @@ static CUresult stub_launch_kernel(CUfunction f, unsigned int gx, unsigned int g
                                    unsigned int gz, unsigned int bx, unsigned int by,
                                    unsigned int bz, unsigned int shared, CUstream stream,
                                    void **params, void **extra) {
-    (void)shared; (void)params; (void)extra;
+    (void)params; (void)extra;
     launch_calls++;
     if (fake_empty_launch(gx, gy, gz, bx, by, bz)) {
         return CUDA_ERROR_INVALID_VALUE;
+    }
+    CUresult limits = fake_launch_check(f, gx, gy, gz, bx, by, bz, shared, 0);
+    if (limits != CUDA_SUCCESS) {
+        return limits;
     }
     if (fake_fail_samples_from_dispatch) {
         fake_fail_samples_from_dispatch = 0;
@@ -1551,6 +1623,17 @@ static CUresult stub_launch_kernel_ex(const CUlaunchConfig *config, CUfunction f
                           config->blockDimX, config->blockDimY, config->blockDimZ)) {
         return CUDA_ERROR_INVALID_VALUE;
     }
+    int cooperative = 0;
+    for (unsigned int i = 0; config->attrs != NULL && i < config->numAttrs; i++) {
+        cooperative |= config->attrs[i].id == CU_LAUNCH_ATTRIBUTE_COOPERATIVE &&
+                       config->attrs[i].value.cooperative;
+    }
+    CUresult limits = fake_launch_check(f, config->gridDimX, config->gridDimY, config->gridDimZ,
+                                        config->blockDimX, config->blockDimY, config->blockDimZ,
+                                        config->sharedMemBytes, cooperative);
+    if (limits != CUDA_SUCCESS) {
+        return limits;
+    }
     if (next_launch_result != CUDA_SUCCESS) {
         return next_launch_result;
     }
@@ -1563,10 +1646,14 @@ static CUresult stub_launch_cooperative(CUfunction f, unsigned int gx, unsigned 
                                         unsigned int gz, unsigned int bx, unsigned int by,
                                         unsigned int bz, unsigned int shared, CUstream stream,
                                         void **params) {
-    (void)shared; (void)params;
+    (void)params;
     launch_calls++;
     if (fake_empty_launch(gx, gy, gz, bx, by, bz)) {
         return CUDA_ERROR_INVALID_VALUE;
+    }
+    CUresult limits = fake_launch_check(f, gx, gy, gz, bx, by, bz, shared, 1);
+    if (limits != CUDA_SUCCESS) {
+        return limits;
     }
     if (next_launch_result != CUDA_SUCCESS) {
         return next_launch_result;
@@ -4159,6 +4246,92 @@ static int test_launch_local_memory_shared_pending_growth(void) {
     return 0;
 }
 
+/* A launch past the device or kernel limits gets the driver's own error, not
+ * an out-of-memory refusal, even when the kernel's stack would not fit the
+ * quota: an oversized block, a block past __launch_bounds__, too much
+ * dynamic shared memory, a cooperative grid larger than the device holds.
+ * The limit is not touched. A valid launch is still refused. */
+static int test_launch_local_memory_rejected_by_limits(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    current_ctx = (CUcontext)(uintptr_t)0xf00;
+    fake_stack_limit = 1024;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGetAttribute)].fn_ptr =
+        (void *)stub_device_get_attribute;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuOccupancyMaxActiveBlocksPerMultiprocessor)].fn_ptr =
+        (void *)stub_occupancy;
+    fake_check_limits = 1;
+    CUfunction huge = (CUfunction)(uintptr_t)0x8500;
+    set_fake_local(huge, 1024 * 1024);
+    fake_limit_fn = huge;
+    fake_limit_max_threads = 128;          /* __launch_bounds__(128) */
+    fake_limit_max_dyn_shared = 48 * 1024;
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    uint64_t refusals = limit_refusals(TEST_DEV);
+    int sets = ctx_set_limit_calls;
+
+    REQUIRE(cuLaunchKernel(huge, 1, 1, 1, 4096, 1, 1, 0, NULL, NULL, NULL) ==
+            CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(cuLaunchKernel(huge, 1, 1, 1, 64, 32, 1, 0, NULL, NULL, NULL) ==
+            CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(cuLaunchKernel(huge, 1, 1, 1, 1, 1, 65, 0, NULL, NULL, NULL) ==
+            CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(cuLaunchKernel(huge, 1, 65536, 1, 1, 1, 1, 0, NULL, NULL, NULL) ==
+            CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(cuLaunchKernel(huge, 1, 1, 1, 256, 1, 1, 0, NULL, NULL, NULL) ==
+            CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(cuLaunchKernel(huge, 1, 1, 1, 128, 1, 1, 128 * 1024, NULL, NULL, NULL) ==
+            CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(cuLaunchKernel_ptsz(huge, 1, 1, 1, 256, 1, 1, 0, NULL, NULL, NULL) ==
+            CUDA_ERROR_INVALID_VALUE);
+    CUlaunchConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.gridDimX = cfg.gridDimY = cfg.gridDimZ = 1;
+    cfg.blockDimX = 4096;
+    cfg.blockDimY = cfg.blockDimZ = 1;
+    REQUIRE(cuLaunchKernelEx(&cfg, huge, NULL, NULL) == CUDA_ERROR_INVALID_VALUE);
+    cfg.blockDimX = 128;
+    cfg.sharedMemBytes = 128 * 1024;
+    REQUIRE(cuLaunchKernelEx(&cfg, huge, NULL, NULL) == CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(cuLaunchCooperativeKernel(huge, 1, 1, 1, 256, 1, 1, 0, NULL, NULL) ==
+            CUDA_ERROR_INVALID_VALUE);
+    /* One SM holds 2 blocks: a cooperative grid of 3 cannot run. */
+    REQUIRE(cuLaunchCooperativeKernel(huge, 3, 1, 1, 128, 1, 1, 0, NULL, NULL) ==
+            CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE);
+    CUlaunchAttribute coop;
+    memset(&coop, 0, sizeof(coop));
+    coop.id = CU_LAUNCH_ATTRIBUTE_COOPERATIVE;
+    coop.value.cooperative = 1;
+    cfg.gridDimX = 3;
+    cfg.sharedMemBytes = 0;
+    cfg.attrs = &coop;
+    cfg.numAttrs = 1;
+    REQUIRE(cuLaunchKernelEx(&cfg, huge, NULL, NULL) == CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE);
+    REQUIRE(ctx_set_limit_calls == sets);
+    REQUIRE(fake_stack_limit == 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    REQUIRE(limit_refusals(TEST_DEV) == refusals);
+
+    /* Within the limits the launch is valid, and its stack does not fit. */
+    REQUIRE(cuLaunchKernel(huge, 1, 1, 1, 128, 1, 1, 48 * 1024, NULL, NULL, NULL) ==
+            CUDA_ERROR_OUT_OF_MEMORY);
+    cfg.gridDimX = 2;
+    REQUIRE(cuLaunchKernelEx(&cfg, huge, NULL, NULL) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(cuLaunchCooperativeKernel(huge, 2, 1, 1, 128, 1, 1, 0, NULL, NULL) ==
+            CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(limit_refusals(TEST_DEV) == refusals + 3);
+    REQUIRE(fake_stack_limit == 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+
+    fake_check_limits = 0;
+    fake_limit_fn = NULL;
+    fake_limit_max_threads = 0;
+    fake_limit_max_dyn_shared = -1;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuOccupancyMaxActiveBlocksPerMultiprocessor)].fn_ptr =
+        NULL;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGetAttribute)].fn_ptr = NULL;
+    return 0;
+}
+
 /* A limit another thread sets while the launch is dispatched is kept when
  * the launch fails: the rollback only undoes this launch's own raise. */
 static int test_launch_local_memory_rollback_keeps_other_change(void) {
@@ -4674,6 +4847,8 @@ static int run_tests(void) {
                                      "launch_local_memory_rollback_refunds_charge");
     extra_fails += run_isolated_case(test_launch_local_memory_shared_pending_growth,
                                      "launch_local_memory_shared_pending_growth");
+    extra_fails += run_isolated_case(test_launch_local_memory_rejected_by_limits,
+                                     "launch_local_memory_rejected_by_limits");
 #endif
     REQUIRE(extra_fails == 0);
 

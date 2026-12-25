@@ -220,6 +220,7 @@ typedef enum {
     CUDA_OVERRIDE_ENUM(cuLibraryEnumerateKernels),
     CUDA_OVERRIDE_ENUM(cuKernelGetFunction),
     CUDA_OVERRIDE_ENUM(cuKernelGetAttribute),
+    CUDA_OVERRIDE_ENUM(cuOccupancyMaxActiveBlocksPerMultiprocessor),
     CUDA_OVERRIDE_ENUM(cuModuleGetLoadingMode),
     CUDA_OVERRIDE_ENUM(cuLibraryGetKernelCount),
     CUDA_OVERRIDE_ENUM(cuLibraryGetGlobal),
