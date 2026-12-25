@@ -129,7 +129,7 @@ CUresult cuDeviceGetTexture1DLinearMaxWidth(size_t *maxWidthInElements, CUarray_
 
 CUresult cuDeviceSetMemPool(CUdevice dev, CUmemoryPool pool) {
     LOG_DEBUG("cuDeviceSetMemPool");
-    return CUDA_OVERRIDE_CALL(cuda_library_entry,cuDeviceSetMemPool,dev,pool);
+    return set_device_mem_pool_raw(dev, pool);
 }
 
 CUresult cuFlushGPUDirectRDMAWrites(CUflushGPUDirectRDMAWritesTarget target, CUflushGPUDirectRDMAWritesScope scope) {

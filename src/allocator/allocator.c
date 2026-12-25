@@ -2551,11 +2551,10 @@ static void async_pool_limit_release(CUdevice dev, CUmemoryPool pool, size_t siz
     }
 }
 
-void async_pool_limit_forget(CUmemoryPool pool) {
+static void async_pool_limit_forget_locked(CUmemoryPool pool) {
     if (pool == NULL) {
         return;
     }
-    pthread_mutex_lock(&mutex);
     async_pool_limit_entry **pp = &async_pool_limits;
     while (*pp != NULL) {
         async_pool_limit_entry *cur = *pp;
@@ -2566,6 +2565,14 @@ void async_pool_limit_forget(CUmemoryPool pool) {
             pp = &(*pp)->next;
         }
     }
+}
+
+void async_pool_limit_forget(CUmemoryPool pool) {
+    if (pool == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&mutex);
+    async_pool_limit_forget_locked(pool);
     pthread_mutex_unlock(&mutex);
 }
 
@@ -2735,6 +2742,19 @@ int add_chunk_async(CUdeviceptr *address, size_t size, CUstream hStream) {
     if (reserve_device_memory(dev, size) != CUDA_SUCCESS)
         return CUDA_ERROR_OUT_OF_MEMORY;
 
+    /* Resolve the stream device's current pool once up front and allocate
+     * directly from that pool handle so driver allocation and high-water
+     * accounting always target the same pool under concurrent switches. */
+    CUmemoryPool pool;
+    res = CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetMemPool) == NULL
+        ? CUDA_ERROR_NOT_SUPPORTED
+        : CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetMemPool, &pool, dev);
+    if (res != CUDA_SUCCESS) {
+        LOG_ERROR("cuDeviceGetMemPool failed res=%d", res);
+        release_device_memory(dev, size);
+        return res;
+    }
+
     allocated_list_entry *e;
     if (new_allocated_list_entry(&e, addr, size, dev) != 0) {
         release_device_memory(dev, size);
@@ -2746,25 +2766,18 @@ int add_chunk_async(CUdeviceptr *address, size_t size, CUstream hStream) {
         free_untracked_async_entry(e, hStream, 0);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemAllocAsync, &e->entry->address, size, hStream);
+    /* Callers hold mutex (serializing cuDeviceSetMemPool and cuMemPoolDestroy);
+     * the cuMemAllocAsync fallback is only for partial unit-test stub tables. */
+    res = CUDA_FIND_ENTRY(cuda_library_entry, cuMemAllocFromPoolAsync) != NULL
+        ? CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemAllocFromPoolAsync,
+                             &e->entry->address, size, pool, hStream)
+        : CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemAllocAsync,
+                             &e->entry->address, size, hStream);
     if (res != CUDA_SUCCESS) {
         LOG_ERROR("cuMemAllocAsync failed res=%d", res);
         free(spare);
         free_untracked_async_entry(e, hStream, 0);
         release_device_memory(dev, size);
-        return res;
-    }
-    /* cuMemAllocAsync draws from the stream device's current pool. */
-    CUmemoryPool pool;
-    res = CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetMemPool) == NULL
-        ? CUDA_ERROR_NOT_SUPPORTED
-        : CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetMemPool, &pool, dev);
-    if (res != CUDA_SUCCESS) {
-        LOG_ERROR("cuDeviceGetMemPool failed res=%d", res);
-        free(spare);
-        if (free_untracked_async_entry(e, hStream, 1) == CUDA_SUCCESS) {
-            release_device_memory(dev, size);
-        }
         return res;
     }
     CUdeviceptr allocated = e->entry->address;
@@ -2982,6 +2995,36 @@ int allocate_from_pool_async_raw(CUdeviceptr *dptr, size_t size, CUmemoryPool po
     memory_op_leave();
     module_graph_leave();
     return tmp;
+}
+
+CUresult set_device_mem_pool_raw(CUdevice dev, CUmemoryPool pool) {
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceSetMemPool) == NULL) {
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    CUresult res;
+    no_cancel_enter();
+    pthread_mutex_lock(&mutex);
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceSetMemPool, dev, pool);
+    pthread_mutex_unlock(&mutex);
+    no_cancel_leave();
+    return res;
+}
+
+CUresult destroy_mem_pool_raw(CUmemoryPool pool) {
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemPoolDestroy) == NULL) {
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    CUresult res;
+    no_cancel_enter();
+    pthread_mutex_lock(&mutex);
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolDestroy, pool);
+    if (res == CUDA_SUCCESS) {
+        mem_pool_forget(pool);
+        async_pool_limit_forget_locked(pool);
+    }
+    pthread_mutex_unlock(&mutex);
+    no_cancel_leave();
+    return res;
 }
 
 /* A NULL handle marks a context limit's reservation (see

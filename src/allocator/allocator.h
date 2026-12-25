@@ -391,6 +391,8 @@ void vmm_unmapped(CUdeviceptr ptr, size_t size);
 CUresult resolve_stream_device(CUstream stream, CUdevice *dev);
 int allocate_async_raw(CUdeviceptr *dptr, size_t size, CUstream hStream);
 int allocate_from_pool_async_raw(CUdeviceptr *dptr, size_t size, CUmemoryPool pool, CUstream hStream);
+CUresult set_device_mem_pool_raw(CUdevice dev, CUmemoryPool pool);
+CUresult destroy_mem_pool_raw(CUmemoryPool pool);
 int free_raw_async(CUdeviceptr dptr, CUstream hStream);
 typedef struct mem_pool_device_entry mem_pool_device_entry;
 mem_pool_device_entry *mem_pool_prepare_device(CUdevice dev);

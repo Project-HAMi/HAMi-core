@@ -626,7 +626,7 @@ static void test_failure_paths_no_leaks(allocated_list *list) {
     check_eq("pool async driver-fail free calls", g_free_calls, 0);
     check_u64("pool async driver-fail ptr untouched", ptr, 0xbeefULL);
 
-    /* 3. cuDeviceGetMemPool failure frees GPU alloc and list entry. */
+    /* 3. cuDeviceGetMemPool failure rejects before touching the driver. */
     reset_state(list);
     g_limit[1] = 100 * MIB;
     g_get_pool_result = CUDA_ERROR_INVALID_VALUE;
@@ -635,12 +635,13 @@ static void test_failure_paths_no_leaks(allocated_list *list) {
     res = cuMemAllocAsync(&ptr, 4 * MIB, g_stream1);
     leaked = heap_track_end();
     check_eq("get-pool fail status", res, CUDA_ERROR_INVALID_VALUE);
+    check_eq("get-pool fail driver allocs", g_alloc_calls + g_pool_alloc_calls, 0);
     check_u64("get-pool fail refunded", g_usage[1], 0);
     check_eq("get-pool fail heap leaks", leaked, 0);
-    check_eq("get-pool fail gpu free calls", g_free_calls, 1);
+    check_eq("get-pool fail gpu free calls", g_free_calls, 0);
     check_u64("get-pool fail ptr untouched", ptr, 0xbeefULL);
 
-    /* 3b. Without a rollback free, the device allocation may still be live. */
+    /* 3b. Even without cuMemFreeAsync, pre-alloc pool failure allocates nothing. */
     reset_state(list);
     g_limit[1] = 100 * MIB;
     g_get_pool_result = CUDA_ERROR_INVALID_VALUE;
@@ -648,7 +649,7 @@ static void test_failure_paths_no_leaks(allocated_list *list) {
     res = cuMemAllocAsync(&ptr, 4 * MIB, g_stream1);
     cuda_library_entry[OVERRIDE_cuMemFreeAsync].fn_ptr = stub_cuMemFreeAsync;
     check_eq("get-pool missing free status", res, CUDA_ERROR_INVALID_VALUE);
-    check_u64("get-pool missing free retained", g_usage[1], 4 * MIB);
+    check_u64("get-pool missing free unallocated", g_usage[1], 0);
 
     /* 4. cuMemPoolGetAttribute failure frees GPU alloc and list entry. */
     reset_state(list);
@@ -664,7 +665,16 @@ static void test_failure_paths_no_leaks(allocated_list *list) {
     check_eq("pool-attr fail gpu free calls", g_free_calls, 1);
     check_u64("pool-attr fail ptr untouched", ptr, 0xbeefULL);
 
-    /* 4b. A failed rollback keeps the quota but releases host entries. */
+    /* 4b. A failed or missing rollback keeps the quota but releases host entries. */
+    reset_state(list);
+    g_limit[1] = 100 * MIB;
+    g_pool_attr_result = CUDA_ERROR_INVALID_VALUE;
+    cuda_library_entry[OVERRIDE_cuMemFreeAsync].fn_ptr = NULL;
+    res = cuMemAllocAsync(&ptr, 4 * MIB, g_stream1);
+    cuda_library_entry[OVERRIDE_cuMemFreeAsync].fn_ptr = stub_cuMemFreeAsync;
+    check_eq("pool-attr missing free status", res, CUDA_ERROR_INVALID_VALUE);
+    check_u64("pool-attr missing free retained", g_usage[1], 4 * MIB);
+
     reset_state(list);
     g_limit[1] = 100 * MIB;
     g_pool_attr_result = CUDA_ERROR_INVALID_VALUE;
@@ -689,7 +699,8 @@ static void test_failure_paths_no_leaks(allocated_list *list) {
         leaked = heap_track_end();
         check_eq("alloc async malloc-fail status", res,
                  CUDA_ERROR_OUT_OF_MEMORY);
-        check_eq("alloc async malloc-fail driver calls", g_alloc_calls, 0);
+        check_eq("alloc async malloc-fail driver calls",
+                 g_alloc_calls + g_pool_alloc_calls, 0);
         check_eq("alloc async malloc-fail heap leaks", leaked, 0);
         check_u64("alloc async malloc-fail refunded", g_usage[0] + g_usage[1], 0);
         check_u64("alloc async malloc-fail ptr untouched", ptr, 0xbeefULL);
