@@ -1580,6 +1580,14 @@ void graph_capture_finish(uint64_t token) {
     graph_unlock();
 }
 
+/** Whether a stream capture is being set up or running anywhere in the process. */
+int graph_capture_in_progress(void) {
+    graph_lock();
+    int busy = capture_links != NULL;
+    graph_unlock();
+    return busy;
+}
+
 /** Record a successful capture or discard its scope after native failure. */
 void graph_capture_started(uint64_t token, CUresult result) {
     if (result != CUDA_SUCCESS) {
