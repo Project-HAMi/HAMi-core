@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -221,6 +222,84 @@ static void test_basic_contract(const char *path) {
     errno = 0;
     check(hostpid_fallback_lock_release() == -1 && errno == ENOLCK,
           "release without owner fails");
+}
+
+/* CUDA's postInit and the Vulkan probe can take the lock from two threads. */
+struct thread_race {
+    const char *path;
+    int holders;
+    int overlap;
+    int release_failures;
+};
+
+static void *race_thread(void *arg) {
+    struct thread_race *race = arg;
+    int i;
+
+    for (i = 0; i < 2000; i++) {
+        if (hostpid_fallback_lock_acquire_at(race->path, getuid(), 5) != 0) {
+            continue;
+        }
+        if (__atomic_add_fetch(&race->holders, 1, __ATOMIC_ACQ_REL) != 1) {
+            __atomic_store_n(&race->overlap, 1, __ATOMIC_RELEASE);
+        }
+        __atomic_sub_fetch(&race->holders, 1, __ATOMIC_ACQ_REL);
+        if (hostpid_fallback_lock_release() != 0) {
+            __atomic_add_fetch(&race->release_failures, 1, __ATOMIC_RELAXED);
+        }
+    }
+    return NULL;
+}
+
+static void *read_held_flag(void *arg) {
+    *(int *)arg = hostpid_fallback_lock_held_by_this_thread();
+    return NULL;
+}
+
+static void test_held_by_this_thread(const char *path) {
+    pthread_t other;
+    pid_t child;
+    int other_sees = -1;
+
+    check(hostpid_fallback_lock_held_by_this_thread() == 0, "no thread holds the lock before acquire");
+    check(hostpid_fallback_lock_acquire_at(path, getuid(), 500) == 0, "held flag acquire");
+    check(hostpid_fallback_lock_held_by_this_thread() == 1, "the acquiring thread holds the lock");
+    check(pthread_create(&other, NULL, read_held_flag, &other_sees) == 0 &&
+          pthread_join(other, NULL) == 0, "held flag thread");
+    check(other_sees == 0, "another thread does not hold the lock");
+    child = fork();
+    check(child >= 0, "held flag fork");
+    if (child == 0) {
+        hostpid_fallback_lock_after_fork();
+        _exit(hostpid_fallback_lock_held_by_this_thread() == 0 ? 0 : 1);
+    }
+    check(wait_for_child(child, 0) == 0, "a forked child does not hold the lock");
+    check(hostpid_fallback_lock_release() == 0, "held flag release");
+    check(hostpid_fallback_lock_held_by_this_thread() == 0, "a released lock is not held");
+}
+
+static void test_two_threads(const char *path) {
+    struct thread_race race = {.path = path};
+    pthread_t threads[4];
+    int started[4];
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        started[i] = pthread_create(&threads[i], NULL, race_thread, &race) == 0;
+        check(started[i], "race thread starts");
+    }
+    for (i = 0; i < 4; i++) {
+        if (started[i]) {
+            pthread_join(threads[i], NULL);
+        }
+    }
+    check(!race.overlap, "one thread holds the lock at a time");
+    check(race.release_failures == 0, "each holder releases its own lock");
+    check(hostpid_fallback_lock_active_fd() == -1,
+          "no descriptor is left after the threads");
+    check(hostpid_fallback_lock_acquire_at(path, getuid(), 500) == 0,
+          "the lock is free after the threads");
+    hostpid_fallback_lock_release();
 }
 
 static void test_live_holder_timeout(const char *path) {
@@ -850,6 +929,45 @@ static void test_release_with_inherited_descriptor(const char *path) {
           "inherited descriptor child reaped");
 }
 
+static pid_t timeout_keeper = -1;
+
+static void fork_keeper_then_pass_deadline(void) {
+    const struct timespec past_deadline = {.tv_sec = 0, .tv_nsec = 300 * 1000 * 1000};
+
+    timeout_keeper = fork();
+    if (timeout_keeper == 0) {
+        /* No after_fork call: like a child forked before the descriptor was
+         * recorded, this one keeps it. */
+        alarm(10);
+        sleep(9);
+        _exit(0);
+    }
+    nanosleep(&past_deadline, NULL);
+}
+
+static void test_timeout_after_flock_with_inherited_descriptor(const char *path) {
+    pid_t contender;
+    int result;
+
+    hostpid_fallback_lock_set_after_flock_hook(fork_keeper_then_pass_deadline);
+    result = hostpid_fallback_lock_acquire_at(path, getuid(), 100);
+    check(result != 0 && errno == ETIMEDOUT,
+          "an acquire that passes its deadline after flock times out");
+    hostpid_fallback_lock_set_after_flock_hook(NULL);
+    check(timeout_keeper > 0, "timeout keeper fork");
+    contender = fork();
+    check(contender >= 0, "timeout contender fork");
+    if (contender == 0) {
+        _exit(child_acquire(path, 2000));
+    }
+    check(wait_for_child(contender, 0) == 0,
+          "lock is free after a timed out acquire while a child holds the descriptor");
+    if (timeout_keeper > 0) {
+        check(kill(timeout_keeper, SIGKILL) == 0, "timeout keeper killed");
+        check(waitpid(timeout_keeper, NULL, 0) == timeout_keeper, "timeout keeper reaped");
+    }
+}
+
 static int child_shared(const char *path, int expected_errno) {
     struct timespec deadline;
     hostpid_fallback_lock_after_fork();
@@ -988,6 +1106,8 @@ int main(int argc, char **argv) {
 
     test_absolute_deadline_api(path);
     test_basic_contract(path);
+    test_two_threads(path);
+    test_held_by_this_thread(path);
     test_shared_sizing_lock(path);
     test_deadline_validation(path);
     test_strict_validation();
@@ -999,6 +1119,7 @@ int main(int argc, char **argv) {
     test_fork_cleanup(path);
     test_holder_death_with_live_child(path);
     test_release_with_inherited_descriptor(path);
+    test_timeout_after_flock_with_inherited_descriptor(path);
     test_exec_cleanup(path, argv[0]);
     test_permission_change_while_waiting(path);
     test_path_replacement(path);

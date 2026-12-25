@@ -20,13 +20,21 @@
 #define HOSTPID_FALLBACK_LOCK_MAX_RETRY_US 100000U
 
 static int active_lock_fd = -1;
+/* Set on the thread that holds the lock, so only other threads wait for it. */
+static __thread int held_by_this_thread;
 
 #ifdef HOSTPID_FALLBACK_LOCK_TESTING
 static hostpid_fallback_lock_test_hook before_flock_hook;
+static hostpid_fallback_lock_test_hook after_flock_hook;
 
 void hostpid_fallback_lock_set_before_flock_hook(
     hostpid_fallback_lock_test_hook hook) {
     before_flock_hook = hook;
+}
+
+void hostpid_fallback_lock_set_after_flock_hook(
+    hostpid_fallback_lock_test_hook hook) {
+    after_flock_hook = hook;
 }
 #endif
 
@@ -372,9 +380,10 @@ static int validate_lock_object(int fd, const char *path,
 }
 
 static void discard_active_fd(int fd) {
-    if (active_lock_fd == fd) {
-        active_lock_fd = -1;
-    }
+    int expected = fd;
+
+    __atomic_compare_exchange_n(&active_lock_fd, &expected, -1, 0,
+                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     close(fd);
 }
 
@@ -416,12 +425,15 @@ static int acquire_unlocked(const char *path, uid_t trusted_owner,
         errno = saved_errno;
         return -1;
     }
-    if (active_lock_fd != -1) {
+    /* Another thread may take it at the same time: claim it in one step. */
+    int unclaimed = -1;
+
+    if (!__atomic_compare_exchange_n(&active_lock_fd, &unclaimed, fd, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         close(fd);
         errno = EDEADLK;
         return -1;
     }
-    active_lock_fd = fd;
 #ifdef HOSTPID_FALLBACK_LOCK_TESTING
     if (before_flock_hook != NULL) {
         before_flock_hook();
@@ -439,12 +451,19 @@ static int acquire_unlocked(const char *path, uid_t trusted_owner,
             return -1;
         }
         if (flock(fd, operation | LOCK_NB) == 0) {
+#ifdef HOSTPID_FALLBACK_LOCK_TESTING
+            if (after_flock_hook != NULL) {
+                after_flock_hook();
+            }
+#endif
             expired = deadline_expired(deadline);
             if (expired == 0) {
                 break;
             }
             int saved_errno = errno;
 
+            /* A child may share this descriptor: closing ours alone would not free it. */
+            flock(fd, LOCK_UN);
             discard_active_fd(fd);
             errno = saved_errno;
             return -1;
@@ -480,6 +499,7 @@ static int acquire_unlocked(const char *path, uid_t trusted_owner,
         errno = saved_errno;
         return -1;
     }
+    held_by_this_thread = 1;
     return 0;
 }
 
@@ -542,15 +562,15 @@ int hostpid_fallback_lock_acquire_shared_until(const struct timespec *deadline) 
 }
 
 int hostpid_fallback_lock_release(void) {
-    int fd = active_lock_fd;
+    int fd = __atomic_exchange_n(&active_lock_fd, -1, __ATOMIC_ACQ_REL);
     int result = 0;
     int saved_errno = 0;
 
+    held_by_this_thread = 0;
     if (fd < 0) {
         errno = ENOLCK;
         return -1;
     }
-    active_lock_fd = -1;
     while (flock(fd, LOCK_UN) != 0) {
         if (errno != EINTR) {
             result = -1;
@@ -568,10 +588,14 @@ int hostpid_fallback_lock_release(void) {
     return result;
 }
 
-void hostpid_fallback_lock_after_fork(void) {
-    int fd = active_lock_fd;
+int hostpid_fallback_lock_held_by_this_thread(void) {
+    return held_by_this_thread;
+}
 
-    active_lock_fd = -1;
+void hostpid_fallback_lock_after_fork(void) {
+    int fd = __atomic_exchange_n(&active_lock_fd, -1, __ATOMIC_ACQ_REL);
+
+    held_by_this_thread = 0;
     if (fd >= 0) {
         close(fd);
     }
@@ -579,6 +603,6 @@ void hostpid_fallback_lock_after_fork(void) {
 
 #ifdef HOSTPID_FALLBACK_LOCK_TESTING
 int hostpid_fallback_lock_active_fd(void) {
-    return active_lock_fd;
+    return __atomic_load_n(&active_lock_fd, __ATOMIC_ACQUIRE);
 }
 #endif

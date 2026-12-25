@@ -1,15 +1,18 @@
 /* libvgpu/src/hami_core_export.c */
 #include "include/hami_core_export.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "include/hostpid_broker.h"
+#include "include/hostpid_fallback_lock.h"
 #include "include/libcuda_hook.h"
 #include "include/libvgpu.h"
 #include "include/log_utils.h"
@@ -138,6 +141,7 @@ static unsigned int g_vk_n_before;
 static nvmlDevice_t g_vk_probe_dev;
 static int g_vk_probing;
 static int g_vk_postinit_locked;
+static int g_vk_fallback_locked;
 /* This process held a context on the GPU before vkCreateDevice, so NVML listed it already. */
 static int g_vk_listed;
 /* Bit per CUDA ordinal with a Vulkan device of this process; _end sets it under g_vk_probe_lock. */
@@ -149,6 +153,7 @@ static void vk_probe_after_fork_child(void) {
     t_vk_probe_locked = 0;
     g_vk_probing = 0;
     g_vk_postinit_locked = 0;
+    g_vk_fallback_locked = 0;
     g_vk_listed = 0;
     g_vk_devs = 0;
 }
@@ -254,6 +259,26 @@ static void vk_mark_device(int dev) {
     if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT) __atomic_or_fetch(&g_vk_devs, 1u << dev, __ATOMIC_RELEASE);
 }
 
+/* As on the CUDA path: when the broker does not answer, the node-wide lock
+ * keeps probes in other pods from running at the same time. A CUDA thread of
+ * this process may hold it: wait for its probe to end. */
+static int vk_lock_fallback(void) {
+    struct timespec deadline;
+    if (hostpid_fallback_lock_deadline_after_ms(&deadline, HOSTPID_FALLBACK_LOCK_TIMEOUT_MS) == 0 &&
+        hostpid_fallback_lock_wait_until(&deadline) == 0)
+        return 1;
+    LOG_WARN("host pid from vkCreateDevice: fallback lock failed, not probing: %s", strerror(errno));
+    return 0;
+}
+
+static void vk_unlock_probe(void) {
+    if (g_vk_postinit_locked) unlock_postinit();
+    g_vk_postinit_locked = 0;
+    if (g_vk_fallback_locked && hostpid_fallback_lock_release() != 0)
+        LOG_ERROR("Failed to release host PID fallback lock: %s", strerror(errno));
+    g_vk_fallback_locked = 0;
+}
+
 static void vk_device_ready(void) {
     watcher_set_hostpid_retry(vk_retry_host_pid);
     init_utilization_watcher();
@@ -269,22 +294,37 @@ HAMI_EXPORT void hami_core_vk_create_device_begin(int dev) {
     g_vk_listed = 0;
     if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) == 1) return;  /* unlocked in _end */
     if (host_pid_from_broker() || vk_nvml_device(dev, &g_vk_probe_dev) != 0) return;
-    /* Already listed: a PID new across the call is someone else's, so only our own PID can be taken. */
-    g_vk_listed = vk_has_device(dev) || has_cuda_context(dev);
-    if (g_vk_listed && !in_init_pid_ns()) {
+    /* A device made here earlier already lists us: no PID can be taken, so wait for no lock. */
+    if (vk_has_device(dev) && !in_init_pid_ns()) {
         LOG_WARN("host pid from vkCreateDevice: already listed in a PID namespace, not probing");
         return;
+    }
+    /* Taken before anything else: a CUDA thread of this process may be probing under them. */
+    if (hostpid_broker_enabled(getenv("LIBVGPU_HOSTPID_BROKER"))) {
+        g_vk_fallback_locked = vk_lock_fallback();
+        if (!g_vk_fallback_locked) return;
     }
     /* Without the node-wide lock another PID could be taken, so skip as the CUDA path does. */
     g_vk_postinit_locked = lock_postinit();
     if (!g_vk_postinit_locked) {
         LOG_WARN("host pid from vkCreateDevice: postinit lock failed, not probing");
+        vk_unlock_probe();
+        return;
+    }
+    if (__atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) == 1) {
+        vk_unlock_probe();
+        return;
+    }
+    /* Already listed: a PID new across the call is someone else's, so only our own PID can be taken. */
+    g_vk_listed = vk_has_device(dev) || has_cuda_context(dev);
+    if (g_vk_listed && !in_init_pid_ns()) {
+        LOG_WARN("host pid from vkCreateDevice: already listed in a PID namespace, not probing");
+        vk_unlock_probe();
         return;
     }
     g_vk_n_before = SHARED_REGION_MAX_PROCESS_NUM;
     if (nvmlDeviceGetComputeRunningProcesses(g_vk_probe_dev, &g_vk_n_before, g_vk_before) != NVML_SUCCESS) {
-        if (g_vk_postinit_locked) unlock_postinit();
-        g_vk_postinit_locked = 0;
+        vk_unlock_probe();
         return;
     }
     g_vk_probing = 1;
@@ -325,8 +365,7 @@ HAMI_EXPORT void hami_core_vk_create_device_end(int dev, int created) {
         } else if (created) {
             LOG_WARN("host pid from vkCreateDevice: %u new processes, not set", n_new);
         }
-        if (g_vk_postinit_locked) unlock_postinit();
-        g_vk_postinit_locked = 0;
+        vk_unlock_probe();
         g_vk_probing = 0;
     }
     if (created) vk_mark_device(dev);  /* under the lock, so the next _begin sees it */

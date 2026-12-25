@@ -84,12 +84,50 @@ nvmlReturn_t nvmlDeviceGetComputeRunningProcesses(nvmlDevice_t device, unsigned 
 }
 
 void ensure_post_init(void) {}
-static int g_postinit_locks, g_postinit_unlocks, g_lock_result;
+/* Lock order: F/f take and release the node-wide lock, P/p the postinit lock. */
+static char g_order[16];
+static void note(char c) {
+    size_t n = strlen(g_order);
+    if (n + 1 < sizeof(g_order)) {
+        g_order[n] = c;
+        g_order[n + 1] = 0;
+    }
+}
+static int g_postinit_locks, g_postinit_unlocks, g_lock_result, g_found_while_waiting;
 int lock_postinit(void) {
     g_postinit_locks++;
+    note('P');
+    /* A CUDA thread of this process found it while this waited for the lock. */
+    if (g_found_while_waiting) pidfound = 1;
     return g_lock_result;
 }
-void unlock_postinit(void) { g_postinit_unlocks++; }
+void unlock_postinit(void) {
+    g_postinit_unlocks++;
+    note('p');
+}
+static int g_fallback_result, g_fallback_errno, g_fallback_busy;
+int hostpid_fallback_lock_deadline_after_ms(struct timespec *deadline, unsigned int timeout_ms) {
+    (void)timeout_ms;
+    memset(deadline, 0, sizeof(*deadline));
+    return 0;
+}
+int hostpid_fallback_lock_acquire_until(const struct timespec *deadline) {
+    (void)deadline;
+    note('F');
+    /* Busy: another thread of this process holds it. */
+    if (g_fallback_busy > 0) {
+        g_fallback_busy--;
+        errno = EDEADLK;
+        return -1;
+    }
+    if (g_fallback_result != 0) errno = g_fallback_errno;
+    return g_fallback_result;
+}
+int hostpid_fallback_lock_release(void) {
+    note('f');
+    return 0;
+}
+int hostpid_fallback_lock_held_by_this_thread(void) { return 0; }
 static int g_host_pid, g_set_calls;
 int set_host_pid(int hostpid) {
     g_host_pid = hostpid;
@@ -135,6 +173,10 @@ static void reset(void) {
     g_before_result = g_after_result = NVML_SUCCESS;
     g_queries = g_postinit_locks = g_postinit_unlocks = 0;
     g_lock_result = 1;
+    g_found_while_waiting = 0;
+    g_order[0] = 0;
+    g_fallback_result = g_fallback_busy = 0;
+    g_fallback_errno = EACCES;
     g_host_pid = g_set_calls = g_watcher_starts = 0;
     g_uuid_asked[0] = 0;
     g_pid_ns = "pid:[4026531836]";
@@ -239,8 +281,27 @@ int main(void) {
         g_after[0] = 500;
         g_after[1] = 4242;
         probe(0, 1);
-        check(g_set_calls == 0 && pidfound == 0 && g_queries == 0 && g_postinit_locks == 0, what[kind]);
+        check(g_set_calls == 0 && pidfound == 0 && g_queries == 0 && g_postinit_locks == g_postinit_unlocks,
+              what[kind]);
     }
+
+    /* A device made here earlier already lists us: no lock is worth waiting for. */
+    reset();
+    g_pid_ns = "pid:[4026532123]";
+    g_broker_on = 1;
+    g_vk_devs = 1u;
+    probe(0, 1);
+    check(g_order[0] == 0 && g_queries == 0 && g_set_calls == 0,
+          "a process with a Vulkan device on the GPU takes no lock in a PID namespace");
+
+    /* A CUDA thread of this process may be probing: wait for it before creating the device. */
+    reset();
+    g_pid_ns = "pid:[4026532123]";
+    g_broker_on = 1;
+    g_primary_active = 1;
+    probe(0, 1);
+    check(strcmp(g_order, "FPpf") == 0 && g_queries == 0,
+          "an already listed process waits for the locks before vkCreateDevice");
 
     reset();
     g_pid_ns = "pid:[4026532123]";
@@ -389,6 +450,7 @@ int main(void) {
     g_after[0] = 4242;
     probe(0, 1);
     check(g_host_pid == 5150 && g_queries == 0 && g_postinit_locks == 0, "an enabled broker replaces the probe");
+    check(g_order[0] == 0, "a broker answer takes no lock");
 
     reset();
     g_broker_on = 1;
@@ -396,6 +458,52 @@ int main(void) {
     g_after[0] = 4242;
     probe(0, 1);
     check(g_broker_asks == 1 && g_host_pid == 4242, "the probe runs when the broker cannot answer");
+    check(strcmp(g_order, "FPpf") == 0, "without a broker answer the node-wide lock is held around the probe");
+
+    reset();
+    g_broker_on = 1;
+    g_fallback_result = -1;
+    g_n_after = 1;
+    g_after[0] = 4242;
+    probe(0, 1);
+    check(strcmp(g_order, "F") == 0 && g_queries == 0 && pidfound == 0,
+          "without the node-wide lock the probe does not run");
+
+    reset();
+    g_broker_on = 1;
+    g_fallback_busy = 2;
+    g_n_after = 1;
+    g_after[0] = 4242;
+    probe(0, 1);
+    check(strcmp(g_order, "FFFPpf") == 0 && g_host_pid == 4242,
+          "a node-wide lock held by another thread of this process is waited for");
+
+    reset();
+    g_broker_on = 1;
+    g_found_while_waiting = 1;
+    g_n_after = 1;
+    g_after[0] = 4242;
+    probe(0, 1);
+    check(strcmp(g_order, "FPpf") == 0 && g_queries == 0 && g_set_calls == 0,
+          "a host PID found while waiting for the locks is not probed again");
+
+    reset();
+    g_broker_on = 1;
+    g_lock_result = 0;
+    probe(0, 1);
+    check(strcmp(g_order, "FPf") == 0, "a failed postinit lock releases the node-wide lock");
+
+    reset();
+    g_broker_on = 1;
+    g_before_result = NVML_ERROR_UNKNOWN;
+    probe(0, 1);
+    check(strcmp(g_order, "FPpf") == 0, "a failed NVML query releases both locks");
+
+    reset();
+    g_n_after = 1;
+    g_after[0] = 4242;
+    probe(0, 1);
+    check(strcmp(g_order, "Pp") == 0 && g_host_pid == 4242, "without a broker only the postinit lock is taken");
 
     reset();
     pidfound = 1;
