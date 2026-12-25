@@ -2698,14 +2698,8 @@ static CUresult allocate_captured(CUdeviceptr *address, size_t size, CUdevice de
     return res;
 }
 
-/** Default streams use the current context. An explicit stream has its own owner. */
-CUresult resolve_stream_device(CUstream stream, CUdevice *dev) {
-    if (stream == NULL || stream == CU_STREAM_LEGACY || stream == CU_STREAM_PER_THREAD)
-        return cuCtxGetDevice(dev);
-    if (CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetDevice) != NULL)
-        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuStreamGetDevice, stream, dev);
-
-    /* Older drivers expose the stream's context but no direct device query. */
+/** The device of an explicit stream, read through the stream's context. */
+static CUresult stream_context_device(CUstream stream, CUdevice *dev) {
     CUcontext owner, current;
     CUresult res;
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetCtx_v2) != NULL) {
@@ -2730,6 +2724,33 @@ CUresult resolve_stream_device(CUstream stream, CUdevice *dev) {
     return res == CUDA_SUCCESS ? pop : res;
 }
 
+/** Default streams use the current context. An explicit stream has its own owner. */
+CUresult resolve_stream_device(CUstream stream, CUdevice *dev) {
+    if (stream == NULL || stream == CU_STREAM_LEGACY || stream == CU_STREAM_PER_THREAD)
+        return cuCtxGetDevice(dev);
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetDevice) != NULL)
+        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuStreamGetDevice, stream, dev);
+    /* Older drivers expose the stream's context but no direct device query. */
+    return stream_context_device(stream, dev);
+}
+
+/* The device of a stream that may be capturing. cuStreamGetDevice on a
+ * capturing stream fails with CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED and
+ * invalidates the capture, in every capture mode; reading the stream's
+ * context is allowed during capture. */
+static CUresult resolve_capture_stream_device(CUstream stream, CUdevice *dev) {
+    if (stream == NULL || stream == CU_STREAM_LEGACY || stream == CU_STREAM_PER_THREAD)
+        return cuCtxGetDevice(dev);
+    CUstreamCaptureStatus cap = CU_STREAM_CAPTURE_STATUS_NONE;
+    cuuint64_t id;
+    CUgraph graph;
+    if (graph_capture_info(stream, &cap, &id, &graph) == CUDA_SUCCESS &&
+        cap != CU_STREAM_CAPTURE_STATUS_NONE) {
+        return stream_context_device(stream, dev);
+    }
+    return resolve_stream_device(stream, dev);
+}
+
 /** Reserve captured allocation quota before native stream-selected allocation. */
 int add_chunk_async(CUdeviceptr *address, size_t size, CUstream hStream) {
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemAllocAsync) == NULL) {
@@ -2740,7 +2761,7 @@ int add_chunk_async(CUdeviceptr *address, size_t size, CUstream hStream) {
     }
     size_t addr = 0;
     CUdevice dev;
-    CUresult res = resolve_stream_device(hStream, &dev);
+    CUresult res = resolve_capture_stream_device(hStream, &dev);
     if (res != CUDA_SUCCESS) return res;
     int capturing;
     res = allocate_captured(address, size, dev, NULL, hStream, 0, &capturing);
