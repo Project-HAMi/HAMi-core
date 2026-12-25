@@ -329,6 +329,8 @@ cuda_entry_t cuda_library_entry[] = {
 
     {.name = "cuGetProcAddress"},
     {.name = "cuGetProcAddress_v2"},
+    {.name = "cuArrayGetMemoryRequirements"},
+    {.name = "cuMipmappedArrayGetMemoryRequirements"},
 };
 
 int prior_function(char tmp[500]) {

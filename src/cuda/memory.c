@@ -294,6 +294,197 @@ static CUresult compute_mipmapped_array_alloc_bytes_checked(const CUDA_ARRAY3D_D
 }
 
 /*
+ * What an array of one alignment unit takes. The driver lays it out in tiles
+ * 64 bytes wide: rows round up to 64 bytes, and the row count up to a tile
+ * height of 16 rows, growing to the next power of two up to 128 rows for
+ * taller arrays, and 3D depth up to a power of two up to 32. Measured on an
+ * RTX 4050 (a 64 x 64 RGBA8 array takes 16 KiB, 1 x 1024 float 32 KiB) and
+ * matching an RTX 3090 (16 KiB and 64 KiB); the 16-row minimum covers the
+ * larger of the two. A block-compressed format stores 4 x 4 texel blocks, so
+ * its rows are block rows (a 128 x 128 BC7 array takes 16 KiB on both). 0 if
+ * the array cannot be sized here.
+ */
+static size_t array_tile_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc, size_t tile_rows) {
+    size_t row = 0;
+    size_t plane = 0;
+    size_t height = desc->Height == 0 ? 1 : desc->Height;
+    size_t depth = desc->Depth == 0 ? 1 : desc->Depth;
+    size_t tile_depth = 1;
+
+    if (height > (1u << 20) || depth > (1u << 20) ||
+        array_alloc_bytes(desc->Format, desc->NumChannels, desc->Width, 1, 1, &row) !=
+            CUDA_SUCCESS || row == 0 || row > (1u << 20) ||
+        array_alloc_bytes(desc->Format, desc->NumChannels, desc->Width, height, 1, &plane) !=
+            CUDA_SUCCESS || plane == 0) {
+        return 0;
+    }
+    /* Rows of storage: one per texel row, or per block row of 4 texel rows. */
+    height = plane / row;
+    while (tile_rows < height && tile_rows < 128) {
+        tile_rows *= 2;
+    }
+    int layers = 0;  /* layered and cubemap arrays tile each layer alone */
+
+#ifdef CUDA_ARRAY3D_LAYERED
+    layers = (desc->Flags & (CUDA_ARRAY3D_LAYERED | CUDA_ARRAY3D_CUBEMAP)) != 0;
+#endif
+    while (!layers && tile_depth < depth && tile_depth < 32) {
+        tile_depth *= 2;
+    }
+    row = (row + 63) / 64 * 64;
+    height = (height + tile_rows - 1) / tile_rows * tile_rows;
+    depth = (depth + tile_depth - 1) / tile_depth * tile_depth;
+    return row * height * depth;
+}
+
+static size_t small_array_tile_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc) {
+    return array_tile_bytes(desc, 16);
+}
+
+/*
+ * What a mipmapped array of one alignment unit takes. Each level is tiled as
+ * above but with tiles from 8 rows, the levels of a layer together round up
+ * to 2 KiB, and a chain over 8 KiB takes one more 2 KiB. Measured on an
+ * RTX 4050 over 60 2D, 3D, 1D, layered, cubemap and block-compressed chains
+ * (a 32 x 32 RGBA8 chain of 6 levels takes 8 KiB, as on an RTX 3090): never
+ * below the measured size, and at most 6 KiB above it. The level count is
+ * clamped as in compute_mipmapped_array_alloc_bytes_checked. 0 if the array
+ * cannot be sized here.
+ */
+static size_t small_mipmap_tile_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc,
+                                      unsigned int levels) {
+    CUDA_ARRAY3D_DESCRIPTOR level = *desc;
+    size_t layers = 1;
+    size_t largest = desc->Width > desc->Height ? desc->Width : desc->Height;
+    size_t total = 0;
+    unsigned int full_levels;
+
+    if ((desc->Flags & (CUDA_ARRAY3D_LAYERED | CUDA_ARRAY3D_CUBEMAP)) != 0) {
+        layers = desc->Depth == 0 ? 1 : desc->Depth;
+        level.Depth = 0;
+    } else if (desc->Depth > largest) {
+        largest = desc->Depth;
+    }
+    level.Flags = 0;
+    for (full_levels = 1; largest > 1; largest /= 2) {
+        full_levels++;
+    }
+    if (levels == 0) {
+        levels = 1;
+    } else if (levels > full_levels) {
+        levels = full_levels;
+    }
+    if (layers > 4096) {
+        return 0;
+    }
+    for (unsigned int i = 0; i < levels; i++) {
+        size_t bytes = array_tile_bytes(&level, 8);
+
+        if (bytes == 0 || bytes > ((size_t)1 << 30)) {
+            return 0;
+        }
+        total += bytes;
+        level.Width = level.Width > 1 ? level.Width / 2 : 1;
+        level.Height = level.Height > 1 ? level.Height / 2 : level.Height;
+        level.Depth = level.Depth > 1 ? level.Depth / 2 : level.Depth;
+    }
+    total = (total + 2047) / 2048 * 2048 * layers;
+    if (total > 8192) {
+        total += 2048;
+    }
+    return total;
+}
+
+/*
+ * The driver stores an array in a tiled layout padded well past its texels:
+ * a 1 x 16384 float array takes 1 MiB, not 64 KiB. It reports that size only
+ * for arrays created with CUDA_ARRAY3D_DEFERRED_MAPPING, which get no memory
+ * until mapped, so this sizes such a twin of the array and raises *bytes to
+ * the driver's size. *bytes stays as computed when the twin cannot be made,
+ * for example on a driver or device without deferred mapping.
+ *
+ * The size is given in whole alignment units (64 KiB), and an array larger
+ * than one unit takes about that. An array the driver sizes at one unit is
+ * packed with others into far less, so it is charged small_array_tile_bytes
+ * (small_mipmap_tile_bytes for a mipmapped array) instead, never more than
+ * the unit.
+ */
+static void driver_array_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc, int mipmapped,
+                               unsigned int levels, size_t *bytes) {
+#if defined(CUDA_ARRAY3D_DEFERRED_MAPPING) && CUDA_VERSION >= 11060
+    CUDA_ARRAY3D_DESCRIPTOR twin;
+    CUDA_ARRAY_MEMORY_REQUIREMENTS req;
+    CUdevice device;
+    CUresult res;
+
+    if (desc == NULL || (desc->Flags & CUDA_ARRAY3D_DEFERRED_MAPPING) != 0) {
+        return;
+    }
+    if (mipmapped ? CUDA_FIND_ENTRY(cuda_library_entry, cuMipmappedArrayGetMemoryRequirements) == NULL
+                  : CUDA_FIND_ENTRY(cuda_library_entry, cuArrayGetMemoryRequirements) == NULL) {
+        return;
+    }
+    if (cuCtxGetDevice(&device) != CUDA_SUCCESS) {
+        return;
+    }
+    twin = *desc;
+    twin.Flags |= CUDA_ARRAY3D_DEFERRED_MAPPING;
+    memset(&req, 0, sizeof(req));
+    if (mipmapped) {
+        CUmipmappedArray handle;
+
+        if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuMipmappedArrayCreate, &handle, &twin,
+                               levels) != CUDA_SUCCESS) {
+            return;
+        }
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMipmappedArrayGetMemoryRequirements,
+                                 &req, handle, device);
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuMipmappedArrayDestroy, handle);
+    } else {
+        CUarray handle;
+
+        if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuArray3DCreate_v2, &handle,
+                               &twin) != CUDA_SUCCESS) {
+            return;
+        }
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuArrayGetMemoryRequirements, &req,
+                                 handle, device);
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuArrayDestroy, handle);
+    }
+    if (res != CUDA_SUCCESS) {
+        return;
+    }
+    if (req.alignment != 0 && req.size <= req.alignment) {
+        size_t tiles = mipmapped ? small_mipmap_tile_bytes(desc, levels)
+                                 : small_array_tile_bytes(desc);
+        if (tiles != 0 && tiles < req.size) {
+            req.size = tiles;
+        }
+    }
+    if (req.size > *bytes) {
+        *bytes = req.size;
+    }
+#else
+    (void)desc;
+    (void)mipmapped;
+    (void)levels;
+    (void)bytes;
+#endif
+}
+
+/* The 3D descriptor of a 2D array, for driver_array_bytes. */
+static CUDA_ARRAY3D_DESCRIPTOR array_3d_descriptor(const CUDA_ARRAY_DESCRIPTOR *desc) {
+    CUDA_ARRAY3D_DESCRIPTOR d;
+
+    memset(&d, 0, sizeof(d));
+    d.Width = desc->Width;
+    d.Height = desc->Height;
+    d.Format = desc->Format;
+    d.NumChannels = desc->NumChannels;
+    return d;
+}
+
+/*
  * Reserves an array's bytes before the driver allocates it. On success the
  * memory-op gate stays held, like add_chunk, so a usage sample never sees the
  * reservation without the allocation; finish_array_allocation releases it.
@@ -471,6 +662,7 @@ CUresult cuArray3DCreate_v2(CUarray *arr, const CUDA_ARRAY3D_DESCRIPTOR *desc) {
         return CUDA_OVERRIDE_CALL(cuda_library_entry, cuArray3DCreate_v2, arr, desc);
     }
     ENSURE_RUNNING();
+    driver_array_bytes(desc, 0, 0, &bytes);
     res = begin_array_allocation(bytes, &allocation);
     if (res != CUDA_SUCCESS) {
         return res;
@@ -482,6 +674,7 @@ CUresult cuArray3DCreate_v2(CUarray *arr, const CUDA_ARRAY3D_DESCRIPTOR *desc) {
 
 CUresult cuArrayCreate_v2(CUarray *arr, const CUDA_ARRAY_DESCRIPTOR *desc) {
     array_allocation_t *allocation;
+    CUDA_ARRAY3D_DESCRIPTOR desc3d;
     size_t bytes;
     CUresult res;
 
@@ -494,6 +687,8 @@ CUresult cuArrayCreate_v2(CUarray *arr, const CUDA_ARRAY_DESCRIPTOR *desc) {
         return CUDA_OVERRIDE_CALL(cuda_library_entry, cuArrayCreate_v2, arr, desc);
     }
     ENSURE_RUNNING();
+    desc3d = array_3d_descriptor(desc);
+    driver_array_bytes(&desc3d, 0, 0, &bytes);
     res = begin_array_allocation(bytes, &allocation);
     if (res != CUDA_SUCCESS) {
         return res;
@@ -971,6 +1166,7 @@ CUresult cuMipmappedArrayCreate(CUmipmappedArray* pHandle,
         return res;
     }
     ENSURE_RUNNING();
+    driver_array_bytes(pMipmappedArrayDesc, 1, numMipmapLevels, &bytes);
     res = begin_array_allocation(bytes, &allocation);
     if (res != CUDA_SUCCESS) {
         return res;
