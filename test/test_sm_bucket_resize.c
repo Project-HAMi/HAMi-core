@@ -138,10 +138,31 @@ static void test_repeated_big_launches(void) {
     check(g_total_cuda_cores[0] >= (int64_t)8192 * 8192, "a big launch every tick grows the bucket");
 }
 
+static void test_unavailable_polls(void) {
+    int64_t grown = grow();
+
+    for (int i = 0; i < 4 * BUCKET_SHRINK_WINDOW_TICKS; i++) {
+        launch(grown / 2);
+        limit_device(0, UTIL_UNAVAILABLE, &share);
+        launch(1);
+        limit_device(0, 0, &share);
+    }
+    check(g_total_cuda_cores[0] == grown, "usage before an unavailable poll still counts");
+}
+
+static void test_stale_debt(void) {
+    setup();
+    g_cur_cuda_cores[0] = -8 * BASE;
+    limit_device(0, 100, &share);
+    check(g_cur_cuda_cores[0] == -BASE, "a refill bounds older debt to one bucket");
+}
+
 int main(void) {
     test_one_big_launch();
     test_shrink();
     test_repeated_big_launches();
+    test_unavailable_polls();
+    test_stale_debt();
 
     printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
