@@ -23,6 +23,7 @@ static int deadline_result;
 static int node_lock_errno;
 static int node_lock_busy;  // EDEADLK this many times: a Vulkan thread holds it
 static int busy_sets_pidfound;  // ... and its probe finds the host PID meanwhile
+static int cache_lock_sets_pidfound;  // the Vulkan probe held the cache lock and found the host PID
 static int cache_lock_result;
 static int release_result;
 static int node_locked;
@@ -99,6 +100,7 @@ int hostpid_fallback_lock_held_by_this_thread(void) {
 
 int lock_postinit(void) {
     record("cache_lock");
+    if (cache_lock_sets_pidfound) pidfound = 1;
     cache_locked = cache_lock_result;
     return cache_lock_result;
 }
@@ -181,6 +183,7 @@ static void reset(const char *gate) {
     node_lock_errno = 0;
     node_lock_busy = 0;
     busy_sets_pidfound = 0;
+    cache_lock_sets_pidfound = 0;
     node_lock_held_here = 0;
     cache_lock_result = 1;
     release_result = 0;
@@ -312,6 +315,12 @@ int main(void) {
     probe_sets_pidfound = 1;
     ensure_hostpid();
     expect(legacy, 1);
+
+    // The Vulkan probe found the host PID while this waited for the cache lock: no NVML probe.
+    reset(NULL);
+    cache_lock_sets_pidfound = 1;
+    ensure_hostpid();
+    expect("allocator map utilization cache_lock cache_unlock watcher ", 1);
 
     // The Vulkan layer found the host PID first: no NVML probe.
     reset(NULL);

@@ -1138,7 +1138,8 @@ static void hostpidInit(void) {
         res = NVML_SUCCESS;
 
         if (lock_acquired) {
-            res = set_task_pid();
+            // The Vulkan probe may have found it while this waited: probing again would fail.
+            res = __atomic_load_n(&pidfound, __ATOMIC_ACQUIRE) == 1 ? NVML_SUCCESS : set_task_pid();
             if (res == NVML_SUCCESS) __atomic_store_n(&pidfound, 1, __ATOMIC_RELEASE);
             unlock_postinit();
         } else {
