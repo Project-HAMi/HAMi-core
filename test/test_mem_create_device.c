@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 
 #include "allocator/allocator.h"
@@ -380,6 +381,72 @@ static void test_device_count_error_propagated(void) {
     check_eq("device-count error add calls", g_add_calls, 0);
 }
 
+/* Use a real pollable fd so that closing and reusing its number exercises
+ * the same open-file identity check as a POSIX CUDA export. */
+static CUmemGenericAllocationHandle import_result;
+
+static CUresult stub_export(void *out, CUmemGenericAllocationHandle handle,
+                            CUmemAllocationHandleType type, cuuint64_t flags) {
+    (void)handle;
+    (void)type;
+    (void)flags;
+    int fd = eventfd(0, EFD_CLOEXEC);
+    if (fd < 0) return CUDA_ERROR_OUT_OF_MEMORY;
+    *(int *)out = fd;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_import(CUmemGenericAllocationHandle *out, void *fd, CUmemAllocationHandleType type) {
+    (void)fd;
+    (void)type;
+    if (!import_result) return CUDA_ERROR_INVALID_VALUE;
+    *out = import_result;
+    return CUDA_SUCCESS;
+}
+
+static void test_import_lifetime(void) {
+    CUmemAllocationProp prop = {0};
+    CUmemGenericAllocationHandle a = 0, b = 0, again = 0;
+    CUmemAllocationHandleType type = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+    vmm_map_entry *mapping = NULL;
+    int fd = -1;
+    reset_state();
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = 1;
+    prop.requestedHandleTypes = type;
+    check_eq("create", cuMemCreate(&a, 64 * MIB, &prop, 0), CUDA_SUCCESS);
+    check_eq("export", cuMemExportToShareableHandle(&fd, a, type, 0), CUDA_SUCCESS);
+    if (fd < 0) return;
+
+    import_result = 0;
+    check_eq("failed import", cuMemImportFromShareableHandle(&b, (void *)(intptr_t)fd, type),
+             CUDA_ERROR_INVALID_VALUE);
+    import_result = ++g_next_handle;
+    check_eq("import", cuMemImportFromShareableHandle(&b, (void *)(intptr_t)fd, type), CUDA_SUCCESS);
+    check_eq("repeat import", cuMemImportFromShareableHandle(&again, (void *)(intptr_t)fd, type), CUDA_SUCCESS);
+    check_eq("one charge", g_add_calls, 1);
+    check_eq("release original", cuMemRelease(a), CUDA_SUCCESS);
+    check_eq("release one import", cuMemRelease(again), CUDA_SUCCESS);
+    check_u64("second import held", g_usage[1], 64 * MIB);
+    check_eq("begin map", vmm_map_begin(b, &mapping), 0);
+    vmm_map_end(mapping, 0x10000, 1);
+    check_eq("release last import", cuMemRelease(b), CUDA_SUCCESS);
+    check_u64("mapped import held", g_usage[1], 64 * MIB);
+
+    /* Replace the fd with an unrelated file while the allocation is live. */
+    int other = eventfd(0, EFD_CLOEXEC);
+    check_eq("replace fd", dup2(other, fd), fd);
+    if (other >= 0) close(other);
+    import_result = ++g_next_handle;
+    check_eq("unrelated import", cuMemImportFromShareableHandle(&again, (void *)(intptr_t)fd, type), CUDA_SUCCESS);
+    close(fd);
+    vmm_unmapped(0x10000, 64 * MIB);
+    check_u64("final unmap refunded", g_usage[1], 0);
+    check_eq("untracked release", cuMemRelease(again), CUDA_SUCCESS);
+    check_eq("one refund", g_rm_calls, 1);
+}
+
 int main(void) {
     allocated_list list = {0};
 
@@ -389,6 +456,9 @@ int main(void) {
     cuda_library_entry[OVERRIDE_cuMemCreate].fn_ptr = stub_cuMemCreate;
     cuda_library_entry[OVERRIDE_cuMemRelease].fn_ptr = stub_cuMemRelease;
 
+    cuda_library_entry[OVERRIDE_cuMemExportToShareableHandle].fn_ptr = stub_export;
+    cuda_library_entry[OVERRIDE_cuMemImportFromShareableHandle].fn_ptr = stub_import;
+    test_import_lifetime();
     test_cross_device_charge_and_release();
     test_cross_device_quota_enforced();
     test_driver_failure_refunds_location_device();

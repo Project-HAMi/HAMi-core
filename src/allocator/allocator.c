@@ -1,3 +1,6 @@
+#include <sys/epoll.h>
+#include <unistd.h>
+
 #include "allocator.h"
 #include "include/log_utils.h"
 #include "include/libcuda_hook.h"
@@ -718,12 +721,20 @@ int remove_chunk_only(CUdeviceptr dptr) {
 /* VMM accounting. Memory from cuMemCreate stays allocated in the driver until
  * every handle reference is released and every mapping of it is unmapped, so
  * the charge is held until both are true. */
-typedef struct vmm_handle_entry {
+typedef struct vmm_allocation {
+    CUdevice dev;
+    size_t bytes;
+    int handles;  /* distinct handle entries, including pending imports */
+    int exports;  /* epoll instance for this allocation's exported POSIX fds */
+} vmm_allocation;
+
+struct vmm_handle_entry {
     CUmemGenericAllocationHandle handle;
-    int refs;   /* create + retain - release */
+    vmm_allocation *allocation;
+    int refs;   /* create/import + retain - release */
     int nmaps;  /* live cuMemMap ranges */
     struct vmm_handle_entry *next;
-} vmm_handle_entry;
+};
 struct vmm_map_entry {
     CUdeviceptr ptr;
     vmm_handle_entry *h;
@@ -740,19 +751,34 @@ static vmm_handle_entry *vmm_find(CUmemGenericAllocationHandle handle) {
     return NULL;
 }
 
-/* Drop the charge once nothing keeps the memory alive. Call with vmm_mutex held. */
+/* Handle values can be reused while another handle still owns the memory.
+ * Keep the charge on the allocation, independent of the original handle. */
+static void vmm_put_allocation(vmm_allocation *a) {
+    if (--a->handles != 0) return;
+    if (a->exports >= 0) close(a->exports);
+    release_device_memory(a->dev, a->bytes);
+    free(a);
+}
+
+/* Call with vmm_mutex held. */
 static void vmm_maybe_drop(vmm_handle_entry *h) {
     if (h->refs > 0 || h->nmaps > 0) return;
     vmm_handle_entry **pp = &vmm_handles;
     while (*pp != h) pp = &(*pp)->next;
     *pp = h->next;
-    remove_chunk_only(h->handle);
+    vmm_put_allocation(h->allocation);
     free(h);
 }
 
-int vmm_handle_created(CUmemGenericAllocationHandle handle) {
+int vmm_handle_created(CUmemGenericAllocationHandle handle, size_t bytes, CUdevice dev) {
     vmm_handle_entry *h = calloc(1, sizeof(*h));
     if (h == NULL) return -1;
+    h->allocation = malloc(sizeof(*h->allocation));
+    if (h->allocation == NULL) {
+        free(h);
+        return -1;
+    }
+    *h->allocation = (vmm_allocation){.dev = dev, .bytes = bytes, .handles = 1, .exports = -1};
     h->handle = handle;
     h->refs = 1;
     pthread_mutex_lock(&vmm_mutex);
@@ -760,6 +786,62 @@ int vmm_handle_created(CUmemGenericAllocationHandle handle) {
     vmm_handles = h;
     pthread_mutex_unlock(&vmm_mutex);
     return 0;
+}
+
+/* An epoll registration identifies both the fd number and the open file.
+ * It neither duplicates the CUDA fd nor keeps the exported memory alive.
+ * A closed fd reused for an unrelated export will not match EPOLL_CTL_MOD. */
+void vmm_handle_exported(CUmemGenericAllocationHandle handle, int fd) {
+    struct epoll_event event = {0};
+    pthread_mutex_lock(&vmm_mutex);
+    vmm_handle_entry *h = vmm_find(handle);
+    if (h != NULL) {
+        vmm_allocation *a = h->allocation;
+        if (a->exports < 0) a->exports = epoll_create1(EPOLL_CLOEXEC);
+        if (a->exports < 0 || epoll_ctl(a->exports, EPOLL_CTL_ADD, fd, &event) != 0) {
+            LOG_WARN("Unable to track exported VMM fd %d: %s", fd, strerror(errno));
+        }
+    }
+    pthread_mutex_unlock(&vmm_mutex);
+}
+
+/* Pin the charge across the unlocked import. Unknown fds pass through. */
+int vmm_import_begin(int fd, vmm_handle_entry **out) {
+    struct epoll_event event = {0};
+    int ret = 0;
+    *out = NULL;
+    pthread_mutex_lock(&vmm_mutex);
+    for (vmm_handle_entry *h = vmm_handles; h != NULL; h = h->next) {
+        vmm_allocation *a = h->allocation;
+        if (a->exports < 0 || epoll_ctl(a->exports, EPOLL_CTL_MOD, fd, &event) != 0) continue;
+        *out = calloc(1, sizeof(**out));
+        if (*out == NULL) {
+            ret = -1;
+        } else {
+            a->handles++;
+            (*out)->allocation = a;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&vmm_mutex);
+    return ret;
+}
+
+void vmm_import_end(vmm_handle_entry *pending, CUmemGenericAllocationHandle handle, int imported) {
+    if (pending == NULL) return;
+    pthread_mutex_lock(&vmm_mutex);
+    vmm_handle_entry *existing = imported ? vmm_find(handle) : NULL;
+    if (imported && existing == NULL) {
+        pending->handle = handle;
+        pending->refs = 1;
+        pending->next = vmm_handles;
+        vmm_handles = pending;
+    } else {
+        if (existing != NULL) existing->refs++;
+        vmm_put_allocation(pending->allocation);
+        free(pending);
+    }
+    pthread_mutex_unlock(&vmm_mutex);
 }
 
 void vmm_handle_retained(CUmemGenericAllocationHandle handle) {
@@ -772,10 +854,7 @@ void vmm_handle_retained(CUmemGenericAllocationHandle handle) {
 void vmm_handle_released(CUmemGenericAllocationHandle handle) {
     pthread_mutex_lock(&vmm_mutex);
     vmm_handle_entry *h = vmm_find(handle);
-    if (h == NULL) {
-        /* Not tracked here (e.g. bookkeeping failed at create time). */
-        remove_chunk_only(handle);
-    } else if (h->refs > 0) {
+    if (h != NULL && h->refs > 0) {
         h->refs--;
         vmm_maybe_drop(h);
     }

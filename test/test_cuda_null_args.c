@@ -132,8 +132,8 @@ int remove_chunk_only(CUdeviceptr address) {
     return address == 0 ? -1 : 0;
 }
 
-int vmm_handle_created(CUmemGenericAllocationHandle handle) {
-    if (handle == 0) {
+int vmm_handle_created(CUmemGenericAllocationHandle handle, size_t bytes, CUdevice dev) {
+    if (handle == 0 || bytes != 4096 || dev < 0) {
         return -1;
     }
     g_vmm_created_calls++;
@@ -296,7 +296,7 @@ int main(void) {
     }
     check_eq("cuMemCreate(valid) reserve calls", g_reserve_calls, 1);
     check_eq("cuMemCreate(valid) driver calls", g_mem_create_driver_calls, 1);
-    check_eq("cuMemCreate(valid) add_chunk calls", g_add_chunk_calls, 1);
+    check_eq("cuMemCreate(valid) add_chunk calls", g_add_chunk_calls, 0);
     check_eq("cuMemCreate(valid) vmm_created calls", g_vmm_created_calls, 1);
 
     /* 8. INFO logging must only read the output of a successful reservation. */
