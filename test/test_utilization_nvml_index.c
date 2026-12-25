@@ -28,6 +28,7 @@ typedef unsigned long long nvml_ull;  // NOLINT(runtime/int)
 static unsigned int fake_device_count;
 static nvmlReturn_t fake_count_v2_result = NVML_SUCCESS;
 static unsigned int fake_sm_util[MAX_FAKE_DEVICES];
+static nvmlReturn_t sample_result[MAX_FAKE_DEVICES];
 static nvml_ull fake_used_mem[MAX_FAKE_DEVICES];
 static unsigned int handle_requests[MAX_FAKE_DEVICES + 1];
 static unsigned int handle_request_count;
@@ -81,6 +82,7 @@ nvmlReturn_t nvmlDeviceGetProcessUtilization(
     unsigned int *processSamplesCount, nvml_ull lastSeenTimeStamp) {
     unsigned int idx = index_of(device);
     (void)lastSeenTimeStamp;
+    if (sample_result[idx] != NVML_SUCCESS) return sample_result[idx];
     if (*processSamplesCount < 1) {
         *processSamplesCount = 1;
         return NVML_ERROR_INSUFFICIENT_SIZE;
@@ -223,6 +225,20 @@ int main(void) {
 
     static const unsigned int identity[] = {0, 1, 2};
     run_case("CUDA_VISIBLE_DEVICES=0,1,2 on a 3-GPU node", 3, identity, 3);
+
+    int util[CUDA_DEVICE_MAX_COUNT] = {0};
+    int sysprocnum = 0;
+    reset_fakes(2);
+    set_visible_devices(reversed, 2);
+    sample_result[1] = NVML_ERROR_UNKNOWN;
+    get_used_gpu_utilization(util, &sysprocnum);
+    check(util[0] == -1, "a failed sample is distinct from idle");
+    check(util[1] == 10, "the other device still reports utilization");
+    check(test_slot.monitorused[0] == fake_used_mem[1], "memory polling survives a sample failure");
+    sample_result[1] = NVML_SUCCESS;
+    fake_sm_util[1] = 0;
+    get_used_gpu_utilization(util, &sysprocnum);
+    check(util[0] == 0, "a successful idle sample clears the error");
 
     /* nvml_to_cuda_map must return -1 on NVML errors and clamp devcount (issue #447). */
     printf("--- nvml_to_cuda_map error and bounds cases ---\n");

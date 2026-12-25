@@ -122,6 +122,41 @@ static void test_unsized_device(void) {
     check(share > 0 && g_cur_cuda_cores[1] == share, "a sized device takes the token step");
 }
 
+static void test_failed_poll(void) {
+    int64_t share = 200;
+    g_sm_limit[1] = cached_sm_limit[1] = 50;
+    g_total_cuda_cores[1] = 10240;
+    g_cur_cuda_cores[1] = -400;
+    g_vk_active[1] = 1;
+    g_vk_submit_delay_us[1] = 500;
+    limit_device(1, -1, &share);
+    limit_device(1, -1, &share);
+    check(share == 200 && g_cur_cuda_cores[1] == 0, "failed polls keep refilling at the previous rate");
+    check(g_vk_submit_delay_us[1] == 500, "failed polls preserve Vulkan delay");
+    limit_device(1, 0, &share);
+    check(share > 200 && g_vk_submit_delay_us[1] < 500, "idle feedback resumes after recovery");
+
+    share = 0;
+    g_cur_cuda_cores[1] = -1;
+    limit_device(1, -1, &share);
+    check(share == 0 && g_cur_cuda_cores[1] == 0, "one token of debt gets exactly one token");
+    limit_device(1, -1, &share);
+    check(g_cur_cuda_cores[1] == 0, "failed polls cannot bank emergency credits");
+    int64_t step = delta(50, 0, 0, 1);
+    g_cur_cuda_cores[1] = -step - 1;
+    limit_device(1, -1, &share);
+    check(g_cur_cuda_cores[1] == -1, "large debt is repaid one startup step at a time");
+    limit_device(1, -1, &share);
+    check(share == 0 && g_cur_cuda_cores[1] == 0, "repeated failures allow the waiting launch to proceed");
+    limit_device(1, 98, &share);
+    check(share == 0 && g_cur_cuda_cores[1] == 0, "busy recovery inherits no emergency credits");
+
+    share = g_total_cuda_cores[1];
+    g_cur_cuda_cores[1] = -1;
+    limit_device(1, -1, &share);
+    check(share == 10240 && g_total_cuda_cores[1] == 10240, "failed polls cannot double capacity");
+}
+
 static void test_fork(void) {
     watcher_register_atfork();
     watcher_started = 1;
@@ -142,6 +177,7 @@ int main(void) {
     test_step();
     test_delay_for_device();
     test_unsized_device();
+    test_failed_poll();
     test_fork();
     printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
