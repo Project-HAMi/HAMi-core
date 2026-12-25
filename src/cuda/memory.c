@@ -1435,12 +1435,7 @@ CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *poolProps) {
 
 CUresult cuMemPoolDestroy(CUmemoryPool pool) {
     LOG_DEBUG("cuMemPoolDestroy");
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolDestroy, pool);
-    if (res == CUDA_SUCCESS) {
-        mem_pool_forget(pool);
-        async_pool_limit_forget(pool);
-    }
-    return res;
+    return destroy_mem_pool_raw(pool);
 }
 
 CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize, CUmemoryPool pool, CUstream hStream) {
