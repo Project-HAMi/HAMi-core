@@ -14,6 +14,7 @@
  * 4. Synchronous allocations must acquire bookkeeping before calling CUDA.
  */
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -896,7 +897,65 @@ static CUresult stub_cuMemAlloc(CUdeviceptr *dptr, size_t size) {
 static CUresult stub_cuMemFree(CUdeviceptr dptr) {
     (void)dptr;
     g_free_calls++;
+    return g_free_result;
+}
+
+static CUdeviceptr replacement;
+
+static CUresult stub_free_with_pool_reuse(CUdeviceptr dptr) {
+    (void)dptr;
+    /* Simulate another allocation as soon as the driver releases the backing.
+     * If the allocator is locked, the allocation must wait until free returns. */
+    if (pthread_mutex_trylock(&mutex) == 0) {
+        pthread_mutex_unlock(&mutex);
+        check_eq("reuse during free", cuMemAllocAsync(&replacement, 50 * MIB, g_stream1), CUDA_SUCCESS);
+    }
     return CUDA_SUCCESS;
+}
+
+static void test_mixed_frees(allocated_list *list) {
+    allocated_list sync_list = {0};
+    CUdeviceptr ptr = 0;
+    reset_state(list);
+    device_overallocated = &sync_list;
+    cuda_library_entry[OVERRIDE_cuMemAlloc_v2].fn_ptr = stub_cuMemAlloc;
+    cuda_library_entry[OVERRIDE_cuMemFree_v2].fn_ptr = stub_cuMemFree;
+
+    check_eq("sync allocation", cuMemAlloc_v2(&ptr, MIB), CUDA_SUCCESS);
+    check_u64("sync charged", g_usage[0], MIB);
+    g_free_result = CUDA_ERROR_INVALID_VALUE;
+    check_eq("async rejection", cuMemFreeAsync(ptr, NULL), CUDA_ERROR_INVALID_VALUE);
+    check_u64("sync charge retained", g_usage[0], MIB);
+    g_free_result = CUDA_SUCCESS;
+    check_eq("async retry", cuMemFreeAsync(ptr, NULL), CUDA_SUCCESS);
+    check_u64("sync refund", g_usage[0], 0);
+    check_u64("sync entries", sync_list.length, 0);
+
+    check_eq("async allocation", cuMemAllocAsync(&ptr, 4 * MIB, g_stream1), CUDA_SUCCESS);
+    g_free_result = CUDA_ERROR_INVALID_VALUE;
+    check_eq("sync rejection", cuMemFree_v2(ptr), CUDA_ERROR_INVALID_VALUE);
+    check_u64("pool charge retained", list->limit, 4 * MIB);
+    check_u64("device charge retained", g_usage[1], 4 * MIB);
+    g_free_result = CUDA_SUCCESS;
+    check_eq("sync retry", cuMemFree_v2(ptr), CUDA_SUCCESS);
+    check_u64("async refund", g_usage[1], 0);
+    check_u64("pool refund", list->limit, 0);
+    check_u64("async entries", list->length, 0);
+    check_eq("native free calls", g_free_calls, 4);
+
+    /* The stub pool's high watermark stays at 50 MiB across reuse. */
+    cuda_library_entry[OVERRIDE_cuMemFree_v2].fn_ptr = stub_free_with_pool_reuse;
+    check_eq("fill pool", cuMemAllocAsync(&ptr, 50 * MIB, g_stream1), CUDA_SUCCESS);
+    check_eq("sync free before reuse", cuMemFree_v2(ptr), CUDA_SUCCESS);
+    if (replacement == 0) {
+        check_eq("reuse after free", cuMemAllocAsync(&replacement, 50 * MIB, g_stream1), CUDA_SUCCESS);
+    }
+    check_u64("replacement device charge", g_usage[1], 50 * MIB);
+    check_u64("replacement pool charge", list->limit, 50 * MIB);
+    check_eq("free replacement", cuMemFreeAsync(replacement, g_stream1), CUDA_SUCCESS);
+    check_u64("replacement refunded", g_usage[1], 0);
+    reset_state(&sync_list);
+    device_overallocated = NULL;
 }
 
 static void test_sync_metadata_failure(allocated_list *list) {
@@ -997,6 +1056,7 @@ int main(void) {
     test_null_dptr_forwarded(&async_list);
     test_failure_paths_no_leaks(&async_list);
     test_sync_metadata_failure(&async_list);
+    test_mixed_frees(&async_list);
 
     reset_state(&async_list);
     device_allocasync = NULL;
