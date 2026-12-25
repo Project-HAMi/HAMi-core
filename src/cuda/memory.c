@@ -300,20 +300,27 @@ static CUresult compute_mipmapped_array_alloc_bytes_checked(const CUDA_ARRAY3D_D
  * taller arrays, and 3D depth up to a power of two up to 32. Measured on an
  * RTX 4050 (a 64 x 64 RGBA8 array takes 16 KiB, 1 x 1024 float 32 KiB) and
  * matching an RTX 3090 (16 KiB and 64 KiB); the 16-row minimum covers the
- * larger of the two. 0 if the array cannot be sized here.
+ * larger of the two. A block-compressed format stores 4 x 4 texel blocks, so
+ * its rows are block rows (a 128 x 128 BC7 array takes 16 KiB on both). 0 if
+ * the array cannot be sized here.
  */
 static size_t small_array_tile_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc) {
     size_t row = 0;
+    size_t plane = 0;
     size_t height = desc->Height == 0 ? 1 : desc->Height;
     size_t depth = desc->Depth == 0 ? 1 : desc->Depth;
     size_t tile_rows = 16;
     size_t tile_depth = 1;
 
-    if (array_alloc_bytes(desc->Format, desc->NumChannels, desc->Width, 1, 1, &row) !=
-            CUDA_SUCCESS || row == 0 || row > (1u << 20) || height > (1u << 20) ||
-        depth > (1u << 20)) {
+    if (height > (1u << 20) || depth > (1u << 20) ||
+        array_alloc_bytes(desc->Format, desc->NumChannels, desc->Width, 1, 1, &row) !=
+            CUDA_SUCCESS || row == 0 || row > (1u << 20) ||
+        array_alloc_bytes(desc->Format, desc->NumChannels, desc->Width, height, 1, &plane) !=
+            CUDA_SUCCESS || plane == 0) {
         return 0;
     }
+    /* Rows of storage: one per texel row, or per block row of 4 texel rows. */
+    height = plane / row;
     while (tile_rows < height && tile_rows < 128) {
         tile_rows *= 2;
     }

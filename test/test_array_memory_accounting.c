@@ -680,6 +680,11 @@ static void test_driver_padded_size(void) {
         CUDA_ARRAY3D_DESCRIPTOR row1024 = {1024, 1, 0, CU_AD_FORMAT_FLOAT, 1, 0};
         CUDA_ARRAY3D_DESCRIPTOR texel = {1, 1, 0, CU_AD_FORMAT_FLOAT, 1, 0};
         CUDA_ARRAY3D_DESCRIPTOR cube = {16, 16, 16, CU_AD_FORMAT_FLOAT, 1, 0};
+#if CUDA_VERSION >= 11050
+        /* Block-compressed rows are block rows: 32 rows of 32 BC7 blocks. */
+        CUDA_ARRAY3D_DESCRIPTOR bc7 = {128, 128, 0, CU_AD_FORMAT_BC7_UNORM, 4, 0};
+        CUDA_ARRAY3D_DESCRIPTOR bc1 = {64, 64, 0, CU_AD_FORMAT_BC1_UNORM, 4, 0};
+#endif
         requirement_alignment = 64 << 10;
         reset_calls();
         requirement_size = 64 << 10;
@@ -701,6 +706,18 @@ static void test_driver_padded_size(void) {
         EXPECT_CREATED(cuArray3DCreate_v2(&array, &cube));
         expect_accounting(16 << 10, 1, 0);
         EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+#if CUDA_VERSION >= 11050
+        reset_calls();
+        requirement_size = 64 << 10;
+        EXPECT_CREATED(cuArray3DCreate_v2(&array, &bc7));
+        expect_accounting(16 << 10, 1, 0);
+        EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+        reset_calls();
+        requirement_size = 64 << 10;
+        EXPECT_CREATED(cuArray3DCreate_v2(&array, &bc1));
+        expect_accounting(2 << 10, 1, 0);
+        EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+#endif
         reset_calls();
         requirement_size = 128 << 10;
         EXPECT_CREATED(cuArray3DCreate_v2(&array, &rgba));
