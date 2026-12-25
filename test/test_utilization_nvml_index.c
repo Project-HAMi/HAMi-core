@@ -203,8 +203,8 @@ static void run_case(const char *name, unsigned int device_count,
         snprintf(what, sizeof(what), "CUDA %u: userutil comes from NVML device %u", cuda, nvml);
         check(userutil[cuda] == want_util, what);
 
-        snprintf(what, sizeof(what), "CUDA %u: per-process sm_util comes from NVML device %u", cuda, nvml);
-        check(test_slot.device_util[cuda].sm_util == fake_sm_util[nvml], what);
+        snprintf(what, sizeof(what), "NVML %u: per-process sm_util is stored at its NVML index", nvml);
+        check(test_slot.device_util[nvml].sm_util == fake_sm_util[nvml], what);
 
         snprintf(what, sizeof(what), "CUDA %u: monitorused comes from NVML device %u", cuda, nvml);
         check(test_slot.monitorused[cuda] == fake_used_mem[nvml], what);

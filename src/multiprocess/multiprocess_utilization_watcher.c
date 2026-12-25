@@ -411,7 +411,8 @@ int get_used_gpu_utilization(int *userutil,int *sysprocnum) {
           proc = find_proc_by_hostpid(processes_sample[i].pid);
           if (proc != NULL){
               sum += processes_sample[i].smUtil;
-              proc->device_util[cudadev].sm_util = processes_sample[i].smUtil;
+              // device_util[] is NVML indexed like uuids[] and used[]
+              proc->device_util[devi].sm_util = processes_sample[i].smUtil;
           }
         }
       }
