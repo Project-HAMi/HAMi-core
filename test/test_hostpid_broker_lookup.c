@@ -83,6 +83,10 @@ unsigned int nvml_to_cuda_map(unsigned int nvmldev) {
     return nvmldev;
 }
 
+int nvml_index_for_cuda_device(int cudadev) {
+    return cudadev;
+}
+
 nvmlReturn_t nvmlInit(void) {
     return fake_nvml_init_result;
 }

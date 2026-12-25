@@ -103,6 +103,7 @@ void unlock_postinit(void) {
 
 unsigned int cuda_to_nvml_map(unsigned int dev) { return dev; }
 unsigned int nvml_to_cuda_map(unsigned int dev) { return dev; }
+int nvml_index_for_cuda_device(int dev) { return dev; }
 nvmlReturn_t nvmlInit(void) { return NVML_SUCCESS; }
 nvmlReturn_t nvmlDeviceGetCount(unsigned int *count) {
     *count = 1;

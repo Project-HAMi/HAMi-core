@@ -189,6 +189,9 @@ int shared_region_device_count(void);
 /* NVML index of the device whose UUID matches raw_uuid (16 bytes), -1 when
  * none matches, -2 when the table is not available yet. */
 int nvml_index_for_device_uuid(const uint8_t raw_uuid[16]);
+/* NVML index of a CUDA device, found by its UUID, or -1 when the lookup
+ * fails. NVML must be initialized. */
+int nvml_index_for_cuda_device(int cudadev);
 
 int clear_proc_slot_nolock(int);
 void count_memory_refusal(int cudadev);

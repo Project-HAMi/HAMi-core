@@ -35,6 +35,7 @@ cuda_entry_t cuda_library_entry[CUDA_ENTRY_END] = {
 void ensure_initialized(void) {}
 int load_env_from_file(char *path) { (void)path; return 0; }
 int init_device_info(void) { return 0; }
+int nvml_index_for_cuda_device(int dev) { return dev; }
 
 int set_host_pid(int pid) {
     saved_pid = pid;
@@ -108,6 +109,8 @@ int main(int argc, char **argv) {
     // Match postInit's ordering, using the production parser and map storage.
     map_cuda_visible_devices();
     check(cuda_to_nvml_map(0) == 2, "initial map selects physical device two");
+    // Memory may be charged by now, so the map must not be built again.
+    check(setenv("CUDA_VISIBLE_DEVICES", "0", 1) == 0, "change the variable");
     check(set_task_pid_from_broker() == NVML_SUCCESS, "broker lookup succeeds");
     check(saved_pid == getpid(), "broker PID remains registered");
     check(cuda_to_nvml_map(0) == 2,

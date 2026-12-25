@@ -2000,8 +2000,8 @@ int set_current_device_memory_limit(const int dev,size_t newlimit) {
 static int refusal_nvml_index[CUDA_DEVICE_MAX_COUNT];
 
 /* Whether cuda_to_nvml_map() was built from CUDA_VISIBLE_DEVICES: unset or a
- * list of plain indices. For a UUID or MIG entry it keeps the identity map,
- * which can name another GPU. */
+ * list of plain indices. For a MIG entry, or a UUID that could not be looked
+ * up, it keeps the identity map, which can name another GPU. */
 static int visible_devices_are_indices(void) {
     const char *s = getenv("CUDA_VISIBLE_DEVICES");
 
@@ -2014,14 +2014,7 @@ static int visible_devices_are_indices(void) {
     return 1;
 }
 
-/* NVML index of a CUDA device, found by its UUID. CUDA and NVML can number
- * the GPUs differently, and cuda_to_nvml_map() keeps the identity map when
- * CUDA_VISIBLE_DEVICES lists UUIDs, so the map alone can name another GPU.
- * When the lookup fails the map is used only if it was built from indices;
- * otherwise CUDA_DEVICE_MAX_COUNT, so the refusal is not counted on a GPU
- * that may be the wrong one. The lookup is tried again next time. */
-static unsigned int refusal_device_index(int cudadev) {
-    int cached = __atomic_load_n(&refusal_nvml_index[cudadev], __ATOMIC_RELAXED);
+int nvml_index_for_cuda_device(int cudadev) {
     CUdevice dev;
     CUuuid uuid;
     char uuid_str[48];
@@ -2029,8 +2022,6 @@ static unsigned int refusal_device_index(int cudadev) {
     nvmlDevice_t handle;
     unsigned int index;
 
-    if (cached > 0)
-        return (unsigned int)(cached - 1);
     if (cuDeviceGet(&dev, cudadev) == CUDA_SUCCESS &&
         cuDeviceGetUuid(&uuid, dev) == CUDA_SUCCESS) {
         snprintf(uuid_str, sizeof(uuid_str),
@@ -2041,10 +2032,27 @@ static unsigned int refusal_device_index(int cudadev) {
         if (nvmlDeviceGetHandleByUUID(uuid_str, &handle) == NVML_SUCCESS &&
             nvmlDeviceGetIndex(handle, &index) == NVML_SUCCESS &&
             index < CUDA_DEVICE_MAX_COUNT) {
-            __atomic_store_n(&refusal_nvml_index[cudadev], (int)index + 1,
-                             __ATOMIC_RELAXED);
-            return index;
+            return (int)index;
         }
+    }
+    return -1;
+}
+
+/* NVML index of a CUDA device, found by its UUID: CUDA and NVML can number
+ * the GPUs differently, so the map alone can name another GPU. When the
+ * lookup fails the map is used only if it was built from indices; otherwise
+ * CUDA_DEVICE_MAX_COUNT, so the refusal is not counted on a GPU that may be
+ * the wrong one. The lookup is tried again next time. */
+static unsigned int refusal_device_index(int cudadev) {
+    int cached = __atomic_load_n(&refusal_nvml_index[cudadev], __ATOMIC_RELAXED);
+    int index;
+
+    if (cached > 0)
+        return (unsigned int)(cached - 1);
+    index = nvml_index_for_cuda_device(cudadev);
+    if (index >= 0) {
+        __atomic_store_n(&refusal_nvml_index[cudadev], index + 1, __ATOMIC_RELAXED);
+        return (unsigned int)index;
     }
     if (!visible_devices_are_indices())
         return CUDA_DEVICE_MAX_COUNT;

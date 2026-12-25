@@ -14,6 +14,9 @@
  *   recover    GPU 1's UUID query fails for longer than any fixed retry cap,
  *              then recovers: a later lookup must still pick it up
  *
+ * The uuid_* cases cover CUDA_VISIBLE_DEVICES entries that are GPU UUIDs
+ * (issue #505), whichever of CUDA and NVML starts first.
+ *
  * With CUDA_VISIBLE_DEVICES=1,0, CUDA device 0 is NVML 1 and CUDA 1 is NVML 0.
  * Built with UUID_RECOLLECT_INTERVAL_MS=0 so every lookup may re-collect.
  */
@@ -24,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "include/libvgpu.h"
@@ -43,10 +47,27 @@ static void check(int condition, const char *message) {
     }
 }
 
-/* Two visible CUDA devices, matching CUDA_VISIBLE_DEVICES below, so the map
- * is virtualized. */
+/* What the CUDA driver makes visible: the NVML index behind each CUDA device.
+ * Two devices by default, matching CUDA_VISIBLE_DEVICES below, so the map is
+ * virtualized. */
+static int visible_count = 2;
+static int visible_nvml[2] = {1, 0};
+
 static CUresult device_count(int *count) {
-    *count = 2;
+    *count = visible_count;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDeviceGet(CUdevice *device, int ordinal) {
+    if (ordinal < 0 || ordinal >= visible_count) return CUDA_ERROR_INVALID_DEVICE;
+    *device = ordinal;
+    return CUDA_SUCCESS;
+}
+
+/* The fixture's UUIDs: GPU-0000000<NVML index>-0000-0000-0000-000000000000. */
+CUresult cuDeviceGetUuid(CUuuid *uuid, CUdevice dev) {
+    memset(uuid, 0, sizeof(*uuid));
+    uuid->bytes[3] = (char)visible_nvml[dev];
     return CUDA_SUCCESS;
 }
 
@@ -114,6 +135,122 @@ static void record_map_during_init(void) {
     map_during_init[1] = (int)cuda_to_nvml_map(1);
 }
 
+/* Sets CUDA_VISIBLE_DEVICES and what the driver shows for it: count devices,
+ * which are NVML first and, when there are two, the other GPU. */
+static void select_devices(const char *value, int count, int first) {
+    setenv("CUDA_VISIBLE_DEVICES", value, 1);
+    visible_count = count;
+    visible_nvml[0] = first;
+    visible_nvml[1] = 1 - first;
+}
+
+/* Starts both libraries: map_cuda_visible_devices() is what cuInit runs. */
+static void start_libraries(int nvml_first) {
+    if (nvml_first) check(nvmlInit_v2() == NVML_SUCCESS, "nvmlInit before CUDA");
+    map_cuda_visible_devices();
+    if (!nvml_first) check(nvmlInit_v2() == NVML_SUCCESS, "nvmlInit after CUDA");
+}
+
+/* Runs fn(arg) in a child process, so each case starts with neither library
+ * initialized and the shared region not mapped, and adds its failures. */
+static void run_in_child(void (*fn)(const void *), const void *arg) {
+    int status = 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        failures = 0;
+        ensure_initialized();
+        fn(arg);
+        fflush(NULL);
+        _exit(failures == 0 ? 0 : 1);
+    }
+    check(pid > 0 && waitpid(pid, &status, 0) == pid &&
+          WIFEXITED(status) && WEXITSTATUS(status) == 0, "child case passes");
+}
+
+typedef struct {
+    const char *visible;   /* CUDA_VISIBLE_DEVICES */
+    int count, first;      /* what CUDA shows for it, see select_devices() */
+    int nvml_first;
+} selector_t;
+
+/* Every visible CUDA device must map to the GPU CUDA put behind it. */
+static void check_selector(const void *arg) {
+    const selector_t *c = arg;
+    char msg[200];
+
+    select_devices(c->visible, c->count, c->first);
+    start_libraries(c->nvml_first);
+    for (int i = 0; i < c->count; i++) {
+        snprintf(msg, sizeof(msg), "%s, %s first: CUDA %d -> NVML %d, got %u",
+                 c->visible, c->nvml_first ? "NVML" : "CUDA", i, visible_nvml[i],
+                 cuda_to_nvml_map(i));
+        check((int)cuda_to_nvml_map(i) == visible_nvml[i], msg);
+        check((int)nvml_to_cuda_map(visible_nvml[i]) == i, msg);
+    }
+}
+
+typedef struct {
+    selector_t worker[2];
+    int gpu;   /* the NVML index both workers allocate on */
+} shared_gpu_t;
+
+/* Two processes allocate 64 and 128 MiB on the same GPU. Each must see 192 MiB
+ * there and nothing on the other GPU. */
+static void check_shared_gpu(const shared_gpu_t *c) {
+    enum { MIB = 1 << 20, READY = 0, CHECKED = 1 };
+    int to_parent[2][2], to_child[2][2];
+    pid_t pid[2];
+    char byte = 0;
+
+    for (int w = 0; w < 2; w++) {
+        if (pipe(to_parent[w]) != 0 || pipe(to_child[w]) != 0 ||
+            (pid[w] = fork()) < 0) {
+            perror("start worker");
+            exit(1);
+        }
+        if (pid[w] != 0) continue;
+        const selector_t *me = &c->worker[w];
+        char msg[200];
+        failures = 0;
+        ensure_initialized();
+        select_devices(me->visible, me->count, me->first);
+        start_libraries(me->nvml_first);
+        int cudadev = me->first == c->gpu ? 0 : 1;
+        add_gpu_device_memory_usage(getpid(), cudadev, (size_t)64 * MIB * (w + 1), 2);
+        /* Wait until both workers have allocated, then until both have read. */
+        for (int step = READY; step <= CHECKED; step++) {
+            if (step == CHECKED) {
+                size_t used = get_gpu_memory_usage(c->gpu) / MIB;
+                size_t other = get_gpu_memory_usage(1 - c->gpu) / MIB;
+                snprintf(msg, sizeof(msg),
+                         "%s / %s, %s first: worker %d sees %zu MiB on GPU %d and %zu on the other",
+                         c->worker[0].visible, c->worker[1].visible,
+                         me->nvml_first ? "NVML" : "CUDA", w + 1, used, c->gpu, other);
+                check(used == 192 && other == 0, msg);
+            }
+            if (write(to_parent[w][1], &byte, 1) != 1 ||
+                read(to_child[w][0], &byte, 1) != 1) _exit(1);
+        }
+        fflush(NULL);
+        _exit(failures == 0 ? 0 : 1);
+    }
+    for (int step = 0; step < 2; step++) {
+        for (int w = 0; w < 2; w++)
+            check(read(to_parent[w][0], &byte, 1) == 1, "worker reports");
+        for (int w = 0; w < 2; w++)
+            check(write(to_child[w][1], &byte, 1) == 1, "worker continues");
+    }
+    for (int w = 0; w < 2; w++) {
+        int status = 0;
+        check(waitpid(pid[w], &status, 0) == pid[w] && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0, "worker passes");
+        for (int end = 0; end < 2; end++) {
+            close(to_parent[w][end]);
+            close(to_child[w][end]);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "retry";
     char cache_path[] = "/tmp/hami-nvml-map-retry.XXXXXX";
@@ -131,6 +268,50 @@ int main(int argc, char **argv) {
         return 1;
     }
     log_utils_init();
+
+    if (strcmp(mode, "uuid_selectors") == 0) {
+        /* Runs before this process maps the shared region. */
+        static const selector_t cases[] = {
+            {UUID_GPU0, 1, 0, 0}, {UUID_GPU1, 1, 1, 0},
+            {UUID_GPU0 "," UUID_GPU1, 2, 0, 0}, {UUID_GPU1 "," UUID_GPU0, 2, 1, 0},
+            {"GPU-00000001", 1, 1, 0},               /* CUDA accepts a prefix */
+            {UUID_GPU1 ",GPU-ffffffff", 1, 1, 0},    /* stops at a bad entry */
+            {"1", 1, 1, 0}, {"1,0", 2, 1, 0},        /* indexes still work */
+        };
+        setenv("NVML_FIXTURE_INIT_OK", "1", 1);
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            for (int nvml_first = 0; nvml_first < 2; nvml_first++) {
+                selector_t c = cases[i];
+                c.nvml_first = nvml_first;
+                run_in_child(check_selector, &c);
+            }
+        }
+        goto done;
+    }
+    if (strcmp(mode, "uuid_shared_gpu") == 0) {
+        /* Workers that select the same GPU in different ways. */
+        static const struct { const char *a, *b; int na, fa, nb, fb, gpu; } cases[] = {
+            {UUID_GPU0, UUID_GPU1 "," UUID_GPU0, 1, 0, 2, 1, 0},
+            {UUID_GPU0 "," UUID_GPU1, UUID_GPU1, 2, 0, 1, 1, 1},
+            {"1", UUID_GPU1, 1, 1, 1, 1, 1},
+            {UUID_GPU0, UUID_GPU0 "," UUID_GPU1, 1, 0, 2, 0, 0},
+            {"1", "1", 1, 1, 1, 1, 1},
+            {"1,0", UUID_GPU1 "," UUID_GPU0, 2, 1, 2, 1, 0},
+        };
+        setenv("NVML_FIXTURE_INIT_OK", "1", 1);
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            for (int order = 0; order < 4; order++) {
+                const shared_gpu_t c = {
+                    .worker = {{cases[i].a, cases[i].na, cases[i].fa, order & 1},
+                               {cases[i].b, cases[i].nb, cases[i].fb, order >> 1}},
+                    .gpu = cases[i].gpu,
+                };
+                unlink(cache_path);
+                check_shared_gpu(&c);
+            }
+        }
+        goto done;
+    }
     ensure_initialized();   /* map the shared region, as hami_core_init does */
 
     if (strcmp(mode, "retry") == 0) {
@@ -228,18 +409,46 @@ int main(int argc, char **argv) {
                   "GPU 1 is not ready or matches slot 1, never the stale slot 0");
         }
         check(found == 1, "GPU 1 matches slot 1 once its UUID query recovers");
-    } else if (strcmp(mode, "uuid_visible_devices") == 0) {
-        /* CUDA_VISIBLE_DEVICES may list GPU UUIDs. They are not indexes, so
-         * the map stays identity instead of sending every device to 0, and
-         * nvmlInit keeps it that way. */
-        setenv("CUDA_VISIBLE_DEVICES", UUID_GPU0 "," UUID_GPU1, 1);
+    } else if (strcmp(mode, "uuid_lookup_fails") == 0) {
+        /* A UUID that cannot be looked up leaves the map identity instead of
+         * sending every device to 0. A later build finds it, and once found
+         * another failure must not lose it. */
+        select_devices(UUID_GPU1 "," UUID_GPU0, 2, 1);
         setenv("NVML_FIXTURE_INIT_OK", "1", 1);
+        setenv("NVML_FIXTURE_BY_UUID_FAILS", "1", 1);
         map_cuda_visible_devices();
         check(cuda_to_nvml_map(0) == 0 && cuda_to_nvml_map(1) == 1,
-              "UUID entries leave the map identity after CUDA builds it");
+              "a failed UUID lookup leaves the map identity");
         check(nvml_index_for_device_uuid(gpu1) == 1, "lookup matches NVML index 1");
         check(cuda_to_nvml_map(0) == 0 && cuda_to_nvml_map(1) == 1,
-              "UUID entries leave the map identity after nvmlInit");
+              "the map stays identity after nvmlInit");
+        unsetenv("NVML_FIXTURE_BY_UUID_FAILS");
+        map_cuda_visible_devices();
+        check_map("once the UUID lookup works");
+        setenv("NVML_FIXTURE_BY_UUID_FAILS", "1", 1);
+        map_cuda_visible_devices();
+        check_map("after a later UUID lookup fails");
+    } else if (strcmp(mode, "uuid_nvml_down") == 0) {
+        /* NVML does not start: the map stays identity, with no crash. */
+        select_devices(UUID_GPU1, 1, 1);
+        setenv("NVML_FIXTURE_INIT_FAILS_FIRST", "2", 1);
+        map_cuda_visible_devices();
+        check(cuda_to_nvml_map(0) == 0, "the map is identity while NVML is down");
+        map_cuda_visible_devices();
+        check(cuda_to_nvml_map(0) == 1, "the map follows the UUID once NVML is up");
+    } else if (strcmp(mode, "uuid_nvml_retry") == 0) {
+        /* NVML fails once: the first build of the map already follows the
+         * UUID, because nothing builds it again later. */
+        select_devices(UUID_GPU1, 1, 1);
+        setenv("NVML_FIXTURE_INIT_FAILS_FIRST", "1", 1);
+        map_cuda_visible_devices();
+        check(cuda_to_nvml_map(0) == 1, "the map follows the UUID after one failed init");
+    } else if (strcmp(mode, "mig_visible_devices") == 0) {
+        /* A MIG entry is neither an index nor a GPU UUID. */
+        select_devices("MIG-" UUID_GPU1 "/1/0", 1, 1);
+        setenv("NVML_FIXTURE_INIT_OK", "1", 1);
+        map_cuda_visible_devices();
+        check(cuda_to_nvml_map(0) == 0, "a MIG entry leaves the map identity");
     } else if (strcmp(mode, "replaced_gpu1") == 0) {
         /* GPU 1 was replaced: the cache still holds the old GPU's UUID in
          * slot 1, and the new GPU's first two UUID queries fail. Its lookup
@@ -324,6 +533,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+done:
     unlink(cache_path);
     if (failures != 0) {
         fprintf(stderr, "%s: %d assertion(s) failed\n", mode, failures);
