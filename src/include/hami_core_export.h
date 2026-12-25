@@ -22,6 +22,16 @@ extern "C" {
  * cuInit is not called again), and -1 while initialization keeps failing. */
 int hami_core_init(void);
 
+/* Call once in every process that uses CUDA after it was restored from a
+ * checkpoint (CRIU with cuda-checkpoint), before it allocates or serves again.
+ * The shared cache file is recreated on restore, so the process has no slot in
+ * it and the limit may be missing. This registers the process again with the
+ * memory it had charged and puts back a missing limit. It does nothing when
+ * the slot exists, or in a process that has not initialized HAMi-core, so it
+ * is safe to call more than once. Call it before the process allocates again:
+ * an allocation racing with this call can be counted twice or missed. */
+void hami_core_restore_hook(void);
+
 /* Checks the limit and records `size` bytes on `dev`. Each check-and-add
  * runs atomically under the shared-region lock; the call may reclaim cached
  * memory first, and after a failed check it may reclaim and retry once.
