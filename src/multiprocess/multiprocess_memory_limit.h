@@ -88,7 +88,15 @@ typedef struct {
     device_util_t device_util[CUDA_DEVICE_MAX_COUNT];
     _Atomic int32_t status;
     _Atomic uint64_t seqlock;      // Sequence lock for consistent snapshots
-    uint64_t unused[2];
+    /*
+     * Start time of the process that registered the slot, from field 22 of
+     * /proc/<pid>/stat, and the PID it was read for.  A live PID with another
+     * start time belongs to a different process or thread, for example after
+     * a container restart reused the PID.  0 in a slot written by a library
+     * without these fields, which used the space as padding.
+     */
+    _Atomic uint64_t start_time;
+    _Atomic uint64_t start_time_pid;
 } shrreg_proc_slot_t;
 
 typedef char uuid[96];
