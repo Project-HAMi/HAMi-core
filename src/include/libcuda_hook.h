@@ -160,6 +160,8 @@ typedef enum {
     CUDA_OVERRIDE_ENUM(cuMemcpyHtoD_v2_ptds),
     CUDA_OVERRIDE_ENUM(cuMemcpyDtoH_v2_ptds),
     CUDA_OVERRIDE_ENUM(cuMemcpyDtoD_v2_ptds),
+    CUDA_OVERRIDE_ENUM(cuMemcpyAtoD_v2_ptds),
+    CUDA_OVERRIDE_ENUM(cuMemcpyDtoA_v2_ptds),
     CUDA_OVERRIDE_ENUM(cuMemcpyPeer_ptds),
     CUDA_OVERRIDE_ENUM(cuMemcpy2D_v2_ptds),
     CUDA_OVERRIDE_ENUM(cuMemcpy2DUnaligned_v2_ptds),
@@ -446,6 +448,8 @@ CUresult cuMemcpy_ptds(CUdeviceptr dst, CUdeviceptr src, size_t size);
 CUresult cuMemcpyHtoD_v2_ptds(CUdeviceptr dst, const void *src, size_t size);
 CUresult cuMemcpyDtoH_v2_ptds(void *dst, CUdeviceptr src, size_t size);
 CUresult cuMemcpyDtoD_v2_ptds(CUdeviceptr dst, CUdeviceptr src, size_t size);
+CUresult cuMemcpyAtoD_v2_ptds(CUdeviceptr dst, CUarray src, size_t src_offset, size_t size);
+CUresult cuMemcpyDtoA_v2_ptds(CUarray dst, size_t dst_offset, CUdeviceptr src, size_t size);
 CUresult cuMemcpyPeer_ptds(CUdeviceptr dst, CUcontext dst_ctx, CUdeviceptr src, CUcontext src_ctx, size_t size);
 CUresult cuMemcpy2D_v2_ptds(const CUDA_MEMCPY2D *copy);
 CUresult cuMemcpy2DUnaligned_v2_ptds(const CUDA_MEMCPY2D *copy);

@@ -1947,6 +1947,20 @@ CUresult cuMemcpyDtoD_v2_ptds(CUdeviceptr dst, CUdeviceptr src, size_t size) {
     return CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemcpyDtoD_v2_ptds, dst, src, size);
 }
 
+/** Copy from a CUDA array on the per-thread default stream. */
+CUresult cuMemcpyAtoD_v2_ptds(CUdeviceptr dst, CUarray src, size_t src_offset, size_t size) {
+    ENSURE_RUNNING();
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpyAtoD_v2_ptds) == NULL) return CUDA_ERROR_NOT_SUPPORTED;
+    return CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemcpyAtoD_v2_ptds, dst, src, src_offset, size);
+}
+
+/** Copy to a CUDA array on the per-thread default stream. */
+CUresult cuMemcpyDtoA_v2_ptds(CUarray dst, size_t dst_offset, CUdeviceptr src, size_t size) {
+    ENSURE_RUNNING();
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpyDtoA_v2_ptds) == NULL) return CUDA_ERROR_NOT_SUPPORTED;
+    return CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemcpyDtoA_v2_ptds, dst, dst_offset, src, size);
+}
+
 /** Preserve native per-thread stream behavior and return values. */
 CUresult cuMemcpyPeer_ptds(CUdeviceptr dst, CUcontext dst_ctx, CUdeviceptr src, CUcontext src_ctx, size_t size) {
     ENSURE_RUNNING();
