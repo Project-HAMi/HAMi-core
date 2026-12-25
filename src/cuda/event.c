@@ -278,6 +278,20 @@ static int limit_reserves_memory(CUlimit limit) {
     }
 }
 
+/* The change of a limit the driver backs later, not when it is set: the
+ * device malloc heap gets its memory when the first kernel that calls malloc
+ * is launched (1 GiB set, 0 MiB at cuCtxSetLimit, 1026 MiB at that launch on
+ * an RTX 4050), so a sample here sees none of it. Returns the change asked
+ * for, as the driver reports the new limit, or 0 for other limits. */
+static int64_t limit_change_backed_later(CUlimit limit, int have_old, size_t old_value) {
+    size_t now = 0;
+    if (limit != CU_LIMIT_MALLOC_HEAP_SIZE || !have_old ||
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit, &now, limit) != CUDA_SUCCESS) {
+        return 0;
+    }
+    return (int64_t)now - (int64_t)old_value;
+}
+
 /* A change that cannot be measured after retries, or whose samples a context
  * teardown may have changed, stays as the driver made it and is not charged.
  * The context keeps what earlier changes were charged: that memory may still
@@ -307,10 +321,16 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
         module_graph_quiesce_leave();
         scope->graph_quiesced = 0;
     }
-    int64_t delta = 0;
-    if (measured) {
-        delta = after - scope->before;
-    } else if (scope->ctx != NULL && scope->dev >= 0) {
+    int64_t delta = measured ? after - scope->before : 0;
+    /* A heap raise is charged when it is set, as the program asked for it,
+     * and refunded when it is lowered before the heap is used. */
+    int64_t later = scope->ctx != NULL && scope->dev >= 0
+                        ? limit_change_backed_later(limit, have_old, old_value) : 0;
+    if ((later > 0 && later > delta) || (later < 0 && later < delta)) {
+        delta = later;
+        measured = 1;
+    }
+    if (!measured && scope->ctx != NULL && scope->dev >= 0) {
         if (estimate != 0) {
             LOG_WARN("could not measure limit %d on dev=%d; charging an estimated %" PRId64
                      " bytes", (int)limit, scope->dev, estimate);
