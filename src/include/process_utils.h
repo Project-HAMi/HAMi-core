@@ -99,6 +99,43 @@ static int proc_alive_procfs(int32_t pid) {
     return PROC_STATE_ALIVE;
 }
 
+/*
+ * Start time of pid in clock ticks since boot, field 22 of /proc/<pid>/stat,
+ * or 0 when it cannot be read.  A thread ID gives the thread's own start
+ * time, so it never matches the process that held the number before.
+ */
+static uint64_t proc_start_time(int32_t pid) {
+    char path[32];
+    char buf[512];
+    int fd;
+    ssize_t n;
+    char *comm_end;
+    uint64_t start = 0;
+
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    do {
+        n = read(fd, buf, sizeof(buf) - 1);
+    } while (n < 0 && errno == EINTR);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    comm_end = strrchr(buf, ')');
+    /* state is field 3, starttime field 22 */
+    if (comm_end == NULL ||
+        sscanf(comm_end + 1,
+               " %*c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s"
+               " %*s %*s %*s %*s %" SCNu64, &start) != 1) {
+        return 0;
+    }
+    return start;
+}
+
 int proc_alive(int32_t pid) {
     int saved_errno = errno;
     int res = -1;
