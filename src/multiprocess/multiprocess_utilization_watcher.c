@@ -355,12 +355,15 @@ static void grow_bucket(unsigned int dev, int64_t *share) {
         g_debt_ticks[dev] = 0;
         return;
     }
-    /* Debt left by one oversized launch gets smaller every tick, so it does
-     * not count toward growth; demand the bucket cannot cover keeps it. */
-    if (g_debt_ticks[dev] < BUCKET_GROW_DEBT_TICKS && balance > g_debt_balance[dev]) {
-        g_debt_ticks[dev] = 0;
+    /* Debt left by one oversized launch is smaller at every tick than it has
+     * been before, so those ticks do not count toward growth. Demand the
+     * bucket cannot cover keeps falling back to an earlier depth. */
+    if (g_debt_ticks[dev] > 0 && balance > g_debt_balance[dev]) {
+        g_debt_balance[dev] = balance;
+        g_debt_ticks[dev]--;
+    } else if (g_debt_ticks[dev] == 0) {
+        g_debt_balance[dev] = balance;
     }
-    g_debt_balance[dev] = balance;
     /* The bound keeps total * utilization_diff in delta() within int64_t. */
     if (++g_debt_ticks[dev] >= BUCKET_GROW_DEBT_TICKS && total <= INT64_MAX / 200) {
         set_bucket(dev, total * 2, share);

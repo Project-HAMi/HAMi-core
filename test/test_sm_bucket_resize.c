@@ -145,6 +145,11 @@ static void test_repeated_big_launches(void) {
     idle_until_full_share();
     for (int i = 0; i < 20; i++) tick(0, (int64_t)8192 * 8192, (int64_t)8192 * 8192);
     check(g_total_cuda_cores[0] >= (int64_t)8192 * 8192, "a big launch every tick grows the bucket");
+
+    setup();
+    idle_until_full_share();
+    for (int i = 0; i < 20; i++) tick(0, (int64_t)8192 * 8192, BASE * 2 / 3);
+    check(g_total_cuda_cores[0] > BASE, "blocked demand whose debt alternates still grows the bucket");
 }
 
 static void test_unavailable_polls(void) {
