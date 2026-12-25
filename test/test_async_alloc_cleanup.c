@@ -407,7 +407,8 @@ static CUresult stub_cuMemPoolGetAttribute(CUmemoryPool pool,
         return CUDA_SUCCESS;
     }
 #endif
-    cuuint64_t high = 50 * MIB;
+    /* The driver's default release threshold keeps nothing once freed. */
+    cuuint64_t high = attr == CU_MEMPOOL_ATTR_RELEASE_THRESHOLD ? 0 : 50 * MIB;
     memcpy(value, &high, sizeof(high));
     return CUDA_SUCCESS;
 }
