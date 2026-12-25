@@ -304,12 +304,11 @@ static CUresult compute_mipmapped_array_alloc_bytes_checked(const CUDA_ARRAY3D_D
  * its rows are block rows (a 128 x 128 BC7 array takes 16 KiB on both). 0 if
  * the array cannot be sized here.
  */
-static size_t small_array_tile_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc) {
+static size_t array_tile_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc, size_t tile_rows) {
     size_t row = 0;
     size_t plane = 0;
     size_t height = desc->Height == 0 ? 1 : desc->Height;
     size_t depth = desc->Depth == 0 ? 1 : desc->Depth;
-    size_t tile_rows = 16;
     size_t tile_depth = 1;
 
     if (height > (1u << 20) || depth > (1u << 20) ||
@@ -338,6 +337,64 @@ static size_t small_array_tile_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc) {
     return row * height * depth;
 }
 
+static size_t small_array_tile_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc) {
+    return array_tile_bytes(desc, 16);
+}
+
+/*
+ * What a mipmapped array of one alignment unit takes. Each level is tiled as
+ * above but with tiles from 8 rows, the levels of a layer together round up
+ * to 2 KiB, and a chain over 8 KiB takes one more 2 KiB. Measured on an
+ * RTX 4050 over 60 2D, 3D, 1D, layered, cubemap and block-compressed chains
+ * (a 32 x 32 RGBA8 chain of 6 levels takes 8 KiB, as on an RTX 3090): never
+ * below the measured size, and at most 6 KiB above it. The level count is
+ * clamped as in compute_mipmapped_array_alloc_bytes_checked. 0 if the array
+ * cannot be sized here.
+ */
+static size_t small_mipmap_tile_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc,
+                                      unsigned int levels) {
+    CUDA_ARRAY3D_DESCRIPTOR level = *desc;
+    size_t layers = 1;
+    size_t largest = desc->Width > desc->Height ? desc->Width : desc->Height;
+    size_t total = 0;
+    unsigned int full_levels;
+
+    if ((desc->Flags & (CUDA_ARRAY3D_LAYERED | CUDA_ARRAY3D_CUBEMAP)) != 0) {
+        layers = desc->Depth == 0 ? 1 : desc->Depth;
+        level.Depth = 0;
+    } else if (desc->Depth > largest) {
+        largest = desc->Depth;
+    }
+    level.Flags = 0;
+    for (full_levels = 1; largest > 1; largest /= 2) {
+        full_levels++;
+    }
+    if (levels == 0) {
+        levels = 1;
+    } else if (levels > full_levels) {
+        levels = full_levels;
+    }
+    if (layers > 4096) {
+        return 0;
+    }
+    for (unsigned int i = 0; i < levels; i++) {
+        size_t bytes = array_tile_bytes(&level, 8);
+
+        if (bytes == 0 || bytes > ((size_t)1 << 30)) {
+            return 0;
+        }
+        total += bytes;
+        level.Width = level.Width > 1 ? level.Width / 2 : 1;
+        level.Height = level.Height > 1 ? level.Height / 2 : level.Height;
+        level.Depth = level.Depth > 1 ? level.Depth / 2 : level.Depth;
+    }
+    total = (total + 2047) / 2048 * 2048 * layers;
+    if (total > 8192) {
+        total += 2048;
+    }
+    return total;
+}
+
 /*
  * The driver stores an array in a tiled layout padded well past its texels:
  * a 1 x 16384 float array takes 1 MiB, not 64 KiB. It reports that size only
@@ -349,7 +406,8 @@ static size_t small_array_tile_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc) {
  * The size is given in whole alignment units (64 KiB), and an array larger
  * than one unit takes about that. An array the driver sizes at one unit is
  * packed with others into far less, so it is charged small_array_tile_bytes
- * instead, never more than the unit.
+ * (small_mipmap_tile_bytes for a mipmapped array) instead, never more than
+ * the unit.
  */
 static void driver_array_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc, int mipmapped,
                                unsigned int levels, size_t *bytes) {
@@ -396,8 +454,9 @@ static void driver_array_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc, int mipmappe
     if (res != CUDA_SUCCESS) {
         return;
     }
-    if (!mipmapped && req.alignment != 0 && req.size <= req.alignment) {
-        size_t tiles = small_array_tile_bytes(desc);
+    if (req.alignment != 0 && req.size <= req.alignment) {
+        size_t tiles = mipmapped ? small_mipmap_tile_bytes(desc, levels)
+                                 : small_array_tile_bytes(desc);
         if (tiles != 0 && tiles < req.size) {
             req.size = tiles;
         }

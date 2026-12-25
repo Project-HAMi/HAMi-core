@@ -615,6 +615,7 @@ static void test_driver_padded_size(void) {
     CUDA_ARRAY_DESCRIPTOR desc = {1, 16384, CU_AD_FORMAT_FLOAT, 1};
     CUDA_ARRAY3D_DESCRIPTOR desc3d = {4, 2, 0, CU_AD_FORMAT_UNSIGNED_INT16, 2, 0};
     CUDA_ARRAY3D_DESCRIPTOR mip = {64, 64, 0, CU_AD_FORMAT_FLOAT, 1, 0};
+    CUDA_ARRAY3D_DESCRIPTOR rgba_mip = {64, 64, 0, CU_AD_FORMAT_UNSIGNED_INT8, 4, 0};
     CUarray array = NULL;
     CUmipmappedArray mipmap = NULL;
 
@@ -674,7 +675,7 @@ static void test_driver_padded_size(void) {
 
     /* With 64 KiB units, as on real GPUs: a 64 x 64 RGBA8 texture takes
      * 16 KiB, a 1 x 1024 float array a whole unit, a 1 x 1 array one 1 KiB
-     * tile; two units and mipmapped arrays are charged in full. */
+     * tile; two units are charged in full. */
     {
         CUDA_ARRAY3D_DESCRIPTOR rgba = {64, 64, 0, CU_AD_FORMAT_UNSIGNED_INT8, 4, 0};
         CUDA_ARRAY3D_DESCRIPTOR row1024 = {1024, 1, 0, CU_AD_FORMAT_FLOAT, 1, 0};
@@ -723,11 +724,43 @@ static void test_driver_padded_size(void) {
         EXPECT_CREATED(cuArray3DCreate_v2(&array, &rgba));
         expect_accounting(128 << 10, 1, 0);
         EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
-        reset_calls();
-        requirement_size = 64 << 10;
-        EXPECT(cuMipmappedArrayCreate(&mipmap, &rgba, 1) == CUDA_SUCCESS);
-        expect_accounting(64 << 10, 1, 0);
-        EXPECT(cuMipmappedArrayDestroy(mipmap) == CUDA_SUCCESS);
+        requirement_alignment = 512;
+    }
+
+    /* A mipmapped array of one unit is charged its levels' tiles, from 8 rows:
+     * a 32 x 32 RGBA8 chain of 6 levels takes 4 + 1 + 4 x 0.5 = 7 KiB, rounded
+     * to 8 KiB, as measured. Chains over 8 KiB take 2 KiB more, layers repeat
+     * the rounded chain, the level count is clamped, and two units are
+     * charged in full. */
+    {
+        CUDA_ARRAY3D_DESCRIPTOR tex = {32, 32, 0, CU_AD_FORMAT_UNSIGNED_INT8, 4, 0};
+        CUDA_ARRAY3D_DESCRIPTOR vol = {16, 16, 16, CU_AD_FORMAT_FLOAT, 1, 0};
+        CUDA_ARRAY3D_DESCRIPTOR cube = {32, 32, 6, CU_AD_FORMAT_UNSIGNED_INT8, 4,
+                                        CUDA_ARRAY3D_CUBEMAP};
+        struct {
+            const CUDA_ARRAY3D_DESCRIPTOR *desc;
+            unsigned int levels;
+            size_t size;
+            size_t charged;
+        } cases[] = {
+            {&tex, 6, 64 << 10, 8 << 10},
+            {&tex, 64, 64 << 10, 8 << 10},
+            {&tex, 1, 64 << 10, 4 << 10},
+            {&rgba_mip, 7, 64 << 10, 26 << 10},
+            {&vol, 5, 64 << 10, 26 << 10},
+            {&cube, 6, 64 << 10, 50 << 10},
+            {&tex, 6, 128 << 10, 128 << 10},
+        };
+
+        requirement_alignment = 64 << 10;
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            reset_calls();
+            requirement_size = cases[i].size;
+            EXPECT(cuMipmappedArrayCreate(&mipmap, cases[i].desc, cases[i].levels) ==
+                   CUDA_SUCCESS);
+            expect_accounting(cases[i].charged, 1, 0);
+            EXPECT(cuMipmappedArrayDestroy(mipmap) == CUDA_SUCCESS);
+        }
         requirement_alignment = 512;
     }
 
