@@ -65,6 +65,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
             OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
             OR TEST_TARGET_NAME STREQUAL "test_restored_slot_reattach"
+            OR TEST_TARGET_NAME STREQUAL "test_reused_pid_slot"
             OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
             OR TEST_TARGET_NAME STREQUAL "test_device_id_guard"
             OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
@@ -148,6 +149,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
                 OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
                 OR TEST_TARGET_NAME STREQUAL "test_restored_slot_reattach"
+                OR TEST_TARGET_NAME STREQUAL "test_reused_pid_slot"
                 OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
                 OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
                 OR TEST_TARGET_NAME STREQUAL "test_app_signal_handlers"
@@ -486,6 +488,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
             OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
             OR TEST_TARGET_NAME STREQUAL "test_restored_slot_reattach"
+            OR TEST_TARGET_NAME STREQUAL "test_reused_pid_slot"
             OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_fallback_lock"
             OR TEST_TARGET_NAME STREQUAL "test_device_id_guard"
@@ -692,6 +695,12 @@ set_tests_properties(exited_slot_usage exited_slot_usage_procfs
 add_test(NAME restored_slot_reattach
     COMMAND test_restored_slot_reattach)
 set_tests_properties(restored_slot_reattach PROPERTIES TIMEOUT 20)
+
+# A slot whose PID was reused after a container restart in the same Pod must
+# no longer count against the memory limit (issue #592).
+add_test(NAME reused_pid_slot
+    COMMAND test_reused_pid_slot)
+set_tests_properties(reused_pid_slot PROPERTIES TIMEOUT 20)
 
 # Only region creation and kernel launches move the last kernel time, which
 # vGPUmonitor reports; a process attaching to the region does not.

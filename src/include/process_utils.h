@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 
 #define PROC_STATE_ALIVE 0
@@ -97,6 +98,46 @@ static int proc_alive_procfs(int32_t pid) {
         return threads <= 1 ? PROC_STATE_NONALIVE : PROC_STATE_ALIVE;
     }
     return PROC_STATE_ALIVE;
+}
+
+/* Start time in ticks, or 0 if unreadable or from a different time namespace. */
+static uint64_t proc_start_time(int32_t pid) {
+    char path[32];
+    char buf[512];
+    int fd;
+    ssize_t n;
+    char *comm_end;
+    uint64_t start = 0;
+    struct stat self_ns, target_ns;
+
+    /* /proc start times are relative to the reader's time namespace. */
+    snprintf(path, sizeof(path), "/proc/%d/ns/time", pid);
+    if (stat("/proc/self/ns/time", &self_ns) != 0 || stat(path, &target_ns) != 0 ||
+        self_ns.st_dev != target_ns.st_dev || self_ns.st_ino != target_ns.st_ino) {
+        return 0;
+    }
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    do {
+        n = read(fd, buf, sizeof(buf) - 1);
+    } while (n < 0 && errno == EINTR);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    comm_end = strrchr(buf, ')');
+    /* state is field 3, starttime field 22 */
+    if (comm_end == NULL ||
+        sscanf(comm_end + 1,
+               " %*c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s"
+               " %*s %*s %*s %*s %" SCNu64, &start) != 1) {
+        return 0;
+    }
+    return start;
 }
 
 int proc_alive(int32_t pid) {

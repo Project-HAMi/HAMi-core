@@ -797,22 +797,56 @@ size_t get_gpu_memory_monitor(const int dev) {
     return total;
 }
 
-/*
- * A slot outlives its process until a sweep under the lock frees it.  Once
- * the whole process is gone the driver has freed its memory, so a reader
- * must not count the slot.  Checking costs a few syscalls per slot (see
- * proc_alive), so only the reporting path asks for it; the OOM path keeps
- * counting until an overflow makes it sweep dead slots itself.  The check
- * assumes the writers share this process's PID namespace, as that sweep does.
- */
-static int proc_slot_exited(int32_t pid) {
+/* Older writers can retain stale stamps when registering a reused PID. */
+static int region_stamps_slots(void) {
+    return region_info.shared_region != NULL &&
+           region_info.shared_region->minor_version >= 4;
+}
+
+static int slot_proc_state(shrreg_proc_slot_t *slot, int32_t pid) {
+    int state = proc_alive(pid);
+    uint64_t tag;
+    uint64_t start;
+    uint64_t now;
+
+    if (state != PROC_STATE_ALIVE || !region_stamps_slots()) {
+        return state;
+    }
+    /* A live PID may belong to another process after a container restart. */
+    tag = atomic_load_explicit(&slot->start_time_pid, memory_order_acquire);
+    if (tag != (uint64_t)pid) {
+        return state;
+    }
+    start = atomic_load_explicit(&slot->start_time, memory_order_relaxed);
+    now = proc_start_time(pid);
+    /* Ignore a stamp changed by concurrent registration. */
+    atomic_thread_fence(memory_order_acquire);
+    if (atomic_load_explicit(&slot->start_time_pid, memory_order_relaxed) != tag ||
+        atomic_load_explicit(&slot->pid, memory_order_relaxed) != pid) {
+        return state;
+    }
+    if (start == 0 || now == 0) {
+        return state;
+    }
+    return now == start ? PROC_STATE_ALIVE : PROC_STATE_NONALIVE;
+}
+
+static int proc_slot_exited(shrreg_proc_slot_t *slot, int32_t pid) {
     if (pid == 0) {
         return 1;
     }
     if (pid == getpid()) {
         return 0;
     }
-    return proc_alive(pid) == PROC_STATE_NONALIVE;
+    return slot_proc_state(slot, pid) == PROC_STATE_NONALIVE;
+}
+
+/* Record who registered the slot.  Call before the slot's PID is published. */
+static void stamp_proc_slot(shrreg_proc_slot_t *slot, int32_t pid) {
+    atomic_store_explicit(&slot->start_time_pid, 0, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&slot->start_time, proc_start_time(pid), memory_order_relaxed);
+    atomic_store_explicit(&slot->start_time_pid, (uint64_t)pid, memory_order_release);
 }
 
 // Lock-free memory usage aggregation with seqlock for consistent snapshots
@@ -862,7 +896,7 @@ static size_t sum_gpu_memory_usage(const int dev, int skip_exited,
                         LOG_DEBUG("Seqlock spinning for slot %d, retry %d (writer active)", i, retry_count);
                         // Only the owner writes its slot.  One killed between
                         // its two increments leaves the count odd for good.
-                        if (proc_slot_exited(atomic_load_explicit(&slot->pid, memory_order_acquire))) {
+                        if (proc_slot_exited(slot, atomic_load_explicit(&slot->pid, memory_order_acquire))) {
                             writer_dead = 1;
                             break;
                         }
@@ -900,7 +934,7 @@ static size_t sum_gpu_memory_usage(const int dev, int skip_exited,
         int32_t pid = atomic_load_explicit(&slot->pid, memory_order_acquire);
         int32_t hostpid = atomic_load_explicit(&slot->hostpid, memory_order_relaxed);
 
-        if (skip_exited && proc_slot_exited(pid)) {
+        if (skip_exited && proc_slot_exited(slot, pid)) {
             LOG_DEBUG("dev=%d skip exited slot %d pid=%d i=%lu", dev, i, pid, proc_usage);
             if (exited_seen != NULL) {
                 *exited_seen = 1;
@@ -1367,6 +1401,8 @@ static inline void clear_proc_slot_atomic(shrreg_proc_slot_t* slot) {
     atomic_store_explicit(&slot->pid, 0, memory_order_release);
     atomic_store_explicit(&slot->hostpid, 0, memory_order_relaxed);
     atomic_store_explicit(&slot->status, 0, memory_order_release);
+    atomic_store_explicit(&slot->start_time, 0, memory_order_relaxed);
+    atomic_store_explicit(&slot->start_time_pid, 0, memory_order_relaxed);
 
     for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
         atomic_store_explicit(&slot->used[dev].total, 0, memory_order_relaxed);
@@ -1586,7 +1622,7 @@ int clear_proc_slot_nolock(int do_clear) {
         } else {
             // Limit to 10 dead slots per call to avoid holding the lock too long
             if (do_clear <= 0 || cleaned_dead >= 10 ||
-                proc_alive(pid) != PROC_STATE_NONALIVE) {
+                slot_proc_state(slot, pid) != PROC_STATE_NONALIVE) {
                 continue;
             }
             LOG_INFO("Kick dead proc %d (proc_alive check)", pid);
@@ -1632,6 +1668,7 @@ static int init_proc_slot_nolock(void) {
             free_slot = i;
         }
         if (slot_pid == current_pid) {
+            stamp_proc_slot(&region->procs[i], current_pid);
             atomic_store_explicit(&region->procs[i].seqlock, 0, memory_order_relaxed);  // Reset seqlock
             atomic_store_explicit(&region->procs[i].status, 1, memory_order_release);
 
@@ -1674,6 +1711,7 @@ static int init_proc_slot_nolock(void) {
             atomic_store_explicit(&region->procs[free_slot].device_util[dev].sm_util, 0, memory_order_relaxed);
             atomic_store_explicit(&region->procs[free_slot].monitorused[dev], 0, memory_order_relaxed);
         }
+        stamp_proc_slot(&region->procs[free_slot], current_pid);
         atomic_store_explicit(&region->procs[free_slot].pid, current_pid, memory_order_release);
 
         region_info.my_slot = &region->procs[free_slot];  // Cache our slot pointer
