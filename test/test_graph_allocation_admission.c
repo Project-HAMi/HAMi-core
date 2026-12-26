@@ -99,8 +99,11 @@ static CUresult native_current_pool(CUmemoryPool *pool, CUdevice dev) {
 }
 
 static CUresult native_pool_attribute(CUmemoryPool pool, CUmemPool_attribute attr, void *value) {
-    REQUIRE(pool == (CUmemoryPool)11 && attr == CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH);
-    *(cuuint64_t *)value = 4 * MIB;
+    REQUIRE(pool == (CUmemoryPool)11);
+    REQUIRE(attr == CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH || attr == CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT ||
+            attr == CU_MEMPOOL_ATTR_RELEASE_THRESHOLD);
+    /* The driver's default threshold keeps nothing once freed. */
+    *(cuuint64_t *)value = attr == CU_MEMPOOL_ATTR_RELEASE_THRESHOLD ? 0 : 4 * MIB;
     return CUDA_SUCCESS;
 }
 

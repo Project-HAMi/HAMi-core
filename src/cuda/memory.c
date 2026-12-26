@@ -1620,13 +1620,21 @@ CUresult cuMemPoolTrimTo(CUmemoryPool pool, size_t minBytesToKeep) {
     LOG_DEBUG("cuMemPoolTrimTo");
     memory_op_enter();
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolTrimTo, pool, minBytesToKeep);
+    if (res == CUDA_SUCCESS) {
+        async_pool_limit_trimmed(pool);
+    }
     memory_op_leave();
     return res;
 }
 
 CUresult cuMemPoolSetAttribute(CUmemoryPool pool, CUmemPool_attribute attr, void *value) {
     LOG_DEBUG("cuMemPoolSetAttribute");
-    return CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemPoolSetAttribute,pool,attr,value);
+    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolSetAttribute, pool, attr, value);
+    /* A lower threshold releases freed memory at the next synchronization. */
+    if (res == CUDA_SUCCESS && attr == CU_MEMPOOL_ATTR_RELEASE_THRESHOLD) {
+        async_pool_limit_trimmed(pool);
+    }
+    return res;
 }
 
 CUresult cuMemPoolGetAttribute(CUmemoryPool pool, CUmemPool_attribute attr, void *value) {

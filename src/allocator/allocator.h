@@ -429,6 +429,8 @@ mem_pool_device_entry *mem_pool_prepare_host(void);
 void mem_pool_commit_device(mem_pool_device_entry *entry, CUmemoryPool pool);
 void mem_pool_forget(CUmemoryPool pool);
 void async_pool_limit_forget(CUmemoryPool pool);
+/* Refunds what a pool released by a trim or a lower release threshold. */
+void async_pool_limit_trimmed(CUmemoryPool pool);
 
 // Checks memory type
 int check_memory_type(CUdeviceptr address);
