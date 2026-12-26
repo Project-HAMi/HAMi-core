@@ -1578,6 +1578,17 @@ static void fake_launch_grows_stack(CUfunction f, CUcontext ctx) {
     }
 }
 
+/* The device malloc heap, which the fake driver (like the real one) backs
+ * only when a kernel that calls malloc is first launched: setting it changes
+ * no memory. Once used it cannot be changed. */
+static size_t fake_heap_limit = 8 * MIB;
+static int fake_heap_used;
+/* The next launch calls malloc, so the driver backs the heap. */
+static int fake_launch_backs_heap;
+/* The next read of the heap limit after it is set fails. */
+static int fake_heap_get_fails_after_set;
+static int fake_heap_get_fails;
+
 static CUresult stub_launch_kernel(CUfunction f, unsigned int gx, unsigned int gy,
                                    unsigned int gz, unsigned int bx, unsigned int by,
                                    unsigned int bz, unsigned int shared, CUstream stream,
@@ -1608,6 +1619,11 @@ static CUresult stub_launch_kernel(CUfunction f, unsigned int gx, unsigned int g
     }
     fake_first_use((uintptr_t)f, stream_ctx(stream));
     fake_launch_grows_stack(f, stream_ctx(stream));
+    if (fake_launch_backs_heap && !fake_heap_used) {
+        fake_launch_backs_heap = 0;
+        fake_nvml_used += fake_heap_limit;
+        fake_heap_used = 1;
+    }
     if (fail_sample_after_launch) {
         fail_sample_after_launch = 0;
         fail_next_nvml_sample = 1;
@@ -1685,11 +1701,6 @@ static size_t fake_teardown_frees;
 static int fake_release_primary_during_set;
 
 static int ctx_set_limit_calls;
-/* The device malloc heap, which the fake driver (like the real one) backs
- * only when a kernel that calls malloc is first launched: setting it changes
- * no memory. Once used it cannot be changed. */
-static size_t fake_heap_limit = 8 * MIB;
-static int fake_heap_used;
 
 static CUresult stub_ctx_set_limit(CUlimit limit, size_t value) {
     ctx_set_limit_calls++;
@@ -1722,6 +1733,8 @@ static CUresult stub_ctx_set_limit(CUlimit limit, size_t value) {
             return CUDA_ERROR_INVALID_VALUE;
         }
         fake_heap_limit = value;
+        fake_heap_get_fails = fake_heap_get_fails_after_set;
+        fake_heap_get_fails_after_set = 0;
     }
     return CUDA_SUCCESS;
 }
@@ -1737,6 +1750,10 @@ static CUresult stub_ctx_get_limit(size_t *value, CUlimit limit) {
     nvml_samples_at_get_limit = nvml_samples;
     if (limit == CU_LIMIT_PERSISTING_L2_CACHE_SIZE) {
         return CUDA_ERROR_UNSUPPORTED_LIMIT;
+    }
+    if (limit == CU_LIMIT_MALLOC_HEAP_SIZE && fake_heap_get_fails) {
+        fake_heap_get_fails = 0;
+        return CUDA_ERROR_UNKNOWN;
     }
     *value = limit == CU_LIMIT_STACK_SIZE ? fake_stack_limit
            : limit == CU_LIMIT_MALLOC_HEAP_SIZE ? fake_heap_limit : 0;
@@ -3703,6 +3720,55 @@ static int test_ctx_set_limit_malloc_heap(void) {
     return 0;
 }
 
+/* When the launch that backs the heap is sampled as a library kernel's first
+ * use, the heap charged when it was set is not charged again, while a first
+ * use that does not back it leaves that charge alone. A raise whose new limit
+ * cannot be read is charged as asked, and a decrease is then not refunded. */
+static int test_ctx_set_limit_malloc_heap_first_launch(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x390;
+    fake_heap_limit = 8 * MIB;
+    fake_heap_used = 0;
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 72 * MIB) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 64 * MIB);
+
+    CUlibrary l1 = NULL, l2 = NULL;
+    CUkernel k1 = NULL, k2 = NULL;
+    REQUIRE(cuLibraryLoadData(&l1, "a", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryLoadData(&l2, "b", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k1, l1, "touch") == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k2, l2, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 4 * MIB;
+    REQUIRE(cuLaunchKernel((CUfunction)k1, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 4 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 68 * MIB);
+
+    /* 72 MiB of heap appear: the 64 MiB raise was charged at set, so this use
+     * is charged its 4 MiB and the 8 MiB default heap. */
+    fake_launch_backs_heap = 1;
+    REQUIRE(cuLaunchKernel((CUfunction)k2, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(fake_heap_used);
+    REQUIRE(library_charge() == 16 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 80 * MIB);
+    REQUIRE(cuLibraryUnload(l1) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryUnload(l2) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 64 * MIB);
+    fake_nvml_used -= fake_heap_limit;
+    fake_heap_used = 0;
+
+    current_ctx = (CUcontext)(uintptr_t)0x391;
+    fake_heap_limit = 8 * MIB;
+    fake_heap_get_fails_after_set = 1;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 40 * MIB) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 96 * MIB);
+    fake_heap_get_fails_after_set = 1;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 8 * MIB) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 96 * MIB);
+    return 0;
+}
+
 static int test_ctx_set_limit_charge(void) {
     CUcontext ctx = (CUcontext)(uintptr_t)0x300;
     current_ctx = ctx;
@@ -4909,6 +4975,8 @@ static int run_tests(void) {
 #endif
     extra_fails += run_isolated_case(test_ctx_set_limit_malloc_heap,
                                      "ctx_set_limit_malloc_heap");
+    extra_fails += run_isolated_case(test_ctx_set_limit_malloc_heap_first_launch,
+                                     "ctx_set_limit_malloc_heap_first_launch");
     REQUIRE(extra_fails == 0);
 
     return 0;
