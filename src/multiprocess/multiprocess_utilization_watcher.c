@@ -99,6 +99,12 @@ void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
   /* Fast exit using cached values — no shared memory access needed */
   int limit = __atomic_load_n(&cached_sm_limit[device_id], __ATOMIC_ACQUIRE);
   if (limit >= 100 || limit == 0) {
+      /* vGPUmonitor enforces other tasks' limits only while it sees an
+       * active task.  Publish without waiting, and keep a -1. */
+      for (;;) {
+          int rk = get_recent_kernel();
+          if (rk < 0 || rk == 2 || cas_recent_kernel(rk, 2)) break;
+      }
       return;
   }
 

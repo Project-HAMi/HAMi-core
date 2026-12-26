@@ -12,10 +12,19 @@
 #include <unistd.h>
 
 #include "include/libcuda_hook.h"
+static int sleep_calls;
+static unsigned int counted_sleep(unsigned int seconds) {
+    sleep_calls++;
+    return sleep(seconds);
+}
+#define sleep counted_sleep
 #include "multiprocess/multiprocess_utilization_watcher.c"  // NOLINT(build/include)
+#undef sleep
 
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
 static _Atomic int fake_recent_kernel;
+static int simulate_failed_cas;
+static int cas_calls;
 static CUdevice current_device;
 static CUresult device_result;
 
@@ -27,6 +36,13 @@ int set_recent_kernel(int value) {
 }
 
 int cas_recent_kernel(int expected, int desired) {
+    cas_calls++;
+    if (simulate_failed_cas != 0) {
+        int next = simulate_failed_cas < 0 ? -1 : 0;
+        simulate_failed_cas = 0;
+        fake_recent_kernel = next;
+        return 0;
+    }
     return atomic_compare_exchange_strong(&fake_recent_kernel, &expected,
                                           desired);
 }
@@ -152,10 +168,41 @@ int main(void) {
     check(g_cur_cuda_cores[0] == -2000, "a smaller debt is charged in full");
     g_total_cuda_cores[0] = 0;
 
-    run(100, 0, 0);
-    check(fake_recent_kernel == 0, "no limit: recent_kernel untouched");
-    run(0, 0, 0);
-    check(fake_recent_kernel == 0, "limit 0: recent_kernel untouched");
+    /* vGPUmonitor enforces the limits of other tasks on the GPU only while it
+     * sees an active task, so a task without a core limit publishes activity. */
+    run(100, 1, 0);
+    check(fake_recent_kernel == 2 && g_cur_cuda_cores[0] == 1000,
+          "no limit: recent_kernel set, tokens untouched");
+    run(0, 1, 1);
+    check(fake_recent_kernel == 2 && g_cur_cuda_cores[0] == 1000,
+          "limit 0: decayed recent_kernel refreshed, tokens untouched");
+    cas_calls = 0;
+    simulate_failed_cas = 1;
+    run(100, 1, 1);
+    check(fake_recent_kernel == 2 && cas_calls == 2 && g_cur_cuda_cores[0] == 1000,
+          "no limit: retry after monitor decays recent_kernel during CAS");
+    cas_calls = 0;
+    simulate_failed_cas = -1;
+    run(100, 1, 1);
+    check(fake_recent_kernel == -1 && cas_calls == 1 && g_cur_cuda_cores[0] == 1000,
+          "no limit: do not retry past a concurrent pause state");
+    /* A task with several GPUs publishes from any of them, as a limited one does. */
+    current_device = 1;
+    cached_sm_limit[1] = 0;
+    fake_recent_kernel = 0;
+    rate_limiter(10, 1, NULL);
+    check(fake_recent_kernel == 2, "no limit: a launch on a second GPU sets recent_kernel");
+    current_device = 0;
+    /* Only tasks with an enforced limit are paused: no wait, -1 kept. */
+    sleep_calls = 0;
+    run(100, 1, -1);
+    check(fake_recent_kernel == -1 && g_cur_cuda_cores[0] == 1000,
+          "limit 100: negative recent_kernel kept, tokens untouched");
+    run(0, 1, -1);
+    check(fake_recent_kernel == -1 && g_cur_cuda_cores[0] == 1000,
+          "limit 0: negative recent_kernel kept, tokens untouched");
+    check(sleep_calls == 0,
+          "no limit: negative recent_kernel does not block");
 
     pthread_t tid;
     struct timespec t0, t1;
