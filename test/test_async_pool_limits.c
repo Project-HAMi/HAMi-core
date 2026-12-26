@@ -603,19 +603,35 @@ static void test_retained_memory_stays_charged(allocated_list *list) {
     check_eq("retain free p3", cuMemFreeAsync(p3, g_stream0), CUDA_SUCCESS);
     check_u64("freed p3 kept", g_usage[0], 70 * MIB);
 
-    /* A trim that releases nothing leaves the reservation refused. */
+    /* A trim that releases nothing (the free has not run yet) leaves the
+     * quota short, but the pool keeps 50 MiB of freed memory that is still
+     * charged, and the driver serves 40 MiB from it on the same stream. */
     g_trim_releases = 0;
     CUdeviceptr p4 = 0;
-    check_eq("idle memory that cannot be trimmed refuses",
-             cuMemAllocAsync(&p4, 40 * MIB, g_stream0), CUDA_ERROR_OUT_OF_MEMORY);
-    check_u64("refused alloc leaves usage", g_usage[0], 70 * MIB);
+    g_pool_live[0] = 60 * MIB;
+    check_eq("untrimmed idle memory is reused",
+             cuMemAllocAsync(&p4, 40 * MIB, g_stream0), CUDA_SUCCESS);
+    check_u64("reused idle memory not charged again", g_usage[0], 70 * MIB);
+    g_pool_live[0] = 20 * MIB;
+    check_eq("retain free p4", cuMemFreeAsync(p4, g_stream0), CUDA_SUCCESS);
+    check_u64("freed p4 kept", g_usage[0], 70 * MIB);
+
+    /* Had the pool grown instead, past the quota, the allocation is undone
+     * and refused, and the growth the pool keeps stays charged. */
+    CUdeviceptr p5 = 0;
+    g_pool_high[0] = g_pool_reserved[0] = 120 * MIB;
+    check_eq("pool growth past quota refused",
+             cuMemAllocAsync(&p5, 40 * MIB, g_stream0), CUDA_ERROR_OUT_OF_MEMORY);
+    check_u64("pool growth past quota charged", g_usage[0], 110 * MIB);
+    check_u64("pool growth past quota aggregate limit", list->limit, 110 * MIB);
     g_trim_releases = 1;
 
     /* An explicit trim refunds what the pool released, down to live chunks. */
     check_eq("user trim", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
     check_u64("user trim refunds idle memory", g_usage[0], 20 * MIB);
 
-    /* Lowering the threshold refunds what the next sync releases. */
+    /* Lowering the threshold releases nothing until the next synchronization,
+     * so nothing is refunded until the pool is seen to hold less. */
     g_pool_live[0] = 0;
     check_eq("retain free p2", cuMemFreeAsync(p2, g_stream0), CUDA_SUCCESS);
     check_u64("freed p2 kept", g_usage[0], 20 * MIB);
@@ -623,11 +639,15 @@ static void test_retained_memory_stays_charged(allocated_list *list) {
     check_eq("lower threshold",
              cuMemPoolSetAttribute(g_pool0_a, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &threshold),
              CUDA_SUCCESS);
-    check_u64("lower threshold keeps only the threshold", g_usage[0], 5 * MIB);
+    check_u64("lower threshold refunds nothing before release", g_usage[0], 20 * MIB);
+    g_pool_reserved[0] = 5 * MIB;
     threshold = 0;
     check_eq("zero threshold",
              cuMemPoolSetAttribute(g_pool0_a, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &threshold),
              CUDA_SUCCESS);
+    check_u64("released memory refunded when seen", g_usage[0], 5 * MIB);
+    g_pool_reserved[0] = 0;
+    check_eq("zero threshold trim", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
     check_u64("zero threshold refunds all", g_usage[0], 0);
     check_u64("zero threshold aggregate limit", list->limit, 0);
 
@@ -679,6 +699,28 @@ static void test_retained_unknown(allocated_list *list) {
     check_eq("unknown free", cuMemFreeAsync(p, g_stream0), CUDA_SUCCESS);
     cuda_library_entry[OVERRIDE_cuMemPoolGetAttribute].fn_ptr = stub_cuMemPoolGetAttribute;
     check_u64("unknown kept memory refunded", g_usage[0], 0);
+}
+
+/* A graph allocation is admitted against the quota too, so freed memory a
+ * pool keeps is trimmed to make room for it. */
+static void test_retained_trimmed_for_graph(allocated_list *list) {
+    CUdeviceptr p = 0;
+    graph_charge_entry *g = NULL;
+
+    reset_state(list);
+    g_limit[0] = 100 * MIB;
+    g_pool_threshold[0] = UINT64_MAX;
+    g_pool_high[0] = g_pool_reserved[0] = g_pool_live[0] = 80 * MIB;
+    check_eq("graph retain alloc", cuMemAllocAsync(&p, 80 * MIB, g_stream0), CUDA_SUCCESS);
+    g_pool_live[0] = 0;
+    check_eq("graph retain free", cuMemFreeAsync(p, g_stream0), CUDA_SUCCESS);
+    check_u64("graph retain kept", g_usage[0], 80 * MIB);
+    check_eq("graph alloc trims kept memory",
+             graph_alloc_begin((CUgraph)0x77, 0, 30 * MIB, 1, 1, &g), CUDA_SUCCESS);
+    check_eq("graph alloc trimmed once", g_trim_calls, 1);
+    check_u64("graph alloc charged after trim", g_usage[0], 30 * MIB);
+    graph_alloc_end(g, 0, CUDA_ERROR_UNKNOWN);
+    check_u64("graph alloc rolled back", g_usage[0], 0);
 }
 
 int main(void) {
@@ -733,6 +775,7 @@ int main(void) {
     test_retained_memory_stays_charged(&async_list);
     test_retained_threshold_and_destroy(&async_list);
     test_retained_unknown(&async_list);
+    test_retained_trimmed_for_graph(&async_list);
 
     reset_state(&async_list);
     device_allocasync = NULL;
