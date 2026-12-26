@@ -30,6 +30,9 @@ typedef struct {
     /* Reserved before a first use, so its resident charge always has a
      * record to be refunded from. */
     void *record;
+    /* For a first launch: heap growth charged when the context's heap limit
+     * was set, which the driver had not backed before this launch. */
+    size_t heap_unbacked;
     uint64_t teardown_snapshot;
 } module_load_scope_t;
 
@@ -153,7 +156,31 @@ static void begin_module_load(module_load_scope_t *scope, int attempts) {
     }
 }
 
-static int64_t *heap_prepaid_find(CUcontext ctx, cuuint64_t ctx_id, int create);
+/* The driver refuses any change of the malloc heap once a kernel has used
+ * it, even to the size it has (an RTX 4050 returns CUDA_ERROR_INVALID_VALUE
+ * from the launch on, before any synchronization), so setting it to that
+ * size tells whether the current context's heap is backed: 1 if it is, 0 if
+ * not, -1 if that cannot be told. */
+static int malloc_heap_backed(void) {
+    size_t now = 0;
+    if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit, &now,
+                           CU_LIMIT_MALLOC_HEAP_SIZE) != CUDA_SUCCESS) {
+        return -1;
+    }
+    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSetLimit,
+                                      CU_LIMIT_MALLOC_HEAP_SIZE, now);
+    return res == CUDA_SUCCESS ? 0 : res == CUDA_ERROR_INVALID_VALUE ? 1 : -1;
+}
+
+/* Heap growth already charged that this first use backed, if it did: taken
+ * from the context's record, to be left out of what the use is charged. */
+static size_t heap_backed_by_use(module_load_scope_t *scope) {
+    if (scope->heap_unbacked == 0 || malloc_heap_backed() != 1) {
+        return 0;
+    }
+    module_heap_unbacked_set(scope->ctx, scope->ctx_id, scope->dev, 0);
+    return scope->heap_unbacked;
+}
 
 /* Samples after the native call and charges what it placed to handle.  A load
  * that would pass the limit is undone with rollback.  With rollback NULL the
@@ -181,22 +208,20 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
         if (after > scope->before) {
             size = (size_t)(after - scope->before);
         }
-        int64_t *heap = scope->kernel != NULL && size > 0
-                            ? heap_prepaid_find(scope->ctx, scope->ctx_id, 0) : NULL;
-        if (heap != NULL && size >= (size_t)*heap) {
-            /* This launch backed the heap, which was charged when set. */
-            size -= (size_t)*heap;
-            *heap = 0;
-        }
     } else {
         LOG_WARN("failed to sample post-load GPU memory on dev=%d", scope->dev);
+    }
+    /* The heap this use backed was charged when its limit was set. */
+    size_t heap = heap_backed_by_use(scope);
+    if (measured) {
+        size = size > heap ? size - heap : 0;
     }
     if (!measured) {
         /* The next sample on this device charges it from this baseline. */
         void *record = scope->record != NULL ? scope->record : module_record_reserve();
         scope->record = NULL;
         module_pending_set(scope->dev, (CUmodule)handle, scope->kernel, scope->ctx,
-                           scope->ctx_id, 0, scope->before, record);
+                           scope->ctx_id, 0, scope->before + (int64_t)heap, record);
     }
     if (scope->kernel != NULL) {
         /* Marked under the load lock, so no other thread samples it too. */
@@ -306,49 +331,6 @@ static int64_t limit_change_backed_later(CUlimit limit, int have_old, size_t old
     return (int64_t)now - (int64_t)old_value;
 }
 
-/* Heap growth charged when the limit was set, per context, until the driver
- * backs the heap. That happens at the first launch of a kernel that calls
- * malloc, and if that launch is sampled as a library kernel's first use, the
- * sample holds the heap too: finish_code_load takes this out of a sample at
- * least this large, once. Guarded by the module-load lock. */
-#define HEAP_PREPAID_SLOTS 64
-static struct {
-    CUcontext ctx;
-    cuuint64_t ctx_id;
-    int64_t bytes;
-} heap_prepaid[HEAP_PREPAID_SLOTS];
-
-static int64_t *heap_prepaid_find(CUcontext ctx, cuuint64_t ctx_id, int create) {
-    int spare = -1;
-    for (int i = 0; i < HEAP_PREPAID_SLOTS; i++) {
-        if (heap_prepaid[i].bytes > 0 && heap_prepaid[i].ctx == ctx &&
-            heap_prepaid[i].ctx_id == ctx_id) {
-            return &heap_prepaid[i].bytes;
-        }
-        if (heap_prepaid[i].bytes <= 0 && spare < 0) {
-            spare = i;
-        }
-    }
-    if (!create) {
-        return NULL;
-    }
-    if (spare < 0) {
-        /* Full: the oldest contexts may be gone, so reuse a slot. */
-        spare = (int)(ctx_id % HEAP_PREPAID_SLOTS);
-    }
-    heap_prepaid[spare].ctx = ctx;
-    heap_prepaid[spare].ctx_id = ctx_id;
-    heap_prepaid[spare].bytes = 0;
-    return &heap_prepaid[spare].bytes;
-}
-
-static void heap_prepaid_add(CUcontext ctx, cuuint64_t ctx_id, int64_t delta) {
-    int64_t *bytes = heap_prepaid_find(ctx, ctx_id, delta > 0);
-    if (bytes != NULL) {
-        *bytes = *bytes + delta > 0 ? *bytes + delta : 0;
-    }
-}
-
 /* A change that cannot be measured after retries, or whose samples a context
  * teardown may have changed, stays as the driver made it and is not charged.
  * The context keeps what earlier changes were charged: that memory may still
@@ -383,11 +365,17 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
      * and refunded when it is lowered before the heap is used. */
     int64_t later = scope->ctx != NULL && scope->dev >= 0
                         ? limit_change_backed_later(limit, have_old, old_value, value) : 0;
-    int prepaid = 0;
+    int heap_change = 0;
+    size_t heap_paid = 0;
     if ((later > 0 && later > delta) || (later < 0 && later < delta)) {
+        heap_paid = module_heap_unbacked(scope->ctx, scope->ctx_id, scope->dev);
+        /* A decrease refunds at most what raising the heap was charged. */
+        if (later < 0 && (uint64_t)(-later) > heap_paid) {
+            later = -(int64_t)heap_paid;
+        }
         delta = later;
         measured = 1;
-        prepaid = 1;
+        heap_change = 1;
     }
     if (!measured && scope->ctx != NULL && scope->dev >= 0) {
         if (estimate != 0) {
@@ -405,8 +393,9 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
                                                              scope->dev, delta, 0);
             if (admit_res == CUDA_SUCCESS) {
                 *charged = delta;
-                if (prepaid) {
-                    heap_prepaid_add(scope->ctx, scope->ctx_id, delta);
+                if (heap_change) {
+                    module_heap_unbacked_set(scope->ctx, scope->ctx_id, scope->dev,
+                                             (size_t)((int64_t)heap_paid + delta));
                 }
             } else {
                 if (restore_limit(limit, have_old, old_value)) {
@@ -419,8 +408,9 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
                     module_adjust_limit_reserve(scope->ctx, scope->ctx_id,
                                                 scope->dev, delta, 1);
                     *charged = delta;
-                    if (prepaid) {
-                        heap_prepaid_add(scope->ctx, scope->ctx_id, delta);
+                    if (heap_change) {
+                        module_heap_unbacked_set(scope->ctx, scope->ctx_id, scope->dev,
+                                                 (size_t)((int64_t)heap_paid + delta));
                     }
                 }
             }
@@ -967,6 +957,17 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
         module_load_scope_cleanup(&scope);
         res = call(arg);
     } else {
+        /* A heap backed outside any sample needs nothing taken out of one. */
+        scope.heap_unbacked = module_heap_unbacked(scope.ctx, scope.ctx_id, scope.dev);
+        if (scope.heap_unbacked > 0) {
+            int backed = malloc_heap_backed();
+            if (backed == 1) {
+                module_heap_unbacked_set(scope.ctx, scope.ctx_id, scope.dev, 0);
+            }
+            if (backed != 0) {
+                scope.heap_unbacked = 0;
+            }
+        }
         res = call(arg);
         res = finish_code_load(&scope, (void *)scope.library, res, NULL);
     }
