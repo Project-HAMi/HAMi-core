@@ -701,6 +701,68 @@ static void test_retained_unknown(allocated_list *list) {
     check_u64("unknown kept memory refunded", g_usage[0], 0);
 }
 
+/* A free refunds at most its own chunk, also after the threshold was lowered
+ * below what the pool keeps; a trim whose result cannot be read keeps the
+ * charge; and a chunk past the quota that cannot be freed back goes to the
+ * caller, still charged. */
+static void test_retained_edge_cases(allocated_list *list) {
+    CUdeviceptr a = 0;
+    CUdeviceptr b = 0;
+    cuuint64_t threshold = 5 * MIB;
+
+    reset_state(list);
+    g_limit[0] = 100 * MIB;
+    g_pool_threshold[0] = UINT64_MAX;
+    g_pool_high[0] = g_pool_reserved[0] = g_pool_live[0] = 30 * MIB;
+    check_eq("edge alloc a", cuMemAllocAsync(&a, 30 * MIB, g_stream0), CUDA_SUCCESS);
+    g_pool_high[0] = g_pool_reserved[0] = g_pool_live[0] = 60 * MIB;
+    check_eq("edge alloc b", cuMemAllocAsync(&b, 30 * MIB, g_stream0), CUDA_SUCCESS);
+    g_pool_live[0] = 30 * MIB;
+    check_eq("edge free a", cuMemFreeAsync(a, g_stream0), CUDA_SUCCESS);
+    check_u64("edge a kept", g_usage[0], 60 * MIB);
+    check_eq("edge lower threshold",
+             cuMemPoolSetAttribute(g_pool0_a, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &threshold),
+             CUDA_SUCCESS);
+    check_u64("edge lower threshold refunds nothing", g_usage[0], 60 * MIB);
+    g_pool_live[0] = 0;
+    check_eq("edge free b", cuMemFreeAsync(b, g_stream0), CUDA_SUCCESS);
+    check_u64("free refunds only its chunk", g_usage[0], 30 * MIB);
+
+    cuda_library_entry[OVERRIDE_cuMemPoolGetAttribute].fn_ptr = NULL;
+    check_eq("edge trim unknown", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
+    cuda_library_entry[OVERRIDE_cuMemPoolGetAttribute].fn_ptr = stub_cuMemPoolGetAttribute;
+    check_u64("unseen trim keeps the charge", g_usage[0], 30 * MIB);
+    check_eq("edge trim seen", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
+    check_u64("seen trim refunds", g_usage[0], 0);
+
+    /* 80 MiB freed into the pool and kept; a 40 MiB allocation that cannot
+     * be trimmed for grows the pool by 40 MiB past the quota, and its free
+     * back fails. */
+    CUdeviceptr c = 0;
+    CUdeviceptr d = 0;
+    g_pool_threshold[0] = UINT64_MAX;
+    g_pool_high[0] = g_pool_reserved[0] = g_pool_live[0] = 80 * MIB;
+    check_eq("edge alloc c", cuMemAllocAsync(&c, 80 * MIB, g_stream0), CUDA_SUCCESS);
+    g_pool_live[0] = 0;
+    check_eq("edge free c", cuMemFreeAsync(c, g_stream0), CUDA_SUCCESS);
+    check_u64("edge c kept", g_usage[0], 80 * MIB);
+    g_trim_releases = 0;
+    g_pool_high[0] = g_pool_reserved[0] = 120 * MIB;
+    g_pool_live[0] = 40 * MIB;
+    g_free_result = CUDA_ERROR_UNKNOWN;
+    check_eq("unfreeable chunk goes to the caller",
+             cuMemAllocAsync(&d, 40 * MIB, g_stream0), CUDA_SUCCESS);
+    check_u64("unfreeable chunk stays charged", g_usage[0], 120 * MIB);
+    g_free_result = CUDA_SUCCESS;
+    g_trim_releases = 1;
+    g_pool_live[0] = 0;
+    check_eq("edge free d", cuMemFreeAsync(d, g_stream0), CUDA_SUCCESS);
+    g_pool_reserved[0] = 0;
+    check_eq("edge final trim", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
+    check_u64("edge all refunded", g_usage[0], 0);
+    check_u64("edge aggregate limit", list->limit, 0);
+}
+
 /* A graph allocation is admitted against the quota too, so freed memory a
  * pool keeps is trimmed to make room for it. */
 static void test_retained_trimmed_for_graph(allocated_list *list) {
@@ -776,6 +838,7 @@ int main(void) {
     test_retained_threshold_and_destroy(&async_list);
     test_retained_unknown(&async_list);
     test_retained_trimmed_for_graph(&async_list);
+    test_retained_edge_cases(&async_list);
 
     reset_state(&async_list);
     device_allocasync = NULL;
