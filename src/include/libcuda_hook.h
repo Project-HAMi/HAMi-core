@@ -12,6 +12,10 @@
 #include <dlfcn.h>
 #define NVML_NO_UNVERSIONED_FUNC_DEFS
 #include <cuda.h>
+#if CUDA_VERSION < 13000
+CUresult CUDAAPI cuCtxGetDevice_v2(CUdevice *device, CUcontext ctx);
+CUresult CUDAAPI cuCtxSynchronize_v2(CUcontext ctx);
+#endif
 #include <pthread.h>
 #include "include/log_utils.h"
 
@@ -68,6 +72,7 @@ typedef enum {
     CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxSetFlags_v2),
     CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxRelease_v2),
     CUDA_OVERRIDE_ENUM(cuCtxGetDevice),
+    CUDA_OVERRIDE_ENUM(cuCtxGetDevice_v2),
     CUDA_OVERRIDE_ENUM(cuCtxCreate_v2),
     CUDA_OVERRIDE_ENUM(cuCtxCreate_v3),
     CUDA_OVERRIDE_ENUM(cuCtxCreate_v4),
@@ -89,6 +94,7 @@ typedef enum {
     CUDA_OVERRIDE_ENUM(cuCtxSetLimit),
     CUDA_OVERRIDE_ENUM(cuCtxSetSharedMemConfig),
     CUDA_OVERRIDE_ENUM(cuCtxSynchronize),
+    CUDA_OVERRIDE_ENUM(cuCtxSynchronize_v2),
     CUDA_OVERRIDE_ENUM(cuGetExportTable),
 
     /* cuStream Part */

@@ -30,6 +30,9 @@ static void *graph_loader_symbol(void *handle, const char *name) {
     void *symbol = NULL;
     if (strcmp(name, "cuGraphAddNode") == 0) symbol = graph_loader_legacy;
     if (strcmp(name, "cuInit") == 0) symbol = graph_loader_init;
+    /* Non-NULL sentinels for the legacy-only driver. Never called. */
+    if (strcmp(name, "cuCtxGetDevice") == 0 || strcmp(name, "cuCtxSynchronize") == 0)
+        symbol = &graph_loader_handle;
     if (graph_loader_v2_present && strcmp(name, "cuGraphAddNode_v2") == 0) symbol = graph_loader_v2;
     return symbol;
 }
@@ -38,6 +41,11 @@ static void *graph_loader_symbol(void *handle, const char *name) {
 static int check_graph_loader_abi(void) {
     real_dlsym = graph_loader_symbol;
     load_cuda_libraries();
+    if (cuda_library_entry[OVERRIDE_cuCtxGetDevice_v2].fn_ptr ||
+        cuda_library_entry[OVERRIDE_cuCtxSynchronize_v2].fn_ptr) {
+        puts("FAIL explicit-context slot borrowed a legacy ABI");
+        return 1;
+    }
     void *legacy = graph_loader_legacy;
     if (cuda_library_entry[OVERRIDE_cuGraphAddNode].fn_ptr != legacy ||
         cuda_library_entry[OVERRIDE_cuGraphAddNode_v2].fn_ptr != NULL ||

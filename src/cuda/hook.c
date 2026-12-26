@@ -42,6 +42,7 @@ cuda_entry_t cuda_library_entry[] = {
     {.name = "cuDevicePrimaryCtxSetFlags_v2"},
     {.name = "cuDevicePrimaryCtxRelease_v2"},
     {.name = "cuCtxGetDevice"},
+    {.name = "cuCtxGetDevice_v2"},
     {.name = "cuCtxCreate_v2"},
     {.name = "cuCtxCreate_v3"},
     {.name = "cuCtxCreate_v4"},
@@ -63,6 +64,7 @@ cuda_entry_t cuda_library_entry[] = {
     {.name = "cuCtxSetLimit"},
     {.name = "cuCtxSetSharedMemConfig"},
     {.name = "cuCtxSynchronize"},
+    {.name = "cuCtxSynchronize_v2"},
     {.name = "cuGetExportTable"},
     /* Stream Part */
     {.name = "cuStreamCreate"},
@@ -378,6 +380,7 @@ void load_cuda_libraries() {
                 LOG_INFO("can't find function %s in %s", cuda_library_entry[i].name,cuda_filename);
                 /* Older spellings of these take other arguments; leave the slot empty instead. */
                 if (i == OVERRIDE_cuStreamGetCtx_v2 ||
+                    i == OVERRIDE_cuCtxGetDevice_v2 || i == OVERRIDE_cuCtxSynchronize_v2 ||
                     i == OVERRIDE_cuGraphAddNode_v2 || i == OVERRIDE_cuGraphAddNode_v3 ||
                     i == OVERRIDE_cuGraphExecUpdate_v2 || i == OVERRIDE_cuGraphExecKernelNodeSetParams_v2 ||
                     i == OVERRIDE_cuCtxCreate_v3 || i == OVERRIDE_cuCtxCreate_v4 ||
@@ -671,6 +674,19 @@ static int resolve_indexed_procedure(const char *symbol, void **pfn, int version
             const char *name = named_per_thread || (flags & CU_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM)
                 ? stream->per_thread : (stream->legacy != NULL ? stream->legacy : stream->base);
             void *hook = __dlsym_hook_section(NULL, name);
+            if (hook != NULL) *pfn = hook;
+        }
+        return 1;
+    }
+    /* The four-argument resolver normally skips native availability checks.
+     * Do not advertise explicit-context hooks on a pre-13 driver. */
+    if (!v2 && (strcmp(symbol, "cuCtxGetDevice_v2") == 0 ||
+                strcmp(symbol, "cuCtxSynchronize_v2") == 0 ||
+                (version >= 13000 && (strcmp(symbol, "cuCtxGetDevice") == 0 ||
+                                      strcmp(symbol, "cuCtxSynchronize") == 0)))) {
+        *result = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress, symbol, pfn, version, flags);
+        if (*result == CUDA_SUCCESS && *pfn != NULL) {
+            void *hook = find_symbols_in_table(procedure, symbol, version);
             if (hook != NULL) *pfn = hook;
         }
         return 1;

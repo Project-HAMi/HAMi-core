@@ -114,10 +114,25 @@ void memory_op_enter(void) {
     __atomic_add_fetch(&memory_op_depth, 1, __ATOMIC_SEQ_CST);
 }
 void memory_op_leave(void) { __atomic_sub_fetch(&memory_op_depth, 1, __ATOMIC_SEQ_CST); }
-uint64_t graph_sync_begin(void) { return 0; }
+static CUcontext synced, native_target;
+static CUresult sync_result;
+static _Thread_local CUcontext thread_context;
+
+static CUresult driver_current(CUcontext *ctx) {
+    *ctx = thread_context;
+    return CUDA_SUCCESS;
+}
+static CUresult driver_sync(CUcontext ctx) {
+    native_target = ctx;
+    return sync_result;
+}
+static CUresult driver_legacy_sync(void) { return driver_sync(NULL); }
+
+uint64_t graph_sync_begin(void) { return 42; }
 void graph_synchronized(CUcontext ctx, CUstream stream, int whole_context,
                         uint64_t submitted) {
-    (void)ctx; (void)stream; (void)whole_context; (void)submitted;
+    EXPECT(memory_op_depth == 1 && !stream && whole_context && submitted == 42);
+    synced = ctx;
 }
 int add_gpu_device_memory_usage(int32_t pid, int dev, size_t usage, int type) {
     (void)pid; (void)type;
@@ -240,10 +255,42 @@ static void *create_thread(void *arg) {
     return (void *)(uintptr_t)cuCtxCreate_v2(out, 0, 0);
 }
 
+static void *sync_worker(void *arg) {
+    CUcontext target = arg;
+    EXPECT(thread_context == NULL);
+    EXPECT(cuCtxSynchronize_v2(target) == CUDA_SUCCESS);
+    EXPECT(native_target == target && synced == target);
+    /* Context A is current, but the caller explicitly synchronizes B. */
+    CUcontext current = (CUcontext)&thread_context;
+    thread_context = current;
+    EXPECT(current != target);
+    native_target = synced = NULL;
+    EXPECT(cuCtxSynchronize_v2(target) == CUDA_SUCCESS);
+    EXPECT(native_target == target && synced == target);
+    EXPECT(thread_context == current && memory_op_depth == 0);
+    synced = NULL;
+    EXPECT(cuCtxSynchronize_v2(NULL) == CUDA_SUCCESS);
+    EXPECT(native_target == NULL && synced == thread_context);
+    synced = NULL;
+    EXPECT(cuCtxSynchronize() == CUDA_SUCCESS && synced == thread_context);
+    synced = NULL;
+    sync_result = CUDA_ERROR_INVALID_CONTEXT;
+    EXPECT(cuCtxSynchronize_v2(target) == CUDA_ERROR_INVALID_CONTEXT);
+    EXPECT(synced == NULL && memory_op_depth == 0);
+    return NULL;
+}
+
 int main(void) {
     CUcontext a, b, c, d;
 
     log_utils_init();
+    cuda_library_entry[OVERRIDE_cuCtxGetCurrent].fn_ptr = driver_current;
+    cuda_library_entry[OVERRIDE_cuCtxSynchronize].fn_ptr = driver_legacy_sync;
+    EXPECT(cuCtxSynchronize_v2(NULL) == CUDA_ERROR_NOT_SUPPORTED);
+    cuda_library_entry[OVERRIDE_cuCtxSynchronize_v2].fn_ptr = driver_sync;
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, sync_worker, &a) != 0) return 1;
+    if (pthread_join(worker, NULL) != 0) return 1;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxCreate_v2)].fn_ptr = driver_create_v2;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxCreate_v3)].fn_ptr = driver_create_v3;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxCreate_v4)].fn_ptr = driver_create_v4;
