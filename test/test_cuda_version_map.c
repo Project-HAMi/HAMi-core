@@ -472,6 +472,82 @@ static int check_legacy_copy_abi(void) {
     return 0;
 }
 
+static int check_unavailable_context_proc(const char *name) {
+    static const struct {
+        CUresult result;
+        CUdriverProcAddressQueryResult status;
+    } cases[] = {
+        {CUDA_SUCCESS, CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND},
+        {CUDA_SUCCESS, CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT},
+        {CUDA_ERROR_NOT_FOUND, CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND},
+        {CUDA_ERROR_INVALID_VALUE, CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT}
+    };
+    int failures = 0;
+    lookup_pointer = NULL;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        lookup_result = cases[i].result;
+        lookup_status = cases[i].status;
+        for (int api = 0; api < 4; api++) {
+            void *p = (void *)"sentinel";
+            CUdriverProcAddressQueryResult status = STATUS_POISON;
+            CUresult r;
+            if (api == 0) r = cuGetProcAddress(name, &p, 13000, 0);
+            else if (api == 1) r = _cuGetProcAddress(name, &p, 13000, 0);
+            else if (api == 2) r = cuGetProcAddress_v2(name, &p, 13000, 0, &status);
+            else r = _cuGetProcAddress_v2(name, &p, 13000, 0, &status);
+            if (r != lookup_result || p != NULL || (api >= 2 && status != lookup_status)) {
+                printf("FAIL unavailable %s api=%d case=%zu result=%d status=%d p=%p\n",
+                       name, api, i, r, status, p);
+                failures++;
+            }
+        }
+    }
+    lookup_result = CUDA_SUCCESS;
+    lookup_status = CU_GET_PROC_ADDRESS_SUCCESS;
+    lookup_pointer = (void *)"native";
+    return failures;
+}
+
+static int check_context_procs(void) {
+    const char *names[][2] = {
+        {"cuCtxGetDevice", "cuCtxGetDevice_v2"},
+        {"cuCtxSynchronize", "cuCtxSynchronize_v2"}
+    };
+    const int versions[] = {2000, 12090, 13000, 13030};
+    cuda_library_entry[OVERRIDE_cuGetProcAddress].fn_ptr = stub_get_proc_address;
+    cuda_library_entry[OVERRIDE_cuGetProcAddress_v2].fn_ptr = stub_get_proc_address_v2;
+    lookup_result = CUDA_SUCCESS;
+    lookup_status = CU_GET_PROC_ADDRESS_SUCCESS;
+    for (size_t n = 0; n < 2; n++) {
+        g_present[0] = names[n][0];
+        g_present[1] = names[n][1];
+        g_present[2] = NULL;
+        for (int v2 = 0; v2 <= 1; v2++) {
+            for (size_t i = 0; i < sizeof(versions) / sizeof(versions[0]); i++) {
+                int version = versions[i];
+                void *p = NULL;
+                CUdriverProcAddressQueryResult status = STATUS_POISON;
+                lookup_pointer = (void *)"native";
+                CUresult r = v2 ? _cuGetProcAddress_v2(names[n][0], &p, version, 0, &status)
+                                : _cuGetProcAddress(names[n][0], &p, version, 0);
+                if (r != CUDA_SUCCESS || p != g_present[version >= 13000] ||
+                    (v2 && status != CU_GET_PROC_ADDRESS_SUCCESS)) {
+                    printf("FAIL %s version=%d resolver_v2=%d\n", names[n][0], version, v2);
+                    return 1;
+                }
+            }
+            lookup_pointer = NULL;
+            void *p = NULL;
+            CUresult r = v2 ? _cuGetProcAddress_v2(names[n][0], &p, 13000, 0, NULL)
+                            : _cuGetProcAddress(names[n][0], &p, 13000, 0);
+            if (r != CUDA_SUCCESS || p != NULL) return 1;
+        }
+        if (check_unavailable_context_proc(names[n][0]) ||
+            check_unavailable_context_proc(names[n][1])) return 1;
+    }
+    return 0;
+}
+
 /** Run CUDA version mapping and graph procedure lookup regressions. */
 int main(void) {
     /* Boundaries from cudaTypedefs.h: cuCtxCreate _v2 / _v3 from 11040 / _v4
@@ -531,6 +607,7 @@ int main(void) {
     failures += check_graph_node_procs();
     failures += check_graph_pool_procs();
 
+    failures += check_context_procs();
     failures += check_graph_loader_abi();
 
     if (failures) {
