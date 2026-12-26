@@ -3005,6 +3005,9 @@ typedef struct module_alloc_entry {
     cuuint64_t ctx_id;
     CUdevice dev;
     size_t size;
+    /* On a limit's reservation: the part of size charged for raising the
+     * malloc heap, which the driver has not backed yet. */
+    size_t heap;
     struct module_alloc_entry *next;
 } module_alloc_entry_t;
 
@@ -3399,6 +3402,30 @@ static module_alloc_entry_t *find_limit_entry_locked(CUcontext ctx, cuuint64_t c
     return entry;
 }
 
+size_t module_heap_unbacked(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
+    size_t heap = 0;
+    no_cancel_enter();
+    lock_module_list();
+    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
+    if (entry != NULL) {
+        heap = entry->heap;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    no_cancel_leave();
+    return heap;
+}
+
+void module_heap_unbacked_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev, size_t heap) {
+    no_cancel_enter();
+    lock_module_list();
+    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
+    if (entry != NULL) {
+        entry->heap = heap;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    no_cancel_leave();
+}
+
 CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
                                      CUdevice dev, int64_t delta, int force) {
     if (ctx == NULL || delta == 0) {
@@ -3745,6 +3772,7 @@ int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
             fresh->ctx_id = ctx_id;
             fresh->dev = dev;
             fresh->size = 0;
+            fresh->heap = 0;
             fresh->next = module_alloc_list;
             module_alloc_list = fresh;
             fresh = NULL;
