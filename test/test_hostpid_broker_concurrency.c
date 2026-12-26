@@ -115,6 +115,10 @@ nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int index, nvmlDevice_t *device
     return NVML_SUCCESS;
 }
 
+nvmlReturn_t nvmlDeviceGetHandleByIndex_v2(unsigned int index, nvmlDevice_t *device) {
+    return nvmlDeviceGetHandleByIndex(index, device);
+}
+
 nvmlReturn_t nvmlDeviceGetComputeRunningProcesses(
     nvmlDevice_t device, unsigned int *count, nvmlProcessInfo_v1_t *processes) {
     (void)device;
