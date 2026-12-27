@@ -3723,9 +3723,10 @@ static int test_ctx_set_limit_malloc_heap(void) {
 /* When the launch that backs the heap is sampled as a library kernel's first
  * use, the heap charged when it was set is not charged again, also when the
  * sample fails and is resolved later, while a first use that does not back
- * it is charged in full, however large. A raise whose new limit cannot be
- * read is charged as asked, and a decrease is then not refunded; a decrease
- * refunds at most what the heap was charged, never another limit's charge. */
+ * it is charged in full, however large. A change whose new limit cannot be
+ * read is taken as asked, so raising the heap again is not charged twice; a
+ * heap whose old limit cannot be read is left unchanged; a decrease refunds
+ * at most what the heap was charged, never another limit's charge. */
 static int test_ctx_set_limit_malloc_heap_first_launch(void) {
     REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
     reset_fake_libraries();
@@ -3791,7 +3792,15 @@ static int test_ctx_set_limit_malloc_heap_first_launch(void) {
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 160 * MIB);
     fake_heap_get_fails_after_set = 1;
     REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 8 * MIB) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 128 * MIB);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 40 * MIB) == CUDA_SUCCESS);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 160 * MIB);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 8 * MIB) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 128 * MIB);
+    fake_heap_get_fails = 1;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 72 * MIB) == CUDA_ERROR_UNKNOWN);
+    REQUIRE(fake_heap_limit == 8 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 128 * MIB);
 
     /* Lowering a heap that was never charged refunds nothing, though the
      * context was charged for its stack. */

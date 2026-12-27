@@ -317,8 +317,9 @@ static int limit_reserves_memory(CUlimit limit) {
  * is launched (1 GiB set, 0 MiB at cuCtxSetLimit, 1026 MiB at that launch on
  * an RTX 4050), so a sample here sees none of it. Returns the change asked
  * for, as the driver reports the new limit, or 0 for other limits. If the
- * new limit cannot be read, a raise to value is taken as asked and a
- * decrease is not refunded. */
+ * new limit cannot be read, the change is taken as asked: the driver accepted
+ * value, and a decrease that kept its charge would charge the next raise
+ * twice. */
 static int64_t limit_change_backed_later(CUlimit limit, int have_old, size_t old_value,
                                          size_t value) {
     size_t now = 0;
@@ -326,7 +327,7 @@ static int64_t limit_change_backed_later(CUlimit limit, int have_old, size_t old
         return 0;
     }
     if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit, &now, limit) != CUDA_SUCCESS) {
-        return value > old_value ? (int64_t)(value - old_value) : 0;
+        now = value;
     }
     return (int64_t)now - (int64_t)old_value;
 }
@@ -453,10 +454,16 @@ static CUresult set_limit_accounted(CUlimit limit, size_t value, int64_t estimat
     begin_module_load(&scope, LIMIT_SAMPLE_ATTEMPTS);
     /* Read the old limit under the lock, so a rollback restores the limit
      * another thread may have just set instead of an older one. */
-    have_old = CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetLimit) != NULL &&
-               CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit, &old_value, limit) ==
-                   CUDA_SUCCESS;
-    if (scope.ctx != NULL && scope.dev >= 0 &&
+    CUresult old_res = CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetLimit) == NULL
+        ? CUDA_ERROR_NOT_SUPPORTED
+        : CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit, &old_value, limit);
+    have_old = old_res == CUDA_SUCCESS;
+    if (limit == CU_LIMIT_MALLOC_HEAP_SIZE && !have_old) {
+        /* No sample sees a heap change, so without the old size a raise
+         * could be neither charged nor put back. */
+        LOG_WARN("could not read the malloc heap limit: %d; leaving it unchanged", old_res);
+        res = old_res;
+    } else if (scope.ctx != NULL && scope.dev >= 0 &&
         module_prepare_limit_entry(scope.ctx, scope.ctx_id, scope.dev) != 0) {
         /* Without an entry a charge would have no owner to refund it. */
         LOG_WARN("no memory to track limit %d on dev=%d; leaving it unchanged",
