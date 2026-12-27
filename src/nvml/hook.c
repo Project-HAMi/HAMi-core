@@ -307,6 +307,7 @@ void load_nvml_libraries() {
 }
 
 void nvml_preInit() {
+    log_utils_init();
     ensure_initialized();
     load_nvml_libraries();
     /* Identity until CUDA builds the map from CUDA_VISIBLE_DEVICES; a map

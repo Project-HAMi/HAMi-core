@@ -161,6 +161,28 @@ static int invalid_sm_override(void) {
     return expect(0, 50, cache);
 }
 
+/* A log level that is only in the file must still take effect. */
+static int log_level_in_file(void) {
+    char cache[64];
+    char content[256];
+    int rc;
+
+    fresh_cache(cache, sizeof(cache));
+    unsetenv("LIBCUDA_LOG_LEVEL");
+    g_log_level = 2;
+    snprintf(content, sizeof(content),
+             "LIBCUDA_LOG_LEVEL=1\n"
+             "CUDA_DEVICE_MEMORY_SHARED_CACHE=%s\n",
+             cache);
+    write_override(content);
+    rc = expect(0, -1, cache);
+    if (g_log_level != 1) {
+        fprintf(stderr, "log level %d, expected 1\n", g_log_level);
+        rc = 1;
+    }
+    return rc;
+}
+
 int main(void) {
     static const struct {
         const char *name;
@@ -171,6 +193,7 @@ int main(void) {
         {"bad line in the middle", bad_line},
         {"no file", no_file},
         {"invalid SM override", invalid_sm_override},
+        {"log level in the file", log_level_in_file},
     };
     int failures = 0;
     size_t i;

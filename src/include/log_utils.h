@@ -17,7 +17,7 @@
  */
 extern int g_log_level;
 
-/* Call once during early initialization to cache LIBCUDA_LOG_LEVEL. */
+/* Caches LIBCUDA_LOG_LEVEL. Called early and again once the override file is loaded. */
 void log_utils_init(void);
 
 #ifdef FILEDEBUG
