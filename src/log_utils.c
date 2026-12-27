@@ -29,7 +29,7 @@ FILE *hami_log_stream(void) {
 void log_utils_init(void) {
     const char *env = getenv("LIBCUDA_LOG_LEVEL");
     if (env != NULL) {
-        g_log_level = atoi(env);
+        __atomic_store_n(&g_log_level, atoi(env), __ATOMIC_RELAXED);
     }
     /* else: keep default of 2 (warn level) */
 }

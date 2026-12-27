@@ -1590,7 +1590,7 @@ void print_all() {
         } devices[CUDA_DEVICE_MAX_COUNT];
     } process_snapshot_t;
 
-    if (g_log_level < 4 || region_info.shared_region == NULL) {
+    if (__atomic_load_n(&g_log_level, __ATOMIC_RELAXED) < 4 || region_info.shared_region == NULL) {
         return;
     }
     process_snapshot_t snapshot[SNAPSHOT_MAX_PROCESSES] = {0};
