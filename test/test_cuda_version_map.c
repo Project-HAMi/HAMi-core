@@ -181,6 +181,72 @@ static int check_proc_address_abi(void) {
     return failures;
 }
 
+static int check_graph_instantiate_abi(void) {
+    static const char *const present[] = {
+        "cuGraphInstantiate", "cuGraphInstantiateWithFlags", NULL
+    };
+    static const Case cases[] = {
+        {10000, "cuGraphInstantiate"},
+        {11999, "cuGraphInstantiate"},
+        {12000, "cuGraphInstantiateWithFlags"},
+        {12090, "cuGraphInstantiateWithFlags"},
+        {13030, "cuGraphInstantiateWithFlags"}
+    };
+    int failures = check_cases("cuGraphInstantiate", present, "graph instantiate",
+                               cases, (int)(sizeof(cases) / sizeof(cases[0])));
+
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGetProcAddress)].fn_ptr = (void *)stub_get_proc_address;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGetProcAddress_v2)].fn_ptr = (void *)stub_get_proc_address_v2;
+    g_present[0] = "cuGraphInstantiate";
+    g_present[1] = "cuGraphInstantiateWithFlags";
+    g_present[2] = NULL;
+    lookup_result = CUDA_SUCCESS;
+    lookup_status = CU_GET_PROC_ADDRESS_SUCCESS;
+    lookup_pointer = (void *)"native";
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int entry = 0; entry < 4; entry++) {
+            void *pfn = NULL;
+            CUdriverProcAddressQueryResult status = STATUS_POISON;
+            CUresult res;
+            if (entry == 0)
+                res = cuGetProcAddress("cuGraphInstantiate", &pfn, cases[i].cudaVersion, 0);
+            else if (entry == 1)
+                res = _cuGetProcAddress("cuGraphInstantiate", &pfn, cases[i].cudaVersion, 0);
+            else if (entry == 2)
+                res = cuGetProcAddress_v2("cuGraphInstantiate", &pfn, cases[i].cudaVersion, 0, &status);
+            else
+                res = _cuGetProcAddress_v2("cuGraphInstantiate", &pfn, cases[i].cudaVersion, 0, &status);
+            if (res != CUDA_SUCCESS || pfn == NULL || strcmp((const char *)pfn, cases[i].expect) != 0 ||
+                (entry >= 2 && status != CU_GET_PROC_ADDRESS_SUCCESS)) {
+                printf("FAIL cuGraphInstantiate ABI: entry=%d version=%d got=%s want=%s\n",
+                       entry, cases[i].cudaVersion, pfn ? (const char *)pfn : "(null)", cases[i].expect);
+                failures++;
+            }
+        }
+    }
+
+    lookup_pointer = NULL;
+    lookup_status = CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT;
+    for (int entry = 0; entry < 4; entry++) {
+        void *pfn = (void *)"poison";
+        CUdriverProcAddressQueryResult status = STATUS_POISON;
+        CUresult res;
+        if (entry == 0) res = cuGetProcAddress("cuGraphInstantiate", &pfn, 9000, 0);
+        else if (entry == 1) res = _cuGetProcAddress("cuGraphInstantiate", &pfn, 9000, 0);
+        else if (entry == 2) res = cuGetProcAddress_v2("cuGraphInstantiate", &pfn, 9000, 0, &status);
+        else res = _cuGetProcAddress_v2("cuGraphInstantiate", &pfn, 9000, 0, &status);
+        if (res != CUDA_SUCCESS || pfn != NULL ||
+            (entry >= 2 && status != CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT)) {
+            printf("FAIL cuGraphInstantiate unavailable: entry=%d\n", entry);
+            failures++;
+        }
+    }
+    lookup_pointer = (void *)"native";
+    lookup_status = CU_GET_PROC_ADDRESS_SUCCESS;
+    return failures;
+}
+
 /* Replaces the wrapper context.c provides in libvgpu.so, to see what it gets. */
 static void *wrapped_native;
 static char legacy_wrapper[] = "legacy reset wrapper";
@@ -523,6 +589,7 @@ int main(void) {
                             prefetch_on13, 3);
     failures += check_symbol_status();
     failures += check_proc_address_abi();
+    failures += check_graph_instantiate_abi();
     failures += check_graph_stream_flags();
     failures += check_graph_lookup_failures();
     failures += check_legacy_primary_reset();
