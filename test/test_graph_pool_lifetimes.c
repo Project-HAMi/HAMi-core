@@ -56,6 +56,48 @@ static void test_peak_removal(void) {
     clean();
 }
 
+/** Account an updated executable graph by the allocations of the graph it was updated from. */
+static void test_exec_update_output(int legacy) {
+    CUgraph a = make_graph(), b = make_graph(); CUdeviceptr old_ptr, new_ptr;
+    REQUIRE(add(a, 256, 0, &old_ptr) == CUDA_SUCCESS);
+    REQUIRE(add(b, 512, 0, &new_ptr) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(a);
+    if (legacy) {
+        CUgraphNode error_node; CUgraphExecUpdateResult result;
+        REQUIRE(cuGraphExecUpdate(exec, b, &error_node, &result) == CUDA_SUCCESS);
+    } else {
+        CUgraphExecUpdateResultInfo info;
+        REQUIRE(cuGraphExecUpdate_v2(exec, b, &info) == CUDA_SUCCESS);
+    }
+    REQUIRE(cuGraphDestroy(a) == CUDA_SUCCESS);
+    REQUIRE(cuGraphDestroy(b) == CUDA_SUCCESS);
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    reserved = 512 * MIB;
+    REQUIRE(used == 768 * MIB);
+    REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+    REQUIRE(cuMemFree_v2(new_ptr) == CUDA_SUCCESS);
+    clean();
+}
+
+/** Keep the previous accounting when the driver rejects an update. */
+static void test_exec_update_failure(void) {
+    CUgraph a = make_graph(), b = make_graph(); CUdeviceptr ptr;
+    REQUIRE(add(a, 256, 0, &ptr) == CUDA_SUCCESS);
+    REQUIRE(add(b, 512, 0, NULL) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(a);
+    CUgraphExecUpdateResultInfo info;
+    update_result = CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
+    REQUIRE(cuGraphExecUpdate_v2(exec, b, &info) == update_result);
+    update_result = CUDA_SUCCESS;
+    REQUIRE(cuGraphDestroy(b) == CUDA_SUCCESS);
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    reserved = 256 * MIB;
+    destroy(a, exec);
+    REQUIRE(used == 512 * MIB);
+    REQUIRE(cuMemFree_v2(ptr) == CUDA_SUCCESS);
+    clean();
+}
+
 /** Keep a previous charge when the driver cannot confirm that pool backing was freed. */
 static void test_query_failure(void) {
     CUgraph graph = make_graph();
@@ -261,11 +303,15 @@ int main(void) {
     DRIVER(cuCtxGetId, driver_context_id);
     DRIVER(cuCtxPushCurrent_v2, driver_push);
     DRIVER(cuCtxPopCurrent_v2, driver_pop);
+    DRIVER(cuGraphExecUpdate_v2, driver_exec_update);
+    DRIVER(cuGraphExecUpdate, driver_exec_update_legacy);
     test_persistent_and_pending(); test_trim_pressure(); test_futile_trim();
     for (int mode = 0; mode < 3; mode++) test_output_admission(mode);
     test_output_submission_failure(); test_output_host_lifetime();
     test_serial_pool(); test_output_replay(); test_peak_removal();
     test_query_failure(); test_graph_handle_reuse(); test_capture_queries();
+    for (int legacy = 0; legacy < 2; legacy++) test_exec_update_output(legacy);
+    test_exec_update_failure();
     puts("PASS: graph pool reuse, retained backing, cached peaks, and output lifetimes");
     return 0;
 }
