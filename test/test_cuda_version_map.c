@@ -72,6 +72,7 @@ static int check_cases(const char *base, const char *const *present,
 #define STATUS_POISON ((CUdriverProcAddressQueryResult)0x5A5A)
 
 static CUdriverProcAddressQueryResult *seen_status;
+static int depth, loaded;
 static CUresult lookup_result;
 static CUdriverProcAddressQueryResult lookup_status;
 static void *lookup_pointer = (void *)"native";
@@ -79,6 +80,8 @@ static void *lookup_pointer = (void *)"native";
 /** Return the configured native procedure lookup pointer and result. */
 static CUresult stub_get_proc_address(const char *symbol, void **pfn, int version, cuuint64_t flags) {
     (void)symbol; (void)version; (void)flags;
+    if (depth != 1) return CUDA_ERROR_UNKNOWN;
+    if (lookup_result == CUDA_ERROR_NOT_INITIALIZED) return lookup_result;
     if (pfn != NULL) *pfn = lookup_pointer;
     return lookup_result;
 }
@@ -89,9 +92,46 @@ static CUresult stub_get_proc_address_v2(const char *symbol, void **pfn,
                                          CUdriverProcAddressQueryResult *status) {
     (void)symbol; (void)cudaVersion; (void)flags;
     seen_status = status;
+    if (depth != 1) return CUDA_ERROR_UNKNOWN;
+    if (lookup_result == CUDA_ERROR_NOT_INITIALIZED) return lookup_result;
     if (pfn != NULL) *pfn = lookup_pointer;
     if (status != NULL) *status = lookup_status;
     return lookup_result;
+}
+
+int cuda_driver_initialized(void) { return 0; }
+
+void driver_init_enter(void) { depth++; }
+void driver_init_leave(void) { depth--; }
+
+int cuda_driver_loaded(void) {
+    if (!loaded) {
+        cuda_library_entry[OVERRIDE_cuGetProcAddress].fn_ptr = stub_get_proc_address;
+        cuda_library_entry[OVERRIDE_cuGetProcAddress_v2].fn_ptr = stub_get_proc_address_v2;
+        loaded = 1;
+    }
+    return 1;
+}
+
+static int check_startup(void) {
+    g_present[0] = "cuInit";
+    for (int v2 = 1; v2 >= 0; --v2) {
+        loaded = 0;
+        cuda_library_entry[OVERRIDE_cuGetProcAddress].fn_ptr = NULL;
+        cuda_library_entry[OVERRIDE_cuGetProcAddress_v2].fn_ptr = NULL;
+        for (int fail = 0; fail <= 1; ++fail) {
+            void *pfn = NULL;
+            CUdriverProcAddressQueryResult status = STATUS_POISON;
+            lookup_result = fail ? CUDA_ERROR_NOT_INITIALIZED : CUDA_SUCCESS;
+            CUresult rc = v2 ? cuGetProcAddress_v2("cuInit", &pfn, 2000, 0, &status)
+                             : cuGetProcAddress("cuInit", &pfn, 2000, 0);
+            if (!loaded || depth || rc != lookup_result || pfn != (fail ? NULL : g_present[0]) ||
+                status != (v2 && !fail ? CU_GET_PROC_ADDRESS_SUCCESS : STATUS_POISON))
+                return 1;
+        }
+    }
+    lookup_result = CUDA_SUCCESS;
+    return 0;
 }
 
 static int check_symbol_status(void) {
@@ -474,6 +514,10 @@ static int check_legacy_copy_abi(void) {
 
 /** Run CUDA version mapping and graph procedure lookup regressions. */
 int main(void) {
+    if (check_startup()) {
+        puts("FAIL cold procedure lookup");
+        return 1;
+    }
     /* Boundaries from cudaTypedefs.h: cuCtxCreate _v2 / _v3 from 11040 / _v4
        from 12050, cuMemAdvise and cuMemPrefetchAsync _v2 from 12020. A CUDA
        12 build compiles in every spelling, a CUDA 13 build only the newest. */

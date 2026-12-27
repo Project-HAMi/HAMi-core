@@ -23,6 +23,7 @@ extern void allocator_init(void);
 void preInit();
 void childReinitPostInit();
 
+static __thread int in_preinit;
 pthread_once_t pre_cuinit_flag = PTHREAD_ONCE_INIT;
 pthread_once_t post_cuinit_flag = PTHREAD_ONCE_INIT;
 pthread_once_t hostpid_flag = PTHREAD_ONCE_INIT;
@@ -101,6 +102,15 @@ void* libvgpu_dlsym_dispatch(void* handle, const char* symbol) {
         return real_dlsym(handle, symbol);
     }
     if (symbol[0] == 'c' && symbol[1] == 'u') {
+        /* A constructor on the loading thread cannot wait for its own once.
+         * Return the guarded resolvers without reading the unfinished table. */
+        if (in_preinit && (strcmp(symbol, "cuGetProcAddress") == 0 ||
+                           strcmp(symbol, "cuGetProcAddress_v2") == 0)) {
+            /* RTLD_NEXT already took the caller-preserving path. */
+            if (handle != RTLD_DEFAULT && !real_dlsym(handle, symbol)) return NULL;
+            return strcmp(symbol, "cuGetProcAddress") == 0
+                ? (void *)cuGetProcAddress : (void *)cuGetProcAddress_v2;
+        }
         //Compatible with cuda 12.8+ fix
         if (strcmp(symbol,"cuGetExportTable")!=0)
             pthread_once(&pre_cuinit_flag,(void(*)(void))preInit);
@@ -1013,6 +1023,7 @@ void* __dlsym_hook_section_nvml(void* handle, const char* symbol) {
 #undef DLSYM_HOOK_FUNC
 
 void preInit(){
+    in_preinit = 1;
     log_utils_init();
     LOG_MSG("Initializing.....");
     initialize_dlsym();
@@ -1021,6 +1032,7 @@ void preInit(){
     pthread_atfork(hostpid_broker_admission_fork_prepare,
                    hostpid_broker_admission_fork_parent,
                    childReinitPostInit);
+    in_preinit = 0;
 }
 
 int driver_admission_enabled(void) {
@@ -1172,6 +1184,10 @@ FUNC_ATTR_VISIBLE int vgpu_hostpid_found(void) {
 // Set after the first successful cuInit; later calls return at once.
 static int cuinit_succeeded;
 
+int cuda_driver_initialized(void) {
+    return __atomic_load_n(&cuinit_succeeded, __ATOMIC_ACQUIRE);
+}
+
 void childReinitPostInit() {
     hostpid_broker_admission_fork_child();
     hostpid_fallback_lock_after_fork();
@@ -1187,6 +1203,7 @@ void childReinitPostInit() {
 }
 
 int cuda_driver_loaded(void) {
+    if (in_preinit) return 0;
     pthread_once(&pre_cuinit_flag, (void (*)(void))preInit);
     return CUDA_FIND_ENTRY(cuda_library_entry, cuInit) != NULL;
 }

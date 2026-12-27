@@ -18,7 +18,8 @@ set(WSL_LOADER_FIXTURE_SOURCE
     "${TEST_CPP_SOURCE_DIR}/wsl_loader_fixture.c")
 set(WSL_DRIVER_FIXTURE_SOURCE
     "${TEST_CPP_SOURCE_DIR}/wsl_driver_fixture.c")
-list(REMOVE_ITEM TEST_SCRIPTS ${DLSYM_CALLER_SOURCE} ${BROKER_NVML_FIXTURE_SOURCE}
+set(REENTRY_SOURCE "${TEST_CPP_SOURCE_DIR}/resolver_reentry.c")
+list(REMOVE_ITEM TEST_SCRIPTS ${REENTRY_SOURCE} ${DLSYM_CALLER_SOURCE} ${BROKER_NVML_FIXTURE_SOURCE}
     ${NVML_RETRY_FIXTURE_SOURCE} ${WSL_LOADER_FIXTURE_SOURCE} ${WSL_DRIVER_FIXTURE_SOURCE})
 # A WSL2-style libcuda.so.1 loader and the driver it opens (test_wsl_loader_init).
 add_library(wsl_loader_fixture SHARED ${WSL_LOADER_FIXTURE_SOURCE})
@@ -802,6 +803,19 @@ add_test(NAME rate_limiter_recent_kernel
     COMMAND test_rate_limiter_recent_kernel)
 set_tests_properties(rate_limiter_recent_kernel PROPERTIES TIMEOUT 20)
 if (TARGET vgpu)
+    # Load a fake libcuda from preInit, after the worker thread has started.
+    add_library(reentry_driver SHARED ${REENTRY_SOURCE})
+    target_compile_definitions(reentry_driver PRIVATE REENTRY_DRIVER)
+    target_link_libraries(reentry_driver PRIVATE dl)
+    set_target_properties(reentry_driver PROPERTIES OUTPUT_NAME cuda SOVERSION 1
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/reentry")
+    add_executable(test_resolver_reentry ${REENTRY_SOURCE})
+    set_target_properties(test_resolver_reentry PROPERTIES ENABLE_EXPORTS ON)
+    target_link_libraries(test_resolver_reentry PRIVATE vgpu pthread dl)
+    add_dependencies(test_resolver_reentry reentry_driver)
+    add_test(NAME resolver_reentry COMMAND test_resolver_reentry)
+    set_tests_properties(resolver_reentry PROPERTIES TIMEOUT 5
+        ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:reentry_driver>")
     add_test(NAME vgpu_needed
         COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vgpu_needed.sh $<TARGET_FILE:vgpu>)
     set_tests_properties(vgpu_needed PROPERTIES TIMEOUT 10)
