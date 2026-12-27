@@ -499,6 +499,12 @@ static CUresult reset_primary_context(CUdevice dev, primary_reset_fn legacy) {
     // The driver keeps its retain count across a reset, so the count here
     // stays as it is and releases after the reset count down as before.
     if (res == CUDA_SUCCESS) {
+        // The reset destroys the context itself, which then holds no memory
+        // until a retain brings it back; that retain charges it again.
+        if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT && ctx_activate[dev] == 1) {
+            rm_gpu_device_memory_usage(getpid(), dev, context_size, 0);
+            ctx_activate[dev] = 0;
+        }
         graph_primary_context_released(dev, 1);
         module_primary_context_released(dev, 1);
         array_primary_context_released(dev, 1);

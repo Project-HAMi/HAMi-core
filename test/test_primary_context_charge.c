@@ -110,6 +110,9 @@ int rm_gpu_device_memory_usage(int32_t pid, int dev, size_t usage, int type) {
 
 static CUresult retain_result = CUDA_SUCCESS;
 static int driver_retains;
+/* Set by a reset: like the real driver, the context is destroyed but its
+ * references stay, and it is inactive until the next retain. */
+static int reset_destroyed;
 /* Whether cancellation was enabled when the driver last released. */
 static int release_cancel_state = -1;
 
@@ -119,6 +122,7 @@ static CUresult driver_retain(CUcontext *ctx, CUdevice dev) {
     if (retain_result != CUDA_SUCCESS) return retain_result;
     *ctx = (CUcontext)1;
     references++;
+    reset_destroyed = 0;
     return CUDA_SUCCESS;
 }
 static CUresult driver_release(CUdevice dev) {
@@ -129,10 +133,15 @@ static CUresult driver_release(CUdevice dev) {
     references--;
     return CUDA_SUCCESS;
 }
+static CUresult driver_reset(CUdevice dev) {
+    (void)dev;
+    reset_destroyed = references > 0;
+    return CUDA_SUCCESS;
+}
 static CUresult driver_get_state(CUdevice dev, unsigned int *flags, int *active) {
     (void)dev;
     *flags = 0;
-    *active = references > 0;
+    *active = references > 0 && !reset_destroyed;
     return CUDA_SUCCESS;
 }
 
@@ -304,6 +313,7 @@ int main(void) {
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxRetain)].fn_ptr = driver_retain;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxRelease_v2)].fn_ptr = driver_release;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxGetState)].fn_ptr = driver_get_state;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxReset_v2)].fn_ptr = driver_reset;
 
     /* The driver may support more devices than HAMi tracks. Run with
      * -fsanitize=bounds to catch even a zero-valued out-of-range access. */
@@ -344,6 +354,27 @@ int main(void) {
     EXPECT(charged == 4096);   /* and the next retain that creates it is */
     EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
     EXPECT(charged == 0);
+
+    /* cudaDeviceReset destroys the primary context, not only its memory,
+     * but keeps its references. Until a retain brings it back the context
+     * holds no memory, so it is not charged. */
+    retain();
+    EXPECT(cuDevicePrimaryCtxReset_v2(0) == CUDA_SUCCESS);
+    EXPECT(references == 1);
+    EXPECT(charged == 0);      /* the destroyed context is refunded */
+    retain();
+    EXPECT(charged == 4096);   /* the retain that brings it back charges it */
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(charged == 4096);
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+    retain();
+    EXPECT(cuDevicePrimaryCtxReset_v2(0) == CUDA_SUCCESS);
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(references == 0);
+    EXPECT(charged == 0);      /* a release after the reset refunds nothing twice */
+    EXPECT(cuDevicePrimaryCtxReset_v2(0) == CUDA_SUCCESS);
+    EXPECT(charged == 0);      /* resetting an inactive context refunds nothing */
 
 #if CUDA_VERSION >= 12040
     test_green_contexts();
