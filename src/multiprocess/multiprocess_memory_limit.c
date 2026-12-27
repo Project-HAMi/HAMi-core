@@ -1719,7 +1719,9 @@ void try_create_shrreg() {
      * when it comes within the record interval of the process start. */
     region_info.last_kernel_time = 0;
 
-    umask(0);
+    /* Every user in the container must be able to write the cache. The umask
+     * belongs to the whole process, so put it back once the file exists. */
+    mode_t app_umask = umask(0);
 
     char* shr_reg_file = getenv(MULTIPROCESS_SHARED_REGION_CACHE_ENV);
     static char synthesized_container_dir[PATH_MAX];
@@ -1779,6 +1781,7 @@ void try_create_shrreg() {
         shr_reg_file = MULTIPROCESS_SHARED_REGION_CACHE_DEFAULT;
         fd = open(shr_reg_file, O_RDWR | O_CREAT, 0666);
     }
+    umask(app_umask);
     if (fd == -1) {
         LOG_ERROR("Fail to open shrreg %s: errno=%d", shr_reg_file, errno);
         goto fail;
