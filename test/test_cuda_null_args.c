@@ -2,7 +2,7 @@
  * Copyright 2026 Project-HAMi Authors.
  *
  * GPU-free regression test for NULL pointer handling in cuLaunchKernelEx(),
- * cuMemCreate() and cuMemAddressReserve().
+ * cuMemCreate(), cuMemAddressReserve() and cuMemPoolGetAttribute().
  *
  * These hooks must forward calls with NULL arguments directly to the
  * underlying CUDA driver without dereferencing those pointers or invoking
@@ -12,6 +12,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "allocator/allocator.h"
 #include "include/libcuda_hook.h"
@@ -177,6 +180,48 @@ static CUresult stub_cuMemAddressReserve(CUdeviceptr *ptr, size_t size,
     return CUDA_SUCCESS;
 }
 
+static CUresult stub_cuMemPoolGetAttribute(CUmemoryPool pool,
+                                           CUmemPool_attribute attr,
+                                           void *value) {
+    if (pool == NULL || value == NULL) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    switch (attr) {
+#if CUDA_VERSION >= 13020
+        case CU_MEMPOOL_ATTR_LOCATION_ID: {
+            int id = 2;
+            memcpy(value, &id, sizeof(id));
+            return CUDA_SUCCESS;
+        }
+        case CU_MEMPOOL_ATTR_LOCATION_TYPE: {
+            CUmemLocationType type = CU_MEM_LOCATION_TYPE_DEVICE;
+            memcpy(value, &type, sizeof(type));
+            return CUDA_SUCCESS;
+        }
+#endif
+        case CU_MEMPOOL_ATTR_REUSE_FOLLOW_EVENT_DEPENDENCIES:
+        case CU_MEMPOOL_ATTR_REUSE_ALLOW_OPPORTUNISTIC:
+        case CU_MEMPOOL_ATTR_REUSE_ALLOW_INTERNAL_DEPENDENCIES: {
+            int enabled = 1;
+            memcpy(value, &enabled, sizeof(enabled));
+            return CUDA_SUCCESS;
+        }
+#if CUDA_VERSION >= 11030
+        case CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH:
+#endif
+        case CU_MEMPOOL_ATTR_RELEASE_THRESHOLD: {
+            uint64_t threshold = 65536;
+            memcpy(value, &threshold, sizeof(threshold));
+            return CUDA_SUCCESS;
+        }
+        default: {
+            unsigned char byte = 0x5a;
+            memcpy(value, &byte, sizeof(byte));
+            return CUDA_SUCCESS;
+        }
+    }
+}
+
 static void check_eq(const char *what, int64_t got, int64_t want) {
     if (got != want) {
         fprintf(stderr, "FAIL %s: got %" PRId64 ", expected %" PRId64 "\n",
@@ -318,6 +363,85 @@ int main(void) {
     check_eq("cuMemAdvise_v2(missing) status", res, CUDA_ERROR_NOT_SUPPORTED);
     res = cuMemPrefetchAsync_v2(0x1000, 4096, location, 0, NULL);
     check_eq("cuMemPrefetchAsync_v2(missing) status", res, CUDA_ERROR_NOT_SUPPORTED);
+
+    /* 10. cuMemPoolGetAttribute INFO logging must not dereference value on
+     * error or read past a smaller attribute's buffer (e.g. 4-byte int). */
+    g_log_level = 3;
+    cuda_library_entry[OVERRIDE_cuMemPoolGetAttribute].fn_ptr =
+        stub_cuMemPoolGetAttribute;
+    CUmemoryPool fake_pool = (CUmemoryPool)(uintptr_t)1;
+    res = cuMemPoolGetAttribute(fake_pool, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, NULL);
+    check_eq("cuMemPoolGetAttribute(NULL value)", res, CUDA_ERROR_INVALID_VALUE);
+    uint64_t stale_attr = 9876543210ULL;  /* CTest rejects this stale value in the log. */
+    res = cuMemPoolGetAttribute(NULL, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &stale_attr);
+    check_eq("cuMemPoolGetAttribute(NULL pool)", res, CUDA_ERROR_INVALID_VALUE);
+
+    int64_t page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) {
+        fprintf(stderr, "FAIL sysconf(_SC_PAGESIZE) returned %" PRId64 "\n", page_size);
+        failures++;
+    } else {
+        size_t page_bytes = (size_t)page_size;
+        void *mapping = mmap(NULL, page_bytes * 2, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapping == MAP_FAILED) {
+            fprintf(stderr, "FAIL mmap for guard page failed\n");
+            failures++;
+        } else {
+            if (mprotect((char *)mapping + page_bytes, page_bytes, PROT_NONE) != 0) {
+                fprintf(stderr, "FAIL mprotect for guard page failed\n");
+                failures++;
+            } else {
+                char *page_end = (char *)mapping + page_bytes;
+
+                /* 4-byte int attribute right before the PROT_NONE guard page:
+                 * an 8-byte *(long *) read would SIGSEGV here. */
+                void *int_slot = page_end - sizeof(int);
+                int int_val = 0;
+                res = cuMemPoolGetAttribute(
+                    fake_pool, CU_MEMPOOL_ATTR_REUSE_ALLOW_OPPORTUNISTIC, int_slot);
+                check_eq("cuMemPoolGetAttribute(int attr)", res, CUDA_SUCCESS);
+                memcpy(&int_val, int_slot, sizeof(int_val));
+                check_eq("cuMemPoolGetAttribute(int attr) value", int_val, 1);
+
+#if CUDA_VERSION >= 13020
+                res = cuMemPoolGetAttribute(
+                    fake_pool, CU_MEMPOOL_ATTR_LOCATION_ID, int_slot);
+                check_eq("cuMemPoolGetAttribute(location id)", res, CUDA_SUCCESS);
+                memcpy(&int_val, int_slot, sizeof(int_val));
+                check_eq("cuMemPoolGetAttribute(location id) value", int_val, 2);
+
+                void *loc_slot = page_end - sizeof(CUmemLocationType);
+                CUmemLocationType loc_val = CU_MEM_LOCATION_TYPE_INVALID;
+                res = cuMemPoolGetAttribute(
+                    fake_pool, CU_MEMPOOL_ATTR_LOCATION_TYPE, loc_slot);
+                check_eq("cuMemPoolGetAttribute(location type)", res, CUDA_SUCCESS);
+                memcpy(&loc_val, loc_slot, sizeof(loc_val));
+                check_eq("cuMemPoolGetAttribute(location type) value",
+                         (int64_t)loc_val, (int64_t)CU_MEM_LOCATION_TYPE_DEVICE);
+#endif
+
+                void *u64_slot = page_end - sizeof(uint64_t);
+                uint64_t u64_val = 0;
+                res = cuMemPoolGetAttribute(
+                    fake_pool, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, u64_slot);
+                check_eq("cuMemPoolGetAttribute(u64 attr)", res, CUDA_SUCCESS);
+                memcpy(&u64_val, u64_slot, sizeof(u64_val));
+                check_eq("cuMemPoolGetAttribute(u64 attr) value", (int64_t)u64_val, 65536);
+
+                /* Unknown/future attribute with a 1-byte buffer before the guard page:
+                 * default logging must not dereference value. */
+                void *byte_slot = page_end - 1;
+                unsigned char byte_val = 0;
+                res = cuMemPoolGetAttribute(
+                    fake_pool, (CUmemPool_attribute)999, byte_slot);
+                check_eq("cuMemPoolGetAttribute(unknown attr)", res, CUDA_SUCCESS);
+                memcpy(&byte_val, byte_slot, sizeof(byte_val));
+                check_eq("cuMemPoolGetAttribute(unknown attr) value", byte_val, 0x5a);
+            }
+            munmap(mapping, page_bytes * 2);
+        }
+    }
 
     if (failures != 0) {
         fprintf(stderr, "%d cuda null-args assertion(s) failed\n", failures);
