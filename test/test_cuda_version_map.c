@@ -510,8 +510,11 @@ int main(void) {
         {13030, "cuMemPrefetchAsync_v2"}};
 
     int failures = 0;
-    failures += check("version three first", "cuCtxCreate", ctx12, 9000, "cuCtxCreate_v3");
-    failures += check("version two first", "cuMemAdvise", advise12, 9000, "cuMemAdvise_v2");
+    failures += check("three-argument ABI", "cuCtxCreate", ctx12, 3020, "cuCtxCreate_v2");
+    failures += check("three-argument ABI", "cuCtxCreate", ctx12, 9000, "cuCtxCreate_v2");
+    failures += check("device ordinal", "cuMemAdvise", advise12, 8000, "cuMemAdvise");
+    failures += check("device ordinal", "cuMemAdvise", advise12, 9000, "cuMemAdvise");
+    failures += check("native fallback", "cuMemAdvise", advise13, 8000, NULL);
     failures += check("exact name", "cuMemAdvise_v2", advise13, 12020, "cuMemAdvise_v2");
     failures += check_cases("cuCtxCreate", ctx12, "cuda12 build", ctx_on12, 7);
     failures += check_cases("cuCtxCreate", ctx13, "cuda13 build", ctx_on13, 6);
