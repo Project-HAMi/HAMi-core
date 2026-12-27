@@ -315,21 +315,33 @@ static int limit_reserves_memory(CUlimit limit) {
 /* The change of a limit the driver backs later, not when it is set: the
  * device malloc heap gets its memory when the first kernel that calls malloc
  * is launched (1 GiB set, 0 MiB at cuCtxSetLimit, 1026 MiB at that launch on
- * an RTX 4050), so a sample here sees none of it. Returns the change asked
- * for, as the driver reports the new limit, or 0 for other limits. If the
- * new limit cannot be read, the change is taken as asked: the driver accepted
- * value, and a decrease that kept its charge would charge the next raise
- * twice. */
-static int64_t limit_change_backed_later(CUlimit limit, int have_old, size_t old_value,
-                                         size_t value) {
+ * an RTX 4050), so a sample here sees none of it. Returns the change, as the
+ * driver reports the new limit, or 0 for other limits, and sets *charged_for
+ * to the limit the charge is then made for (-1 for other limits).
+ *
+ * The driver may round the limit up, so a new limit that cannot be read is
+ * not taken from the request: a decrease keeps its charge, and a raise is
+ * charged as asked. Either way the limit the charge was made for is kept,
+ * and the next change is measured from it, so what was kept or missed is
+ * settled then and never charged or refunded twice. */
+static int64_t limit_change_backed_later(module_load_scope_t *scope, CUlimit limit,
+                                         int have_old, size_t old_value, size_t value,
+                                         int *unread, size_t *charged_for) {
     size_t now = 0;
+    size_t from = old_value;
+    *unread = -1;
     if (limit != CU_LIMIT_MALLOC_HEAP_SIZE || !have_old) {
         return 0;
     }
+    module_heap_charged_limit(scope->ctx, scope->ctx_id, scope->dev, &from);
     if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit, &now, limit) != CUDA_SUCCESS) {
-        now = value;
+        *unread = 1;
+        *charged_for = value > from ? value : from;
+        return (int64_t)*charged_for - (int64_t)from;
     }
-    return (int64_t)now - (int64_t)old_value;
+    *unread = 0;
+    *charged_for = now;
+    return (int64_t)now - (int64_t)from;
 }
 
 /* A change that cannot be measured after retries, or whose samples a context
@@ -364,8 +376,12 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
     int64_t delta = measured ? after - scope->before : 0;
     /* A heap raise is charged when it is set, as the program asked for it,
      * and refunded when it is lowered before the heap is used. */
+    int heap_unread = -1;
+    size_t heap_charged_for = 0;
     int64_t later = scope->ctx != NULL && scope->dev >= 0
-                        ? limit_change_backed_later(limit, have_old, old_value, value) : 0;
+                        ? limit_change_backed_later(scope, limit, have_old, old_value, value,
+                                                    &heap_unread, &heap_charged_for)
+                        : 0;
     int heap_change = 0;
     size_t heap_paid = 0;
     if ((later > 0 && later > delta) || (later < 0 && later < delta)) {
@@ -416,6 +432,12 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
                 }
             }
         }
+    }
+    /* A heap change that stands records whether the next one is measured
+     * from the limit read now or from the one this charge was made for. */
+    if (heap_unread >= 0 && res == CUDA_SUCCESS) {
+        module_heap_charged_limit_set(scope->ctx, scope->ctx_id, scope->dev, heap_unread,
+                                      heap_charged_for);
     }
     module_load_scope_cleanup(scope);
     allocator_no_cancel_leave();

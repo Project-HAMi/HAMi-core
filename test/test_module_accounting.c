@@ -1588,6 +1588,8 @@ static int fake_launch_backs_heap;
 /* The next read of the heap limit after it is set fails. */
 static int fake_heap_get_fails_after_set;
 static int fake_heap_get_fails;
+/* The driver rounds the heap limit up to a multiple of this, when set. */
+static size_t fake_heap_round;
 
 static CUresult stub_launch_kernel(CUfunction f, unsigned int gx, unsigned int gy,
                                    unsigned int gz, unsigned int bx, unsigned int by,
@@ -1732,7 +1734,9 @@ static CUresult stub_ctx_set_limit(CUlimit limit, size_t value) {
         if (fake_heap_used) {
             return CUDA_ERROR_INVALID_VALUE;
         }
-        fake_heap_limit = value;
+        fake_heap_limit = fake_heap_round != 0
+                              ? (value + fake_heap_round - 1) / fake_heap_round * fake_heap_round
+                              : value;
         fake_heap_get_fails = fake_heap_get_fails_after_set;
         fake_heap_get_fails_after_set = 0;
     }
@@ -3723,10 +3727,12 @@ static int test_ctx_set_limit_malloc_heap(void) {
 /* When the launch that backs the heap is sampled as a library kernel's first
  * use, the heap charged when it was set is not charged again, also when the
  * sample fails and is resolved later, while a first use that does not back
- * it is charged in full, however large. A change whose new limit cannot be
- * read is taken as asked, so raising the heap again is not charged twice; a
- * heap whose old limit cannot be read is left unchanged; a decrease refunds
- * at most what the heap was charged, never another limit's charge. */
+ * it is charged in full, however large. A raise whose new limit cannot be
+ * read is charged as asked and a decrease keeps its charge, and the next
+ * change is measured from the limit charged for, so nothing is charged or
+ * refunded twice, also when the driver rounds the limit; a heap whose old
+ * limit cannot be read is left unchanged; a decrease refunds at most what
+ * the heap was charged, never another limit's charge. */
 static int test_ctx_set_limit_malloc_heap_first_launch(void) {
     REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
     reset_fake_libraries();
@@ -3792,7 +3798,7 @@ static int test_ctx_set_limit_malloc_heap_first_launch(void) {
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 160 * MIB);
     fake_heap_get_fails_after_set = 1;
     REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 8 * MIB) == CUDA_SUCCESS);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 128 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 160 * MIB);
     REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 40 * MIB) == CUDA_SUCCESS);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 160 * MIB);
     REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 8 * MIB) == CUDA_SUCCESS);
@@ -3801,6 +3807,24 @@ static int test_ctx_set_limit_malloc_heap_first_launch(void) {
     REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 72 * MIB) == CUDA_ERROR_UNKNOWN);
     REQUIRE(fake_heap_limit == 8 * MIB);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 128 * MIB);
+
+    /* The driver rounds the heap up, and the new limit of a decrease cannot
+     * be read: the charge is kept, and the next change settles it exactly. */
+    current_ctx = (CUcontext)(uintptr_t)0x394;
+    fake_heap_limit = 8 * MIB;
+    fake_heap_round = 4096;
+    uint64_t before_round = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 40 * MIB + 1) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_round + 32 * MIB + 4096);
+    fake_heap_get_fails_after_set = 1;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 8 * MIB + 1) == CUDA_SUCCESS);
+    REQUIRE(fake_heap_limit == 8 * MIB + 4096);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_round + 32 * MIB + 4096);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 24 * MIB) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_round + 16 * MIB);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 8 * MIB) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_round);
+    fake_heap_round = 0;
 
     /* Lowering a heap that was never charged refunds nothing, though the
      * context was charged for its stack. */

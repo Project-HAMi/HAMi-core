@@ -343,6 +343,12 @@ int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
  * not backed yet (kept on its limit reservation, dropped with the context). */
 size_t module_heap_unbacked(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
 void module_heap_unbacked_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev, size_t heap);
+/* When the heap limit could not be read after a change, the limit the
+ * context's heap charge was made for: 1 and *limit set if so, else 0. */
+int module_heap_charged_limit(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
+                              size_t *limit);
+void module_heap_charged_limit_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
+                                   int unread, size_t limit);
 /* Refund a context's whole limit charge after a change that could not be
  * measured: its limits are then uncharged, as without limit accounting. */
 /* Bracket a context teardown, so a limit measurement that overlaps one is

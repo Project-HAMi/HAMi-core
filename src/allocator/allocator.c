@@ -3008,6 +3008,10 @@ typedef struct module_alloc_entry {
     /* On a limit's reservation: the part of size charged for raising the
      * malloc heap, which the driver has not backed yet. */
     size_t heap;
+    /* Set when the heap limit could not be read after a change: the limit
+     * the charge was made for, which the next change is measured from. */
+    size_t heap_charged_limit;
+    int heap_limit_unread;
     struct module_alloc_entry *next;
 } module_alloc_entry_t;
 
@@ -3426,6 +3430,34 @@ void module_heap_unbacked_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev, si
     no_cancel_leave();
 }
 
+int module_heap_charged_limit(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
+                              size_t *limit) {
+    int unread = 0;
+    no_cancel_enter();
+    lock_module_list();
+    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
+    if (entry != NULL && entry->heap_limit_unread) {
+        unread = 1;
+        *limit = entry->heap_charged_limit;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    no_cancel_leave();
+    return unread;
+}
+
+void module_heap_charged_limit_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
+                                   int unread, size_t limit) {
+    no_cancel_enter();
+    lock_module_list();
+    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
+    if (entry != NULL) {
+        entry->heap_limit_unread = unread;
+        entry->heap_charged_limit = unread ? limit : 0;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    no_cancel_leave();
+}
+
 CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
                                      CUdevice dev, int64_t delta, int force) {
     if (ctx == NULL || delta == 0) {
@@ -3773,6 +3805,8 @@ int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
             fresh->dev = dev;
             fresh->size = 0;
             fresh->heap = 0;
+            fresh->heap_charged_limit = 0;
+            fresh->heap_limit_unread = 0;
             fresh->next = module_alloc_list;
             module_alloc_list = fresh;
             fresh = NULL;
