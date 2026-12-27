@@ -39,16 +39,18 @@ static CudaFuncMapEntry g_func_map[] = {
     {"cuCtxSynchronize", 0, 12999, "cuCtxSynchronize"},
     {"cuCtxSynchronize", 13000, 99999, "cuCtxSynchronize_v2"},
 
-    // Boundaries follow cudaTypedefs.h: cuCtxCreate is _v2 below 11.4, _v3
-    // from 11.4 and _v4 from 12.5; cuMemAdvise and cuMemPrefetchAsync switch
+    // cuCtxCreate before 3.2 must retain the native legacy context version.
+    // It is _v2 from 3.2, _v3 from 11.4 and _v4 from 12.5;
+    // cuMemAdvise and cuMemPrefetchAsync switch
     // to _v2 at 12.2.  find_symbols_in_table() only probes _v3, _v2 and the
     // bare spelling, so it cannot reach _v4 and answers with the wrong
     // signature elsewhere.  Pin each range explicitly.
-    {"cuCtxCreate", 10000, 11039, "cuCtxCreate_v2"},
+    {"cuCtxCreate", 0, 3019, "cuCtxCreate"},
+    {"cuCtxCreate", 3020, 11039, "cuCtxCreate_v2"},
     {"cuCtxCreate", 11040, 12049, "cuCtxCreate_v3"},
     {"cuCtxCreate", 12050, 99999, "cuCtxCreate_v4"},
 
-    {"cuMemAdvise", 10000, 12019, "cuMemAdvise"},
+    {"cuMemAdvise", 0, 12019, "cuMemAdvise"},
     {"cuMemAdvise", 12020, 99999, "cuMemAdvise_v2"},
 
     {"cuMemPrefetchAsync", 10000, 12019, "cuMemPrefetchAsync"},

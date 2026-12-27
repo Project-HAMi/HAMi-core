@@ -23,12 +23,56 @@ fp_dlsym real_dlsym;
 
 /* Set per case to the hook spellings the build under test exports. */
 static const char *g_present[4];
+static int callable_context_hooks;
+
+typedef struct {
+    unsigned int api_version;
+} fixture_context_t;
+
+static fixture_context_t legacy_context = {3010};
+static fixture_context_t current_context = {3020};
+static fixture_context_t *active_context;
+
+/** Model the driver's pre-3.2 context, which accepts legacy allocations. */
+static CUresult CUDAAPI create_legacy_context(CUcontext *context, unsigned int flags, CUdevice device) {
+    (void)flags;
+    (void)device;
+    active_context = &legacy_context;
+    *context = (CUcontext)active_context;
+    return CUDA_SUCCESS;
+}
+
+/** Model the identically shaped v2 entry, which creates a different context API. */
+static CUresult CUDAAPI create_current_context(CUcontext *context, unsigned int flags, CUdevice device) {
+    (void)flags;
+    (void)device;
+    active_context = &current_context;
+    *context = (CUcontext)active_context;
+    return CUDA_SUCCESS;
+}
+
+/** Model cuCtxGetApiVersion independently of the resolver's selected name. */
+static CUresult fixture_context_api_version(CUcontext context, unsigned int *version) {
+    *version = ((fixture_context_t *)context)->api_version;
+    return CUDA_SUCCESS;
+}
+
+/** Model legacy cuMemAlloc, whose 32-bit pointer requires a legacy context. */
+static CUresult fixture_legacy_alloc(unsigned int *pointer, unsigned int bytes) {
+    if (active_context == NULL || active_context->api_version != 3010)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    if (bytes != 4096) return CUDA_ERROR_INVALID_VALUE;
+    *pointer = 0x1000;
+    return CUDA_SUCCESS;
+}
 
 /** Return the configured exported hook for a procedure lookup. */
 void *__dlsym_hook_section(void *handle, const char *symbol) {
     (void)handle;
     for (int i = 0; g_present[i] != NULL; i++) {
         if (strcmp(g_present[i], symbol) == 0) {
+            if (callable_context_hooks && strcmp(symbol, "cuCtxCreate_v2") == 0)
+                return (void *)create_current_context;
             return (void *)g_present[i]; /* identifies the winner, never called */
         }
     }
@@ -92,6 +136,56 @@ static CUresult stub_get_proc_address_v2(const char *symbol, void **pfn,
     if (pfn != NULL) *pfn = lookup_pointer;
     if (status != NULL) *status = lookup_status;
     return lookup_result;
+}
+
+/** Exercise callable entries: equal signatures alone do not preserve context semantics. */
+static int check_legacy_context_creation(void) {
+    typedef CUresult (CUDAAPI *create_context_fn)(CUcontext *, unsigned int, CUdevice);
+    const int versions[] = {2000, 3010, 3019, 3020, 9000};
+    int failures = 0;
+    cuda_library_entry[OVERRIDE_cuGetProcAddress].fn_ptr = stub_get_proc_address;
+    cuda_library_entry[OVERRIDE_cuGetProcAddress_v2].fn_ptr = stub_get_proc_address_v2;
+    g_present[0] = "cuCtxCreate_v2";
+    g_present[1] = NULL;
+    callable_context_hooks = 1;
+    lookup_result = CUDA_SUCCESS;
+    lookup_status = CU_GET_PROC_ADDRESS_SUCCESS;
+    for (int entry = 0; entry < 4; entry++) {
+        for (size_t i = 0; i < sizeof(versions) / sizeof(versions[0]); i++) {
+            int legacy = versions[i] < 3020;
+            lookup_pointer = legacy ? (void *)create_legacy_context : (void *)create_current_context;
+            void *pfn = NULL;
+            CUdriverProcAddressQueryResult status = STATUS_POISON;
+            CUresult result;
+            if (entry == 0) result = cuGetProcAddress("cuCtxCreate", &pfn, versions[i], 0);
+            else if (entry == 1) result = _cuGetProcAddress("cuCtxCreate", &pfn, versions[i], 0);
+            else if (entry == 2) result = cuGetProcAddress_v2("cuCtxCreate", &pfn, versions[i], 0, &status);
+            else result = _cuGetProcAddress_v2("cuCtxCreate", &pfn, versions[i], 0, &status);
+            CUcontext context = NULL;
+            active_context = NULL;
+            unsigned int api_version = 0;
+            unsigned int pointer = 0;
+            CUresult allocation = CUDA_ERROR_INVALID_CONTEXT;
+            if (result == CUDA_SUCCESS && pfn != NULL)
+                result = ((create_context_fn)pfn)(&context, 0, 0);
+            if (context != NULL) {
+                fixture_context_api_version(context, &api_version);
+                allocation = fixture_legacy_alloc(&pointer, 4096);
+            }
+            CUresult expected_allocation = legacy ? CUDA_SUCCESS : CUDA_ERROR_INVALID_CONTEXT;
+            if (result != CUDA_SUCCESS || context == NULL || api_version != (legacy ? 3010u : 3020u) ||
+                allocation != expected_allocation || (legacy && pointer == 0) ||
+                (entry >= 2 && status != CU_GET_PROC_ADDRESS_SUCCESS)) {
+                printf("FAIL context semantics: entry=%d version=%d api=%u allocation=%d\n",
+                       entry, versions[i], api_version, allocation);
+                failures++;
+            }
+        }
+    }
+    callable_context_hooks = 0;
+    active_context = NULL;
+    lookup_pointer = (void *)"native";
+    return failures;
 }
 
 static int check_symbol_status(void) {
@@ -550,12 +644,13 @@ static int check_context_procs(void) {
 
 /** Run CUDA version mapping and graph procedure lookup regressions. */
 int main(void) {
-    /* Boundaries from cudaTypedefs.h: cuCtxCreate _v2 / _v3 from 11040 / _v4
-       from 12050, cuMemAdvise and cuMemPrefetchAsync _v2 from 12020. A CUDA
-       12 build compiles in every spelling, a CUDA 13 build only the newest. */
+    /* cuCtxCreate keeps the native legacy entry before 3020, then selects
+       _v2, _v3 from 11040 and _v4 from 12050. All context hooks remain in
+       CUDA 13 builds; only the older advice and prefetch hooks are absent. */
     static const char *const ctx12[] = {"cuCtxCreate_v2", "cuCtxCreate_v3",
                                         "cuCtxCreate_v4"};
-    static const char *const ctx13[] = {"cuCtxCreate_v4", NULL, NULL};
+    static const char *const ctx13[] = {"cuCtxCreate_v2", "cuCtxCreate_v3",
+                                        "cuCtxCreate_v4"};
     static const char *const advise12[] = {"cuMemAdvise", "cuMemAdvise_v2", NULL};
     static const char *const advise13[] = {"cuMemAdvise_v2", NULL, NULL};
     static const char *const prefetch12[] = {"cuMemPrefetchAsync",
@@ -568,7 +663,7 @@ int main(void) {
         {12050, "cuCtxCreate_v4"}, {12090, "cuCtxCreate_v4"},
         {13030, "cuCtxCreate_v4"}};
     static const Case ctx_on13[] = {
-        {11039, NULL}, {11040, NULL}, {12049, NULL},
+        {11039, "cuCtxCreate_v2"}, {11040, "cuCtxCreate_v3"}, {12049, "cuCtxCreate_v3"},
         {12050, "cuCtxCreate_v4"}, {12090, "cuCtxCreate_v4"},
         {13030, "cuCtxCreate_v4"}};
     static const Case advise_on12[] = {
@@ -586,8 +681,17 @@ int main(void) {
         {13030, "cuMemPrefetchAsync_v2"}};
 
     int failures = 0;
-    failures += check("version three first", "cuCtxCreate", ctx12, 9000, "cuCtxCreate_v3");
-    failures += check("version two first", "cuMemAdvise", advise12, 9000, "cuMemAdvise_v2");
+    /* Legacy cuCtxCreate has the same arguments as _v2, but creates a
+       different context API version. Preserve the native entry below 3020. */
+    failures += check("legacy context", "cuCtxCreate", ctx12, 2000, NULL);
+    failures += check("legacy context", "cuCtxCreate", ctx12, 3010, NULL);
+    failures += check("legacy context", "cuCtxCreate", ctx13, 3019, NULL);
+    failures += check("legacy typedef", "cuCtxCreate", ctx12, 3020, "cuCtxCreate_v2");
+    failures += check("legacy typedef", "cuCtxCreate", ctx12, 9000, "cuCtxCreate_v2");
+    failures += check("legacy typedef", "cuMemAdvise", advise12, 8000, "cuMemAdvise");
+    failures += check("legacy typedef", "cuMemAdvise", advise12, 9000, "cuMemAdvise");
+    failures += check("legacy typedef, cuda13 build", "cuMemAdvise", advise13, 8000, NULL);
+    failures += check("legacy typedef, cuda13 build", "cuCtxCreate", ctx13, 3020, "cuCtxCreate_v2");
     failures += check("exact name", "cuMemAdvise_v2", advise13, 12020, "cuMemAdvise_v2");
     failures += check_cases("cuCtxCreate", ctx12, "cuda12 build", ctx_on12, 7);
     failures += check_cases("cuCtxCreate", ctx13, "cuda13 build", ctx_on13, 6);
@@ -608,6 +712,7 @@ int main(void) {
     failures += check_graph_pool_procs();
 
     failures += check_context_procs();
+    failures += check_legacy_context_creation();
     failures += check_graph_loader_abi();
 
     if (failures) {
