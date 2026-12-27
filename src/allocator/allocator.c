@@ -3012,6 +3012,9 @@ typedef struct module_alloc_entry {
      * the charge was made for, which the next change is measured from. */
     size_t heap_charged_limit;
     int heap_limit_unread;
+    /* The part of a first use's charge that may be the heap again, kept
+     * while it cannot be told whether that use backed the heap. */
+    size_t heap_unconfirmed;
     struct module_alloc_entry *next;
 } module_alloc_entry_t;
 
@@ -3445,6 +3448,30 @@ int module_heap_charged_limit(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
     return unread;
 }
 
+size_t module_heap_unconfirmed(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
+    size_t part = 0;
+    no_cancel_enter();
+    lock_module_list();
+    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
+    if (entry != NULL) {
+        part = entry->heap_unconfirmed;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    no_cancel_leave();
+    return part;
+}
+
+void module_heap_unconfirmed_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev, size_t part) {
+    no_cancel_enter();
+    lock_module_list();
+    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
+    if (entry != NULL) {
+        entry->heap_unconfirmed = part;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    no_cancel_leave();
+}
+
 void module_heap_charged_limit_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
                                    int unread, size_t limit) {
     no_cancel_enter();
@@ -3807,6 +3834,7 @@ int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
             fresh->heap = 0;
             fresh->heap_charged_limit = 0;
             fresh->heap_limit_unread = 0;
+            fresh->heap_unconfirmed = 0;
             fresh->next = module_alloc_list;
             module_alloc_list = fresh;
             fresh = NULL;
