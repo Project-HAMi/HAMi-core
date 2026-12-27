@@ -805,7 +805,7 @@ set_tests_properties(rate_limiter_recent_kernel PROPERTIES TIMEOUT 20)
 if (TARGET vgpu)
     # Load a fake libcuda from preInit, after the worker thread has started.
     add_library(reentry_driver SHARED ${REENTRY_SOURCE})
-    target_compile_definitions(reentry_driver PRIVATE REENTRY_DRIVER)
+    target_compile_definitions(reentry_driver PRIVATE REENTRY_DRIVER _GNU_SOURCE)
     target_link_libraries(reentry_driver PRIVATE dl)
     set_target_properties(reentry_driver PROPERTIES OUTPUT_NAME cuda SOVERSION 1
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/reentry")
