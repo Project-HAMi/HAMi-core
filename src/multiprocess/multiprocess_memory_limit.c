@@ -568,6 +568,8 @@ int load_env_from_file(char *filename) {
     char tmp[10000];
     int lineno = 0;
     size_t tmplen = 0;
+    /* A log level the process was started with wins over the file. */
+    int keep_log_level = getenv("LIBCUDA_LOG_LEVEL") != NULL;
     while (fgets(tmp, sizeof(tmp), f) != NULL) {
         lineno++;
         tmplen = strlen(tmp);
@@ -583,6 +585,8 @@ int load_env_from_file(char *filename) {
             continue;
         }
         *eq = '\0';
+        if (keep_log_level && strcmp(tmp, "LIBCUDA_LOG_LEVEL") == 0)
+            continue;
         setenv(tmp, eq + 1, 1);
         LOG_INFO("SET %s to %s", tmp, eq + 1);
     }

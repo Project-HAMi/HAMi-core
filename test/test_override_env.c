@@ -183,6 +183,42 @@ static int log_level_in_file(void) {
     return rc;
 }
 
+/* A log level the process was started with must win over the file, also when
+   the other library starts later, and child processes must inherit it. */
+static int log_level_env(const char *env, const char *file) {
+    char cache[64];
+    char content[256];
+    const char *now;
+    int rc;
+
+    fresh_cache(cache, sizeof(cache));
+    setenv("LIBCUDA_LOG_LEVEL", env, 1);
+    log_utils_init();
+    snprintf(content, sizeof(content),
+             "LIBCUDA_LOG_LEVEL=%s\n"
+             "CUDA_DEVICE_MEMORY_LIMIT_0=1024m\n"
+             "CUDA_DEVICE_MEMORY_SHARED_CACHE=%s\n",
+             file, cache);
+    write_override(content);
+    rc = expect(1024 * MiB, -1, cache);
+    log_utils_init();
+    now = getenv("LIBCUDA_LOG_LEVEL");
+    if (g_log_level != atoi(env) || now == NULL || strcmp(now, env) != 0) {
+        fprintf(stderr, "log level %d, environment %s, expected %s\n",
+                g_log_level, now == NULL ? "unset" : now, env);
+        rc = 1;
+    }
+    return rc;
+}
+
+static int log_level_env_above_file(void) {
+    return log_level_env("4", "1");
+}
+
+static int log_level_env_below_file(void) {
+    return log_level_env("1", "4");
+}
+
 int main(void) {
     static const struct {
         const char *name;
@@ -194,6 +230,8 @@ int main(void) {
         {"no file", no_file},
         {"invalid SM override", invalid_sm_override},
         {"log level in the file", log_level_in_file},
+        {"log level above the file", log_level_env_above_file},
+        {"log level below the file", log_level_env_below_file},
     };
     int failures = 0;
     size_t i;
