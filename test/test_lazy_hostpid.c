@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "v4")) {
         CUctxCreateParams params;
         memset(&params, 0, sizeof(params));
-        CHECK(cuCtxCreate(&ctx, &params, 0, dev));
+        CHECK(cuCtxCreate_v4(&ctx, &params, 0, dev));
     } else if (!strcmp(mode, "green")) {
         CUdevResource resource;
         CUdevResourceDesc desc;
