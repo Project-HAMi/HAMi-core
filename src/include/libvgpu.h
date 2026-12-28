@@ -18,7 +18,8 @@
 
 #define ENSURE_INITIALIZED() ensure_initialized();        \
 
-extern void load_cuda_libraries();
+void resolve_cuda_libraries(void **entries);
+void load_cuda_libraries(void);
 
 #if defined(__GNUC__) && defined(__GLIBC__)
 

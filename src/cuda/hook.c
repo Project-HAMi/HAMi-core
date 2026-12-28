@@ -350,7 +350,7 @@ int prior_function(char tmp[500]) {
 }
 
 /** Load native entries without falling back across incompatible generic-node ABIs. */
-void load_cuda_libraries() {
+void resolve_cuda_libraries(void **entries) {
     void *table = NULL;
     int i = 0;
     const char *cuda_filename = "libcuda.so.1";
@@ -370,11 +370,11 @@ void load_cuda_libraries() {
 
     for (i = 0; i < CUDA_ENTRY_END; i++) {
         LOG_DEBUG("LOADING %s %d", cuda_library_entry[i].name, i);
-        cuda_library_entry[i].fn_ptr =
+        entries[i] =
             table != NULL ? real_dlsym(table, cuda_library_entry[i].name) : NULL;
-        if (!cuda_library_entry[i].fn_ptr) {
-            cuda_library_entry[i].fn_ptr = real_dlsym(RTLD_NEXT, cuda_library_entry[i].name);
-            if (!cuda_library_entry[i].fn_ptr){
+        if (!entries[i]) {
+            entries[i] = real_dlsym(RTLD_NEXT, cuda_library_entry[i].name);
+            if (!entries[i]){
                 LOG_INFO("can't find function %s in %s", cuda_library_entry[i].name,cuda_filename);
                 /* Older spellings of these take other arguments; leave the slot empty instead. */
                 if (i == OVERRIDE_cuStreamGetCtx_v2 ||
@@ -389,11 +389,11 @@ void load_cuda_libraries() {
                     /* libvgpu.so does not link libcuda, so look in the
                      * opened driver first; RTLD_NEXT only sees a driver the
                      * application loaded into the global scope. */
-                    cuda_library_entry[i].fn_ptr =
+                    entries[i] =
                         table != NULL ? real_dlsym(table, tmpfunc) : NULL;
-                    if (!cuda_library_entry[i].fn_ptr)
-                        cuda_library_entry[i].fn_ptr = real_dlsym(RTLD_NEXT, tmpfunc);
-                    if (cuda_library_entry[i].fn_ptr) {
+                    if (!entries[i])
+                        entries[i] = real_dlsym(RTLD_NEXT, tmpfunc);
+                    if (entries[i]) {
                         LOG_INFO("found prior function %s",tmpfunc);
                         break;
                     } 
@@ -402,7 +402,7 @@ void load_cuda_libraries() {
         }
     }
     LOG_INFO("loaded_cuda_libraries");
-    if (cuda_library_entry[0].fn_ptr == NULL) {
+    if (entries[0] == NULL) {
         LOG_WARN("is NULL");
     }
     if (table != NULL) {
@@ -410,6 +410,14 @@ void load_cuda_libraries() {
     }
 }
 
+
+/* Standalone loader users have no concurrent dispatch readers. */
+void load_cuda_libraries(void) {
+    void *entries[CUDA_ENTRY_END] = {0};
+    resolve_cuda_libraries(entries);
+    for (int i = 0; i < CUDA_ENTRY_END; ++i)
+        cuda_library_entry[i].fn_ptr = entries[i];
+}
 
 struct cuda_procedure {
     const char *name;

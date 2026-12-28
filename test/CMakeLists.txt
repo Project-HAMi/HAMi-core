@@ -812,9 +812,16 @@ if (TARGET vgpu)
     add_executable(test_resolver_reentry ${REENTRY_SOURCE})
     set_target_properties(test_resolver_reentry PROPERTIES ENABLE_EXPORTS ON)
     target_link_libraries(test_resolver_reentry PRIVATE vgpu pthread dl)
-    add_dependencies(test_resolver_reentry reentry_driver)
+    add_library(reentry_private SHARED ${REENTRY_SOURCE})
+    target_compile_definitions(reentry_private PRIVATE REENTRY_PRIVATE)
+    set_target_properties(reentry_private PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/reentry")
+    add_library(reentry_plugin SHARED ${REENTRY_SOURCE})
+    target_compile_definitions(reentry_plugin PRIVATE REENTRY_PLUGIN)
+    add_dependencies(test_resolver_reentry reentry_driver reentry_private reentry_plugin)
     add_test(NAME resolver_reentry COMMAND test_resolver_reentry)
-    set_tests_properties(resolver_reentry PROPERTIES TIMEOUT 5
+    add_test(NAME resolver_lock_order COMMAND test_resolver_reentry $<TARGET_FILE:reentry_plugin>)
+    set_tests_properties(resolver_reentry resolver_lock_order PROPERTIES TIMEOUT 5
         ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:reentry_driver>")
     add_test(NAME vgpu_needed
         COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vgpu_needed.sh $<TARGET_FILE:vgpu>)

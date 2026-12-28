@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <link.h>
 #include <fcntl.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -20,7 +21,7 @@
 extern void init_utilization_watcher(void);
 extern int set_host_pid(int hostpid);
 extern void allocator_init(void);
-void preInit();
+static void preInit(void);
 void childReinitPostInit();
 
 static __thread int in_preinit;
@@ -76,9 +77,11 @@ static int driver_loader_lookup(void *handle) {
 }
 
 static void initialize_dlsym(void) {
-    if (real_dlsym == NULL) {
-        real_dlsym = hami_find_real_dlsym();
-        if (real_dlsym == NULL)
+    if (!__atomic_load_n(&real_dlsym, __ATOMIC_ACQUIRE)) {
+        fp_dlsym found = hami_find_real_dlsym(), expected = NULL;
+        if (found)
+            __atomic_compare_exchange_n(&real_dlsym, &expected, found, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        else
             LOG_ERROR("real dlsym not found");
     }
 }
@@ -88,6 +91,48 @@ __attribute__((visibility("hidden")))
 fp_dlsym libvgpu_get_real_dlsym(void) {
     initialize_dlsym();
     return real_dlsym;
+}
+
+/* Never hold the publication once while entering the dynamic loader. A
+ * plugin constructor may already hold the loader lock when another caller
+ * starts loading CUDA. Each contender resolves privately, then exactly one
+ * publishes its complete table. RTLD_NODELETE keeps the addresses valid. */
+static __thread void **pending_dispatch;
+static int dispatch_ready;
+
+static int ensure_dispatch(void) {
+    static pthread_once_t logging = PTHREAD_ONCE_INIT;
+    if (in_preinit) return 0;
+    if (__atomic_load_n(&dispatch_ready, __ATOMIC_ACQUIRE)) return 1;
+
+    in_preinit = 1;
+    pthread_once(&logging, log_utils_init);
+    initialize_dlsym();
+    void *entries[CUDA_ENTRY_END] = {0};
+    resolve_cuda_libraries(entries);
+    pending_dispatch = entries;
+    pthread_once(&pre_cuinit_flag, preInit);
+    pending_dispatch = NULL;
+    __atomic_store_n(&dispatch_ready, 1, __ATOMIC_RELEASE);
+    in_preinit = 0;
+    return 1;
+}
+
+/* During its constructor libcuda has not yet returned from dlopen, so its
+ * handle isn't registered. Only trust a lookup from that loader into a
+ * separate object that itself exports the requested resolver. */
+static int private_resolver(void *caller, void *handle, void *native) {
+    Dl_info info;
+    struct link_map *from, *target, *provider, *loader;
+    if (!dladdr1(caller, &info, (void **)&from, RTLD_DL_LINKMAP) ||
+        !dladdr1(native, &info, (void **)&provider, RTLD_DL_LINKMAP) ||
+        dlinfo(handle, RTLD_DI_LINKMAP, &target) != 0 || provider != target || from == target)
+        return 0;
+    void *driver = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    if (!driver) return 0;
+    int internal = dlinfo(driver, RTLD_DI_LINKMAP, &loader) == 0 && loader == from;
+    dlclose(driver);
+    return internal;
 }
 
 /* RTLD_NEXT is handled in dlsym_entry.S on supported architectures. */
@@ -102,18 +147,22 @@ void* libvgpu_dlsym_dispatch(void* handle, const char* symbol) {
         return real_dlsym(handle, symbol);
     }
     if (symbol[0] == 'c' && symbol[1] == 'u') {
-        /* A constructor on the loading thread cannot wait for its own once.
-         * Return the guarded resolvers without reading the unfinished table. */
-        if (in_preinit && (strcmp(symbol, "cuGetProcAddress") == 0 ||
-                           strcmp(symbol, "cuGetProcAddress_v2") == 0)) {
-            /* RTLD_NEXT already took the caller-preserving path. */
-            if (handle != RTLD_DEFAULT && !real_dlsym(handle, symbol)) return NULL;
-            return strcmp(symbol, "cuGetProcAddress") == 0
-                ? (void *)cuGetProcAddress : (void *)cuGetProcAddress_v2;
+        int legacy = strcmp(symbol, "cuGetProcAddress") == 0;
+        int resolver = legacy || strcmp(symbol, "cuGetProcAddress_v2") == 0;
+        int init = strcmp(symbol, "cuInit") == 0;
+        /* Keep the CUDA 12.8+ export-table exception. Never inspect an
+         * unfinished table or let a cached public pointer bypass HAMi. */
+        if (strcmp(symbol, "cuGetExportTable") != 0 && !ensure_dispatch()) {
+            if (!resolver && !init) return NULL;
+            if (handle != RTLD_DEFAULT) {
+                void *native = real_dlsym(handle, symbol);
+                if (!native) return NULL;
+                if (resolver && in_preinit && private_resolver(__builtin_return_address(0), handle, native))
+                    return native;
+            }
+            if (init) return (void *)cuInit;
+            return legacy ? (void *)cuGetProcAddress : (void *)cuGetProcAddress_v2;
         }
-        //Compatible with cuda 12.8+ fix
-        if (strcmp(symbol,"cuGetExportTable")!=0)
-            pthread_once(&pre_cuinit_flag,(void(*)(void))preInit);
         /* Look the hook up in the table rather than with dlsym on this
          * library, which only sees exported symbols and so finds nothing
          * when the library is built with -fvisibility=hidden. */
@@ -1022,17 +1071,14 @@ void* __dlsym_hook_section_nvml(void* handle, const char* symbol) {
 
 #undef DLSYM_HOOK_FUNC
 
-void preInit(){
-    in_preinit = 1;
-    log_utils_init();
+static void preInit(void) {
     LOG_MSG("Initializing.....");
-    initialize_dlsym();
-    load_cuda_libraries();
     ENSURE_INITIALIZED();
     pthread_atfork(hostpid_broker_admission_fork_prepare,
                    hostpid_broker_admission_fork_parent,
                    childReinitPostInit);
-    in_preinit = 0;
+    for (int i = 0; i < CUDA_ENTRY_END; ++i)
+        cuda_library_entry[i].fn_ptr = pending_dispatch[i];
 }
 
 int driver_admission_enabled(void) {
@@ -1203,8 +1249,7 @@ void childReinitPostInit() {
 }
 
 int cuda_driver_loaded(void) {
-    if (in_preinit) return 0;
-    pthread_once(&pre_cuinit_flag, (void (*)(void))preInit);
+    if (!ensure_dispatch()) return 0;
     return CUDA_FIND_ENTRY(cuda_library_entry, cuInit) != NULL;
 }
 
@@ -1223,7 +1268,7 @@ void ensure_hostpid() {
 
 CUresult cuInit(unsigned int Flags){
     LOG_INFO("Into cuInit");
-    pthread_once(&pre_cuinit_flag,(void(*)(void))preInit);
+    if (!ensure_dispatch()) return CUDA_ERROR_NOT_INITIALIZED;
     ENSURE_INITIALIZED();
     int lease_fd = -1;
     if (!__atomic_load_n(&cuinit_succeeded, __ATOMIC_ACQUIRE)) {
