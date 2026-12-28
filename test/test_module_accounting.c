@@ -3857,10 +3857,10 @@ static int test_ctx_set_limit_malloc_heap_first_launch(void) {
     fake_nvml_used -= fake_heap_limit;
     fake_heap_used = 0;
 
-    /* Whether the first use backed the heap cannot be read after it, so it
-     * is charged as measured; the next read finds the heap backed, so that
-     * use backed it and the raise's charge is refunded: 72 MiB of heap, 4
-     * and then 2 MiB of code. */
+    /* Whether the first use backed the heap cannot be read after it. A later
+     * read that finds the heap backed cannot tell which launch backed it, so
+     * the use keeps its full charge and the raise keeps its own, also after
+     * the library is unloaded: 64 MiB on the context, 76 and 2 MiB of code. */
     current_ctx = (CUcontext)(uintptr_t)0x396;
     fake_heap_limit = 8 * MIB;
     uint64_t before_unknown = get_gpu_memory_usage(TEST_DEV);
@@ -3881,10 +3881,55 @@ static int test_ctx_set_limit_malloc_heap_first_launch(void) {
     lib_first_use_size = 2 * MIB;
     REQUIRE(cuLaunchKernel((CUfunction)k7, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
     REQUIRE(library_charge() == 78 * MIB);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_unknown + 78 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_unknown + 142 * MIB);
     REQUIRE(cuLibraryUnload(l6) == CUDA_SUCCESS);
     REQUIRE(cuLibraryUnload(l7) == CUDA_SUCCESS);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_unknown);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_unknown + 64 * MIB);
+    fake_nvml_used -= fake_heap_limit;
+    fake_heap_used = 0;
+
+    /* The read before the first use fails. This launch may back the heap or
+     * it may be backed already, so nothing is taken out of its sample: when
+     * this launch backs it, the use is charged the heap as well (76 MiB),
+     * and when it was backed before, the use is charged only its code. */
+    current_ctx = (CUcontext)(uintptr_t)0x398;
+    fake_heap_limit = 8 * MIB;
+    uint64_t before_probe = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 72 * MIB) == CUDA_SUCCESS);
+    CUlibrary l10 = NULL;
+    CUkernel k10 = NULL;
+    REQUIRE(cuLibraryLoadData(&l10, "j", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k10, l10, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 4 * MIB;
+    fake_launch_backs_heap = 1;
+    fake_heap_get_fails = 1;
+    REQUIRE(cuLaunchKernel((CUfunction)k10, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(fake_heap_used);
+    REQUIRE(library_charge() == 76 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_probe + 140 * MIB);
+    REQUIRE(cuLibraryUnload(l10) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_probe + 64 * MIB);
+    fake_nvml_used -= fake_heap_limit;
+    fake_heap_used = 0;
+
+    current_ctx = (CUcontext)(uintptr_t)0x399;
+    fake_heap_limit = 8 * MIB;
+    uint64_t before_backed = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 72 * MIB) == CUDA_SUCCESS);
+    /* An untracked launch backs the heap outside any sample. */
+    fake_nvml_used += fake_heap_limit;
+    fake_heap_used = 1;
+    CUlibrary l11 = NULL;
+    CUkernel k11 = NULL;
+    REQUIRE(cuLibraryLoadData(&l11, "k", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k11, l11, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 4 * MIB;
+    fake_heap_get_fails = 1;
+    REQUIRE(cuLaunchKernel((CUfunction)k11, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 4 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_backed + 68 * MIB);
+    REQUIRE(cuLibraryUnload(l11) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_backed + 64 * MIB);
     fake_nvml_used -= fake_heap_limit;
     fake_heap_used = 0;
 
@@ -3917,6 +3962,31 @@ static int test_ctx_set_limit_malloc_heap_first_launch(void) {
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_unbacked + 64 * MIB);
     fake_nvml_used -= fake_heap_limit;
     fake_heap_used = 0;
+
+    /* A stack raise whose samples fail is not charged, so the measured
+     * decrease that follows refunds at most what the stack was charged
+     * (16 MiB), never what the heap holds (64 MiB). */
+    current_ctx = (CUcontext)(uintptr_t)0x39a;
+    fake_heap_limit = 8 * MIB;
+    size_t stack_before = fake_stack_limit;
+    uint64_t before_stack_heap = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 72 * MIB) == CUDA_SUCCESS);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, stack_before + 16 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_stack_heap + 80 * MIB);
+    nvml_samples = 0;
+    nvml_fail_sample = 1;
+    nvml_fail_count = 100;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, stack_before + 48 * 1024) == CUDA_SUCCESS);
+    nvml_fail_count = 0;
+    nvml_fail_sample = 0;
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_stack_heap + 80 * MIB);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, stack_before + 16 * 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_stack_heap + 64 * MIB);
+    /* The heap still refunds its own charge. */
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 8 * MIB) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == before_stack_heap);
+    fake_nvml_used -= (fake_stack_limit - stack_before) * 1024;
+    fake_stack_limit = stack_before;
 
     /* Lowering a heap that was never charged refunds nothing, though the
      * context was charged for its stack. */

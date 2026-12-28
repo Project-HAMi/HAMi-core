@@ -3012,9 +3012,9 @@ typedef struct module_alloc_entry {
      * the charge was made for, which the next change is measured from. */
     size_t heap_charged_limit;
     int heap_limit_unread;
-    /* The part of a first use's charge that may be the heap again, kept
-     * while it cannot be told whether that use backed the heap. */
-    size_t heap_unconfirmed;
+    /* On a limit's reservation: the part of size charged for the malloc
+     * heap, backed or not. Only a heap change refunds it. */
+    size_t heap_held;
     struct module_alloc_entry *next;
 } module_alloc_entry_t;
 
@@ -3448,30 +3448,6 @@ int module_heap_charged_limit(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
     return unread;
 }
 
-size_t module_heap_unconfirmed(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
-    size_t part = 0;
-    no_cancel_enter();
-    lock_module_list();
-    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
-    if (entry != NULL) {
-        part = entry->heap_unconfirmed;
-    }
-    pthread_mutex_unlock(&module_list_mutex);
-    no_cancel_leave();
-    return part;
-}
-
-void module_heap_unconfirmed_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev, size_t part) {
-    no_cancel_enter();
-    lock_module_list();
-    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
-    if (entry != NULL) {
-        entry->heap_unconfirmed = part;
-    }
-    pthread_mutex_unlock(&module_list_mutex);
-    no_cancel_leave();
-}
-
 void module_heap_charged_limit_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
                                    int unread, size_t limit) {
     no_cancel_enter();
@@ -3485,8 +3461,11 @@ void module_heap_charged_limit_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice de
     no_cancel_leave();
 }
 
-CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
-                                     CUdevice dev, int64_t delta, int force) {
+/* heap tells a heap change from a change of another limit: each refunds
+ * only what it was charged, so a stack refund that was never charged cannot
+ * take what the heap still holds. */
+static CUresult adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
+                                     int64_t delta, int force, int heap) {
     if (ctx == NULL || delta == 0) {
         return CUDA_SUCCESS;
     }
@@ -3518,6 +3497,9 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
         module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
         if (entry != NULL) {
             entry->size += (size_t)delta;
+            if (heap) {
+                entry->heap_held += (size_t)delta;
+            }
         } else {
             /* Only if the context is destroyed while its limit is being set:
              * the charge stays until the process exits, never undercounted. */
@@ -3538,9 +3520,13 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
         pp = &(*pp)->next;
     }
     if (*pp != NULL) {
-        /* Refund at most what this context was charged. */
-        refund = (size_t)(-delta) < (*pp)->size ? (size_t)(-delta) : (*pp)->size;
+        /* Refund at most what this context was charged for this limit. */
+        size_t held = heap ? (*pp)->heap_held : (*pp)->size - (*pp)->heap_held;
+        refund = (size_t)(-delta) < held ? (size_t)(-delta) : held;
         (*pp)->size -= refund;
+        if (heap) {
+            (*pp)->heap_held -= refund;
+        }
         if ((*pp)->size == 0) {
             emptied = *pp;
             *pp = emptied->next;
@@ -3554,6 +3540,16 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
     }
     no_cancel_leave();
     return CUDA_SUCCESS;
+}
+
+CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
+                                     CUdevice dev, int64_t delta, int force) {
+    return adjust_limit_reserve(ctx, ctx_id, dev, delta, force, 0);
+}
+
+CUresult module_adjust_heap_reserve(CUcontext ctx, cuuint64_t ctx_id,
+                                    CUdevice dev, int64_t delta, int force) {
+    return adjust_limit_reserve(ctx, ctx_id, dev, delta, force, 1);
 }
 
 CUresult module_admit_library_load(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
@@ -3834,7 +3830,7 @@ int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
             fresh->heap = 0;
             fresh->heap_charged_limit = 0;
             fresh->heap_limit_unread = 0;
-            fresh->heap_unconfirmed = 0;
+            fresh->heap_held = 0;
             fresh->next = module_alloc_list;
             module_alloc_list = fresh;
             fresh = NULL;

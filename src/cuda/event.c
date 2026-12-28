@@ -174,45 +174,15 @@ static int malloc_heap_backed(void) {
 
 /* Heap growth already charged that this first use backed, if it did: taken
  * from the context's record, to be left out of what the use is charged.
- * When it cannot be told whether the use backed the heap, the use is charged
- * as measured, and the part of it that may be the heap is kept until a later
- * read tells (see heap_settle_unconfirmed). */
-static size_t heap_backed_by_use(module_load_scope_t *scope, size_t size, int measured) {
-    if (scope->heap_unbacked == 0) {
+ * When it cannot be told whether the use backed the heap, nothing is taken
+ * out: a later read cannot tell which launch backed it either, so the use
+ * keeps its full charge and the heap keeps its own. */
+static size_t heap_backed_by_use(module_load_scope_t *scope) {
+    if (scope->heap_unbacked == 0 || malloc_heap_backed() != 1) {
         return 0;
     }
-    int backed = malloc_heap_backed();
-    if (backed == 1) {
-        module_heap_unbacked_set(scope->ctx, scope->ctx_id, scope->dev, 0);
-        return scope->heap_unbacked;
-    }
-    if (backed < 0 && measured) {
-        module_heap_unconfirmed_set(scope->ctx, scope->ctx_id, scope->dev,
-                                    size < scope->heap_unbacked ? size : scope->heap_unbacked);
-    }
-    return 0;
-}
-
-/* Once a read tells whether the heap is backed, settles the part an earlier
- * first use may have been charged for it twice: if the heap is backed, that
- * use backed it, and the part is refunded from what raising the heap was
- * charged; if not, the use did not, and nothing is refunded. */
-static void heap_settle_unconfirmed(module_load_scope_t *scope, int backed) {
-    if (backed < 0) {
-        return;
-    }
-    size_t part = module_heap_unconfirmed(scope->ctx, scope->ctx_id, scope->dev);
-    if (part == 0) {
-        return;
-    }
-    allocator_no_cancel_enter();
-    module_heap_unconfirmed_set(scope->ctx, scope->ctx_id, scope->dev, 0);
-    if (backed == 1) {
-        module_adjust_limit_reserve(scope->ctx, scope->ctx_id, scope->dev, -(int64_t)part, 0);
-        /* Refunded after the baseline, so it leaves the baseline too. */
-        scope->before += (int64_t)part;
-    }
-    allocator_no_cancel_leave();
+    module_heap_unbacked_set(scope->ctx, scope->ctx_id, scope->dev, 0);
+    return scope->heap_unbacked;
 }
 
 /* A heap change whose new limit could not be read keeps its charge (see
@@ -238,7 +208,7 @@ static void heap_settle_unread_limit(module_load_scope_t *scope) {
     if (change != 0) {
         /* The driver already accepted this limit, so a rounding the raise
          * was not charged for is charged even over quota. */
-        module_adjust_limit_reserve(scope->ctx, scope->ctx_id, scope->dev, change, 1);
+        module_adjust_heap_reserve(scope->ctx, scope->ctx_id, scope->dev, change, 1);
         module_heap_unbacked_set(scope->ctx, scope->ctx_id, scope->dev,
                                  (size_t)((int64_t)paid + change));
         /* Settled after the baseline, as a pending charge is in
@@ -279,7 +249,7 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
         LOG_WARN("failed to sample post-load GPU memory on dev=%d", scope->dev);
     }
     /* The heap this use backed was charged when its limit was set. */
-    size_t heap = heap_backed_by_use(scope, size, measured);
+    size_t heap = heap_backed_by_use(scope);
     if (measured) {
         size = size > heap ? size - heap : 0;
     }
@@ -473,8 +443,11 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
     }
     {
         if (delta != 0) {
-            CUresult admit_res = module_adjust_limit_reserve(scope->ctx, scope->ctx_id,
-                                                             scope->dev, delta, 0);
+            CUresult admit_res = heap_change
+                                     ? module_adjust_heap_reserve(scope->ctx, scope->ctx_id,
+                                                                  scope->dev, delta, 0)
+                                     : module_adjust_limit_reserve(scope->ctx, scope->ctx_id,
+                                                                   scope->dev, delta, 0);
             if (admit_res == CUDA_SUCCESS) {
                 *charged = delta;
                 if (heap_change) {
@@ -489,8 +462,13 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
                     count_memory_refusal(scope->dev);
                 } else {
                     LOG_WARN("limit %d stays raised; charging it over quota", (int)limit);
-                    module_adjust_limit_reserve(scope->ctx, scope->ctx_id,
-                                                scope->dev, delta, 1);
+                    if (heap_change) {
+                        module_adjust_heap_reserve(scope->ctx, scope->ctx_id,
+                                                   scope->dev, delta, 1);
+                    } else {
+                        module_adjust_limit_reserve(scope->ctx, scope->ctx_id,
+                                                    scope->dev, delta, 1);
+                    }
                     *charged = delta;
                     if (heap_change) {
                         module_heap_unbacked_set(scope->ctx, scope->ctx_id, scope->dev,
@@ -505,9 +483,6 @@ static CUresult finish_limit_change(module_load_scope_t *scope, CUlimit limit,
     if (heap_unread >= 0 && res == CUDA_SUCCESS) {
         module_heap_charged_limit_set(scope->ctx, scope->ctx_id, scope->dev, heap_unread,
                                       heap_charged_for);
-        /* The driver changes the heap only while no kernel has used it, so
-         * no earlier first use backed it. */
-        module_heap_unconfirmed_set(scope->ctx, scope->ctx_id, scope->dev, 0);
     }
     module_load_scope_cleanup(scope);
     allocator_no_cancel_leave();
@@ -1060,8 +1035,11 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
         /* A heap backed outside any sample needs nothing taken out of one. */
         scope.heap_unbacked = module_heap_unbacked(scope.ctx, scope.ctx_id, scope.dev);
         if (scope.heap_unbacked > 0) {
+            /* When it cannot be told whether the heap is backed already, the
+             * heap may be backed before this sample or by this launch, and
+             * taking its charge out could take out code. The use is then
+             * charged as measured, and the heap keeps its charge. */
             int backed = malloc_heap_backed();
-            heap_settle_unconfirmed(&scope, backed);
             if (backed == 1) {
                 module_heap_unbacked_set(scope.ctx, scope.ctx_id, scope.dev, 0);
             }
