@@ -1783,11 +1783,13 @@ void try_create_shrreg() {
              * every job on the node would share one region, so a later job
              * would keep the first job's limit and count the other jobs'
              * usage. Give each job its own file; the steps of one job still
-             * share it. */
+             * share it. If the file cannot be opened, fail below instead of
+             * falling back to the default file: the other processes of the
+             * job may already use the job file, and the two files would
+             * count the job's usage apart. */
             snprintf(synthesized_cache_path, sizeof(synthesized_cache_path),
                      MULTIPROCESS_SHARED_REGION_SLURM_CACHE_FMT, slurm_job_id);
             shr_reg_file = synthesized_cache_path;
-            shr_reg_file_synthesized = 1;
             LOG_INFO("CUDA_DEVICE_MEMORY_SHARED_CACHE not set, "
                      "using the Slurm job cache: %s", shr_reg_file);
         } else {
