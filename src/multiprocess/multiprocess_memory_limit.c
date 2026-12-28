@@ -1665,41 +1665,78 @@ void child_reinit_flag() {
 }
 
 /* Every user in the container must be able to write the cache. The umask
- * belongs to the whole process, so the two functions below leave it alone and
- * set the modes on the directory and the file instead. */
-static int create_cache_dir(const char* path) {
-    int fd, cancel_state;
-    if (mkdir(path, 0777) != 0)
-        return -1;
-    /* A thread cancelled in open() would leave the directory closed to other
-     * users, and a retry does not change a directory that already exists. */
+ * belongs to the whole process, so the two functions below leave it alone.
+ * They set the mode under a temporary name and then move the result into
+ * place, so no other process ever finds it closed. A cancelled thread must
+ * not leave the temporary behind. */
+static int open_cache_file(const char* path) {
+    char tmp[PATH_MAX];
+    int fd, cancel_state, linked = 0;
+    fd = open(path, O_RDWR);
+    if (fd != -1 || errno != ENOENT)
+        return fd;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
-    fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd == -1 || fchmod(fd, 0777) != 0)
-        LOG_WARN("Fail to set the mode of %s: errno=%d", path, errno);
-    if (fd != -1)
-        close(fd);
+    if (snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path) < (int)sizeof(tmp) &&
+        (fd = mkstemp(tmp)) != -1) {
+        linked = fchmod(fd, 0666) == 0 && link(tmp, path) == 0;
+        unlink(tmp);
+        if (!linked)
+            close(fd);
+    }
+    if (!linked) {
+        /* Another process created it first, or links do not work here. */
+        fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0666);
+        if (fd != -1 && fchmod(fd, 0666) != 0)
+            LOG_WARN("Fail to set the mode of %s: errno=%d", path, errno);
+        if (fd == -1 && errno == EEXIST)
+            fd = open(path, O_RDWR | O_CREAT, 0666);
+    }
     pthread_setcancelstate(cancel_state, NULL);
-    return 0;
+    return fd;
 }
 
-static int open_cache_file(const char* path) {
+static int create_cache_dir(const char* path) {
+    char tmp[PATH_MAX], tmp_file[PATH_MAX], fd_path[32];
     struct stat st;
-    int fd, tries;
-    for (tries = 0; ; ++tries) {
-        fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0666);
-        /* Another user may be between creating the cache and setting its mode. */
-        if (fd != -1 || errno != EACCES || tries == 100)
-            break;
-        usleep(1000);
+    int fd, file_fd, cancel_state, err, res = -1;
+    if (lstat(path, &st) == 0)
+        return 0;
+    if (snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path) >= (int)sizeof(tmp) ||
+        snprintf(tmp_file, sizeof(tmp_file), "%s.XXXXXX/usage.cache", path) >=
+            (int)sizeof(tmp_file)) {
+        errno = ENAMETOOLONG;
+        return -1;
     }
-    /* Never change the mode of a file that a link points to. */
-    if (fd == -1 && errno == ELOOP)
-        return open(path, O_RDWR | O_CREAT, 0666);
-    if (fd != -1 && fstat(fd, &st) == 0 && st.st_size == 0 && st.st_nlink == 1 &&
-        (st.st_mode & 0666) != 0666 && fchmod(fd, 0666) != 0)
-        LOG_WARN("Fail to set the mode of %s: errno=%d", path, errno);
-    return fd;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    if (mkdtemp(tmp) != NULL) {
+        memcpy(tmp_file, tmp, strlen(tmp));
+        /* O_PATH works even if the umask took the read permission away, and
+         * chmod() through it cannot be led to another file by a link. */
+        fd = open(tmp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+        if (fd != -1 && chmod(fd_path, 0777) == 0) {
+            /* rename() replaces an empty directory. With the cache already
+             * in it, no process can replace the one another is using. */
+            file_fd = open_cache_file(tmp_file);
+            if (file_fd != -1) {
+                close(file_fd);
+                res = rename(tmp, path);
+            }
+        }
+        err = errno;
+        if (res != 0) {
+            unlink(tmp_file);
+            rmdir(tmp);
+            /* Another process created it first. */
+            if (lstat(path, &st) == 0)
+                res = 0;
+        }
+        if (fd != -1)
+            close(fd);
+        errno = err;
+    }
+    pthread_setcancelstate(cancel_state, NULL);
+    return res;
 }
 
 int set_env_utilization_switch() {
@@ -1788,7 +1825,7 @@ void try_create_shrreg() {
                          hook_path, pod_uid, container_name,
                          MULTIPROCESS_SHARED_REGION_CACHE_DEFAULT);
                 shr_reg_file = MULTIPROCESS_SHARED_REGION_CACHE_DEFAULT;
-            } else if (create_cache_dir(synthesized_container_dir) != 0 && errno != EEXIST) {
+            } else if (create_cache_dir(synthesized_container_dir) != 0) {
                 LOG_WARN("Fail to create synthesized container dir %s: errno=%d, "
                          "using default cache path: %s",
                          synthesized_container_dir, errno,
