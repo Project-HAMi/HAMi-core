@@ -203,6 +203,10 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 OR TEST_TARGET_NAME STREQUAL "test_async_pool_limits")
             target_sources(${TEST_TARGET_NAME} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/allocator/allocator.c)
+            if (TEST_TARGET_NAME STREQUAL "test_async_pool_limits")
+                target_sources(${TEST_TARGET_NAME} PRIVATE
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/device.c)
+            endif()
         endif()
         target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
             _GNU_SOURCE HOOK_MEMINFO_ENABLE)

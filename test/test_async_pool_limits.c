@@ -16,6 +16,8 @@
  *    and full alloc/free/destroy lifecycles leave zero heap leaks.
  */
 #include <inttypes.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,10 +44,24 @@ static CUmemoryPool g_pool0_a;
 static CUmemoryPool g_pool0_b;
 static CUmemoryPool g_pool1_a;
 
-static uint64_t g_pool_high[3];
+#define MAX_SIM_POOLS 1024
+static uint64_t g_pool_high[MAX_SIM_POOLS];
+static uint64_t g_pool_live[MAX_SIM_POOLS];
+static atomic_int g_pool_destroyed[MAX_SIM_POOLS];
+static atomic_int g_next_dyn_pool = 3;
+static CUmemoryPool g_current_pool[2];
+static int g_dynamic_pool_sim;
+static CUmemoryPool g_flip_on_alloc_to;
 static int g_alloc_calls;
 static CUresult g_free_result = CUDA_SUCCESS;
 static CUdeviceptr g_next_ptr = 0x8000ULL;
+
+#define MAX_SIM_CHUNKS 256
+static struct {
+    CUdeviceptr ptr;
+    int pool_idx;
+    size_t size;
+} g_sim_chunks[MAX_SIM_CHUNKS];
 
 /* Deterministic malloc/free tracking via --wrap=malloc,--wrap=free. */
 void *__real_malloc(size_t size);
@@ -247,18 +263,52 @@ static CUresult stub_cuDeviceGetDefaultMemPool(CUmemoryPool *pool,
 }
 
 static CUresult stub_cuDeviceGetMemPool(CUmemoryPool *pool, CUdevice dev) {
+    if (dev >= 0 && dev < 2 && g_current_pool[dev] != NULL) {
+        *pool = g_current_pool[dev];
+        return CUDA_SUCCESS;
+    }
     return stub_cuDeviceGetDefaultMemPool(pool, dev);
 }
+
+static CUresult stub_cuDeviceSetMemPool(CUdevice dev, CUmemoryPool pool) {
+    if (dev < 0 || dev >= 2 || pool == NULL) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    g_current_pool[dev] = pool;
+    return CUDA_SUCCESS;
+}
+
+static int pool_index(CUmemoryPool pool);
 
 static CUresult stub_cuMemPoolCreate(CUmemoryPool *pool,
                                      const CUmemPoolProps *props) {
     (void)props;
-    *pool = g_pool0_b;
+    if (!g_dynamic_pool_sim) {
+        *pool = g_pool0_b;
+        return CUDA_SUCCESS;
+    }
+    int idx = atomic_fetch_add(&g_next_dyn_pool, 1);
+    if (idx >= MAX_SIM_POOLS) {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    atomic_store(&g_pool_destroyed[idx], 0);
+    *pool = (CUmemoryPool)(uintptr_t)(0x10000ULL + (uintptr_t)idx);
     return CUDA_SUCCESS;
 }
 
 static CUresult stub_cuMemPoolDestroy(CUmemoryPool pool) {
-    (void)pool;
+    int idx = pool_index(pool);
+    if (pool == NULL || pool == g_pool0_a || pool == g_pool1_a || idx < 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (g_dynamic_pool_sim) {
+        if (atomic_exchange(&g_pool_destroyed[idx], 1) != 0) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        if (g_current_pool[0] == pool) {
+            g_current_pool[0] = g_pool0_a;
+        }
+    }
     return CUDA_SUCCESS;
 }
 
@@ -272,32 +322,84 @@ static int pool_index(CUmemoryPool pool) {
     if (pool == g_pool1_a) {
         return 2;
     }
+    uintptr_t raw = (uintptr_t)pool;
+    if (raw >= 0x10003ULL && raw < 0x10000ULL + MAX_SIM_POOLS) {
+        return (int)(raw - 0x10000ULL);
+    }
     return -1;
+}
+
+static void sim_record_alloc(CUdeviceptr ptr, CUmemoryPool pool, size_t bytesize) {
+    int idx = pool_index(pool);
+    if (!g_dynamic_pool_sim || idx < 0) {
+        return;
+    }
+    g_pool_live[idx] += bytesize;
+    if (g_pool_live[idx] > g_pool_high[idx]) {
+        g_pool_high[idx] = g_pool_live[idx];
+    }
+    for (int i = 0; i < MAX_SIM_CHUNKS; i++) {
+        if (g_sim_chunks[i].ptr == 0) {
+            g_sim_chunks[i].ptr = ptr;
+            g_sim_chunks[i].pool_idx = idx;
+            g_sim_chunks[i].size = bytesize;
+            return;
+        }
+    }
+}
+
+static void sim_record_free(CUdeviceptr ptr) {
+    if (!g_dynamic_pool_sim) {
+        return;
+    }
+    for (int i = 0; i < MAX_SIM_CHUNKS; i++) {
+        if (g_sim_chunks[i].ptr == ptr) {
+            int idx = g_sim_chunks[i].pool_idx;
+            if (g_pool_live[idx] >= g_sim_chunks[i].size) {
+                g_pool_live[idx] -= g_sim_chunks[i].size;
+            }
+            g_sim_chunks[i].ptr = 0;
+            return;
+        }
+    }
 }
 
 static CUresult stub_cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize,
                                      CUstream stream) {
-    (void)bytesize;
-    (void)stream;
+    CUdevice dev = (stream == g_stream1) ? 1 : 0;
+    CUmemoryPool pool = NULL;
+    stub_cuDeviceGetMemPool(&pool, dev);
     g_alloc_calls++;
     *dptr = ++g_next_ptr;
+    sim_record_alloc(*dptr, pool, bytesize);
+    if (g_flip_on_alloc_to != NULL) {
+        g_current_pool[dev] = g_flip_on_alloc_to;
+    }
     return CUDA_SUCCESS;
 }
 
 static CUresult stub_cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize,
                                              CUmemoryPool pool,
                                              CUstream stream) {
-    (void)bytesize;
-    (void)pool;
-    (void)stream;
+    int idx = pool_index(pool);
+    if (g_dynamic_pool_sim && (idx < 0 || atomic_load(&g_pool_destroyed[idx]))) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    CUdevice dev = (stream == g_stream1) ? 1 : 0;
     g_alloc_calls++;
     *dptr = ++g_next_ptr;
+    sim_record_alloc(*dptr, pool, bytesize);
+    if (g_flip_on_alloc_to != NULL) {
+        g_current_pool[dev] = g_flip_on_alloc_to;
+    }
     return CUDA_SUCCESS;
 }
 
 static CUresult stub_cuMemFreeAsync(CUdeviceptr dptr, CUstream stream) {
-    (void)dptr;
     (void)stream;
+    if (g_free_result == CUDA_SUCCESS) {
+        sim_record_free(dptr);
+    }
     return g_free_result;
 }
 
@@ -306,7 +408,7 @@ static CUresult stub_cuMemPoolGetAttribute(CUmemoryPool pool,
                                            void *value) {
     (void)attr;
     int idx = pool_index(pool);
-    if (idx < 0) {
+    if (idx < 0 || (g_dynamic_pool_sim && atomic_load(&g_pool_destroyed[idx]))) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     cuuint64_t high = g_pool_high[idx];
@@ -318,6 +420,16 @@ static void reset_state(allocated_list *list) {
     memset(g_usage, 0, sizeof(g_usage));
     memset(g_limit, 0, sizeof(g_limit));
     memset(g_pool_high, 0, sizeof(g_pool_high));
+    memset(g_pool_live, 0, sizeof(g_pool_live));
+    for (int i = 0; i < MAX_SIM_POOLS; i++) {
+        atomic_store(&g_pool_destroyed[i], 0);
+    }
+    atomic_store(&g_next_dyn_pool, 3);
+    memset(g_sim_chunks, 0, sizeof(g_sim_chunks));
+    g_current_pool[0] = g_pool0_a;
+    g_current_pool[1] = g_pool1_a;
+    g_dynamic_pool_sim = 0;
+    g_flip_on_alloc_to = NULL;
     g_alloc_calls = 0;
     g_free_result = CUDA_SUCCESS;
     if (list != NULL) {
@@ -511,6 +623,155 @@ static void test_prealloc_oom_before_driver(allocated_list *list) {
     }
 }
 
+static atomic_int g_stop_flipper;
+
+static void *pool_flipper_worker(void *arg) {
+    int with_destroy = arg != NULL;
+    CUmemPoolProps props = {0};
+    props.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+    props.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    props.location.id = 0;
+    int toggle = 0;
+    while (!atomic_load(&g_stop_flipper)) {
+        if (with_destroy) {
+            CUmemoryPool created = NULL;
+            if (cuMemPoolCreate(&created, &props) == CUDA_SUCCESS) {
+                cuDeviceSetMemPool(0, created);
+                cuMemPoolDestroy(created);
+            } else {
+                cuDeviceSetMemPool(0, toggle ? g_pool0_a : g_pool0_b);
+                toggle ^= 1;
+            }
+        } else {
+            cuDeviceSetMemPool(0, toggle ? g_pool0_a : g_pool0_b);
+            toggle ^= 1;
+        }
+    }
+    return NULL;
+}
+
+static void run_concurrent_pool_switch_case(allocated_list *list, int fallback_only,
+                                            int with_destroy) {
+    const size_t chunk = 32 * MIB;
+    CUdeviceptr ptrs[16];
+    int live = 0;
+    pthread_t th;
+
+    reset_state(list);
+    g_limit[0] = 128 * MIB;
+    g_dynamic_pool_sim = 1;
+    if (fallback_only) {
+        cuda_library_entry[OVERRIDE_cuMemAllocFromPoolAsync].fn_ptr = NULL;
+    }
+    atomic_store(&g_stop_flipper, 0);
+    int rc = pthread_create(&th, NULL, pool_flipper_worker,
+                            with_destroy ? &with_destroy : NULL);
+    check_eq("pthread_create flipper", rc, 0);
+    if (rc != 0) {
+        if (fallback_only) {
+            cuda_library_entry[OVERRIDE_cuMemAllocFromPoolAsync].fn_ptr =
+                stub_cuMemAllocFromPoolAsync;
+        }
+        return;
+    }
+
+    for (int round = 0; round < 400; round++) {
+        CUdeviceptr p = 0;
+        CUresult res = cuMemAllocAsync(&p, chunk, g_stream0);
+        if (res == CUDA_SUCCESS) {
+            if (live >= 4) {
+                fprintf(stderr, "FAIL concurrent pool switch bypassed 128 MiB limit: live=%d\n",
+                        live + 1);
+                failures++;
+                cuMemFreeAsync(p, g_stream0);
+                break;
+            }
+            ptrs[live++] = p;
+        } else {
+            check_eq("concurrent pool switch oom code", res, CUDA_ERROR_OUT_OF_MEMORY);
+            for (int i = 0; i < live; i++) {
+                check_eq("concurrent pool switch free",
+                         cuMemFreeAsync(ptrs[i], g_stream0), CUDA_SUCCESS);
+            }
+            live = 0;
+            /* Simulate pool high-water reset between bursts once all chunks are freed. */
+            cuDeviceSetMemPool(0, g_pool0_a);
+            g_pool_high[0] = 0;
+            g_pool_high[1] = 0;
+        }
+    }
+
+    atomic_store(&g_stop_flipper, 1);
+    pthread_join(th, NULL);
+    if (fallback_only) {
+        cuda_library_entry[OVERRIDE_cuMemAllocFromPoolAsync].fn_ptr =
+            stub_cuMemAllocFromPoolAsync;
+    }
+    for (int i = 0; i < live; i++) {
+        check_eq("concurrent pool switch drain free",
+                 cuMemFreeAsync(ptrs[i], g_stream0), CUDA_SUCCESS);
+    }
+    check_u64("concurrent pool switch final usage", g_usage[0], 0);
+    check_u64("concurrent pool switch final limit", list->limit, 0);
+}
+
+static void test_pool_switch_binding_and_concurrency(allocated_list *list) {
+    CUdeviceptr p1 = 0;
+    CUdeviceptr p2 = 0;
+    CUresult res;
+    int leaked;
+
+    /* 1. Missing cuDeviceSetMemPool / cuMemPoolDestroy entries return
+     * NOT_SUPPORTED safely. */
+    reset_state(list);
+    cuda_library_entry[OVERRIDE_cuDeviceSetMemPool].fn_ptr = NULL;
+    check_eq("missing cuDeviceSetMemPool entry",
+             cuDeviceSetMemPool(0, g_pool0_b), CUDA_ERROR_NOT_SUPPORTED);
+    cuda_library_entry[OVERRIDE_cuDeviceSetMemPool].fn_ptr =
+        stub_cuDeviceSetMemPool;
+
+    cuda_library_entry[OVERRIDE_cuMemPoolDestroy].fn_ptr = NULL;
+    check_eq("missing cuMemPoolDestroy entry",
+             cuMemPoolDestroy(g_pool0_b), CUDA_ERROR_NOT_SUPPORTED);
+    cuda_library_entry[OVERRIDE_cuMemPoolDestroy].fn_ptr =
+        stub_cuMemPoolDestroy;
+
+    /* 2. Even if an unhooked call flips the device's current pool to an empty
+     * pool mid-allocation, add_chunk_async charges and records the pre-resolved
+     * pool from which the chunk was actually allocated. */
+    reset_state(list);
+    g_limit[0] = 128 * MIB;
+    g_dynamic_pool_sim = 1;
+    g_current_pool[0] = g_pool0_a;
+    g_flip_on_alloc_to = g_pool0_b;
+
+    heap_track_begin(0);
+    res = cuMemAllocAsync(&p1, 80 * MIB, g_stream0);
+    g_flip_on_alloc_to = NULL;
+    check_eq("mid-alloc flip alloc1 status", res, CUDA_SUCCESS);
+    check_u64("mid-alloc flip poolA charged 80 MiB", g_usage[0], 80 * MIB);
+    check_eq("mid-alloc flip current pool became poolB",
+             g_current_pool[0] == g_pool0_b, 1);
+
+    /* Current pool is now poolB: another 80 MiB must hit the 128 MiB limit. */
+    res = cuMemAllocAsync(&p2, 80 * MIB, g_stream0);
+    check_eq("mid-alloc flip quota enforced on poolB",
+             res, CUDA_ERROR_OUT_OF_MEMORY);
+    check_u64("mid-alloc flip usage still 80 MiB", g_usage[0], 80 * MIB);
+
+    check_eq("mid-alloc flip free p1", cuMemFreeAsync(p1, g_stream0), CUDA_SUCCESS);
+    check_u64("mid-alloc flip usage refunded", g_usage[0], 0);
+    leaked = heap_track_end();
+    check_eq("mid-alloc flip heap leaks", leaked, 0);
+
+    /* 3. Multi-threaded cuMemAllocAsync vs cuDeviceSetMemPool / cuMemPoolDestroy
+     * race (direct pool-bound path, mutex-serialized fallback, and concurrent
+     * active-pool retirement). */
+    run_concurrent_pool_switch_case(list, 0, 0);
+    run_concurrent_pool_switch_case(list, 1, 0);
+    run_concurrent_pool_switch_case(list, 0, 1);
+}
+
 int main(void) {
     allocated_list async_list = {0};
     int s0_tag = 0;
@@ -543,6 +804,8 @@ int main(void) {
         stub_cuDeviceGetDefaultMemPool;
     cuda_library_entry[OVERRIDE_cuDeviceGetMemPool].fn_ptr =
         stub_cuDeviceGetMemPool;
+    cuda_library_entry[OVERRIDE_cuDeviceSetMemPool].fn_ptr =
+        stub_cuDeviceSetMemPool;
     cuda_library_entry[OVERRIDE_cuMemPoolCreate].fn_ptr = stub_cuMemPoolCreate;
     cuda_library_entry[OVERRIDE_cuMemPoolDestroy].fn_ptr =
         stub_cuMemPoolDestroy;
@@ -557,6 +820,7 @@ int main(void) {
     test_same_gpu_two_pools_independent(&async_list);
     test_same_pool_cache_reuse(&async_list);
     test_prealloc_oom_before_driver(&async_list);
+    test_pool_switch_binding_and_concurrency(&async_list);
 
     reset_state(&async_list);
     device_allocasync = NULL;
