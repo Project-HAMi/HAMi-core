@@ -141,6 +141,25 @@ static void test_exec_update_beside_other_work(int legacy) {
     clean();
 }
 
+/** Many updated graphs with launches pending are still counted once each. */
+static void test_exec_update_many_pending(void) {
+    CUgraph g[7]; CUgraphExec x[7];
+    for (int i = 0; i < 7; i++) {
+        g[i] = make_graph();
+        REQUIRE(add(g[i], 100, 1, NULL) == CUDA_SUCCESS);
+        x[i] = instantiate(g[i]);
+        REQUIRE(cuGraphLaunch(x[i], (CUstream)(uintptr_t)(10 + i)) == CUDA_SUCCESS);
+    }
+    REQUIRE(used == 956 * MIB);
+    for (int i = 0; i < 7; i++) {
+        update_exec(x[i], g[i], 0);
+        REQUIRE(cuGraphLaunch(x[i], (CUstream)(uintptr_t)(30 + i)) == CUDA_SUCCESS);
+    }
+    REQUIRE(used == 956 * MIB);
+    for (int i = 0; i < 7; i++) destroy(g[i], x[i]);
+    clean();
+}
+
 /** Keep the previous accounting when the driver rejects an update. */
 static void test_exec_update_failure(void) {
     CUgraph a = make_graph(), b = make_graph(); CUdeviceptr ptr;
@@ -375,6 +394,7 @@ int main(void) {
     for (int legacy = 0; legacy < 2; legacy++) test_exec_update_output(legacy);
     test_exec_update_failure();
     test_exec_update_after_upload();
+    test_exec_update_many_pending();
     for (int legacy = 0; legacy < 2; legacy++) {
         test_exec_update_pending_launch(legacy); test_exec_update_beside_other_work(legacy);
     }

@@ -1302,9 +1302,29 @@ static void graph_update_cache(void) {
         if (s->lineage_head != s && combos <= GRAPH_LINEAGE_COMBOS)
             combos = combos / s->lineage_pos * (s->lineage_pos + 1);
     }
-    /* Past the limit every state is counted, as if none were ordered. */
-    int all = combos > GRAPH_LINEAGE_COMBOS;
-    if (all) combos = 1;
+    if (combos > GRAPH_LINEAGE_COMBOS) {
+        /* Too many choices to try. Counting every state as if none were
+         * ordered and counting each executable graph by its largest state
+         * both bound every choice, so the smaller of the two is kept. */
+        size_t unordered[CUDA_DEVICE_MAX_COUNT] = {0};
+        size_t ordered[CUDA_DEVICE_MAX_COUNT] = {0};
+        for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) s->included = 1;
+        graph_active_sum(unordered);
+        for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) {
+            if (s->lineage_head != s) continue;
+            for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
+                size_t peak = 0;
+                for (graph_exec_state *o = s; o != NULL; o = o->active_next) {
+                    if (o->lineage_head == s && o->temporary[dev] > peak) peak = o->temporary[dev];
+                }
+                ordered[dev] += peak;
+            }
+        }
+        for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++)
+            graph_active_bytes[dev] = ordered[dev] < unordered[dev] ? ordered[dev] : unordered[dev];
+        graph_active_dirty = 0;
+        return;
+    }
     for (int c = 0; c < combos; c++) {
         int rest = c;
         for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) {
@@ -1313,7 +1333,7 @@ static void graph_update_cache(void) {
             rest /= s->lineage_size;
         }
         for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next)
-            s->included = all || s->lineage_head->lineage_size < 2 || s->lineage_pos == s->lineage_head->lineage_pick;
+            s->included = s->lineage_head->lineage_size < 2 || s->lineage_pos == s->lineage_head->lineage_pick;
         size_t sum[CUDA_DEVICE_MAX_COUNT] = {0};
         graph_active_sum(sum);
         for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
