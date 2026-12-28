@@ -9,7 +9,7 @@ int main() {
     CHECK_DRV_API(cuInit(0));
 
     CUdevice device;
-    CHECK_DRV_API(cuDeviceGet(&device, 0));
+    CHECK_DRV_API(cuDeviceGet(&device, TEST_DEVICE_ID));
 
     CUcontext ctx;
 #if CUDA_VERSION >= 13000
