@@ -954,6 +954,24 @@ static void test_mixed_frees(allocated_list *list) {
     check_u64("async entries", list->length, 0);
     check_eq("native free calls", g_free_calls, 4);
 
+    /* The second allocation raises the accounted pool usage by only 10 MiB.
+     * A synchronous free must refund its 10 MiB charge, not its 20 MiB size. */
+    CUdeviceptr first;
+    check_eq("partial pool first", cuMemAllocAsync(&first, 40 * MIB, g_stream1), CUDA_SUCCESS);
+    check_eq("partial explicit pool",
+             cuMemAllocFromPoolAsync(&ptr, 20 * MIB, g_default_pool1, g_stream1), CUDA_SUCCESS);
+    check_u64("partial pool charge", list->limit, 50 * MIB);
+    g_free_result = CUDA_ERROR_INVALID_VALUE;
+    check_eq("partial sync rejection", cuMemFree_v2(ptr), CUDA_ERROR_INVALID_VALUE);
+    check_u64("partial failure retained on owner", g_usage[1], 50 * MIB);
+    g_free_result = CUDA_SUCCESS;
+    check_eq("partial sync retry", cuMemFree_v2(ptr), CUDA_SUCCESS);
+    check_u64("live owner charge", g_usage[1], 40 * MIB);
+    check_u64("live pool charge", list->limit, 40 * MIB);
+    check_eq("partial first free", cuMemFree_v2(first), CUDA_SUCCESS);
+    check_u64("pool fully refunded", list->limit, 0);
+    check_u64("owner fully refunded", g_usage[1], 0);
+
     /* The stub pool's high watermark stays at 50 MiB across reuse. */
     cuda_library_entry[OVERRIDE_cuMemFree_v2].fn_ptr = stub_free_with_pool_reuse;
     check_eq("fill pool", cuMemAllocAsync(&ptr, 50 * MIB, g_stream1), CUDA_SUCCESS);
