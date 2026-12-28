@@ -60,7 +60,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
     elseif (TEST_TARGET_NAME STREQUAL "test_postinit_owner_death"
             OR TEST_TARGET_NAME STREQUAL "test_fork_child_exit_cleanup"
             OR TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
-            OR TEST_TARGET_NAME STREQUAL "test_umask_restore"
+            OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
             OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
             OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
             OR TEST_TARGET_NAME STREQUAL "test_device_id_guard"
@@ -140,7 +140,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
                 ENV_OVERRIDE_FILE=\"${CMAKE_CURRENT_BINARY_DIR}/override_env.test\")
         elseif (TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
-                OR TEST_TARGET_NAME STREQUAL "test_umask_restore"
+                OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
                 OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
                 OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
                 OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
@@ -471,7 +471,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_postinit_owner_death"
             OR TEST_TARGET_NAME STREQUAL "test_fork_child_exit_cleanup"
             OR TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
-            OR TEST_TARGET_NAME STREQUAL "test_umask_restore"
+            OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
             OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
             OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_fallback_lock"
@@ -646,10 +646,10 @@ add_test(NAME fork_reinit_leak
     COMMAND test_fork_reinit_leak)
 set_tests_properties(fork_reinit_leak PROPERTIES TIMEOUT 20)
 
-# The cache is created with umask 0, which must not stay set for the app.
-add_test(NAME umask_restore
-    COMMAND test_umask_restore)
-set_tests_properties(umask_restore PROPERTIES TIMEOUT 20)
+# The cache must be writable by every user without changing the app's umask.
+add_test(NAME umask_unchanged
+    COMMAND test_umask_unchanged)
+set_tests_properties(umask_unchanged PROPERTIES TIMEOUT 20)
 
 # A process that exited must stop counting in NVML and cuMemGetInfo before a
 # new process registers (issue #432).

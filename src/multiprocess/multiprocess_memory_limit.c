@@ -1664,6 +1664,44 @@ void child_reinit_flag() {
     g_local_nvml_ok = 0;
 }
 
+/* Every user in the container must be able to write the cache. The umask
+ * belongs to the whole process, so the two functions below leave it alone and
+ * set the modes on the directory and the file instead. */
+static int create_cache_dir(const char* path) {
+    int fd, cancel_state;
+    if (mkdir(path, 0777) != 0)
+        return -1;
+    /* A thread cancelled in open() would leave the directory closed to other
+     * users, and a retry does not change a directory that already exists. */
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1 || fchmod(fd, 0777) != 0)
+        LOG_WARN("Fail to set the mode of %s: errno=%d", path, errno);
+    if (fd != -1)
+        close(fd);
+    pthread_setcancelstate(cancel_state, NULL);
+    return 0;
+}
+
+static int open_cache_file(const char* path) {
+    struct stat st;
+    int fd, tries;
+    for (tries = 0; ; ++tries) {
+        fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0666);
+        /* Another user may be between creating the cache and setting its mode. */
+        if (fd != -1 || errno != EACCES || tries == 100)
+            break;
+        usleep(1000);
+    }
+    /* Never change the mode of a file that a link points to. */
+    if (fd == -1 && errno == ELOOP)
+        return open(path, O_RDWR | O_CREAT, 0666);
+    if (fd != -1 && fstat(fd, &st) == 0 && st.st_size == 0 && st.st_nlink == 1 &&
+        (st.st_mode & 0666) != 0666 && fchmod(fd, 0666) != 0)
+        LOG_WARN("Fail to set the mode of %s: errno=%d", path, errno);
+    return fd;
+}
+
 int set_env_utilization_switch() {
     char *utilization_env;
     utilization_env = getenv("GPU_CORE_UTILIZATION_POLICY");
@@ -1719,10 +1757,6 @@ void try_create_shrreg() {
      * when it comes within the record interval of the process start. */
     region_info.last_kernel_time = 0;
 
-    /* Every user in the container must be able to write the cache. The umask
-     * belongs to the whole process, so put it back once the file exists. */
-    mode_t app_umask = umask(0);
-
     char* shr_reg_file = getenv(MULTIPROCESS_SHARED_REGION_CACHE_ENV);
     static char synthesized_container_dir[PATH_MAX];
     static char synthesized_cache_path[PATH_MAX];
@@ -1754,7 +1788,7 @@ void try_create_shrreg() {
                          hook_path, pod_uid, container_name,
                          MULTIPROCESS_SHARED_REGION_CACHE_DEFAULT);
                 shr_reg_file = MULTIPROCESS_SHARED_REGION_CACHE_DEFAULT;
-            } else if (mkdir(synthesized_container_dir, 0777) != 0 && errno != EEXIST) {
+            } else if (create_cache_dir(synthesized_container_dir) != 0 && errno != EEXIST) {
                 LOG_WARN("Fail to create synthesized container dir %s: errno=%d, "
                          "using default cache path: %s",
                          synthesized_container_dir, errno,
@@ -1773,15 +1807,14 @@ void try_create_shrreg() {
                      "using default: %s", shr_reg_file);
         }
     }
-    int fd = open(shr_reg_file, O_RDWR | O_CREAT, 0666);
+    int fd = open_cache_file(shr_reg_file);
     if (fd == -1 && shr_reg_file_synthesized) {
         LOG_WARN("Fail to open synthesized shrreg %s: errno=%d, "
                  "falling back to default cache path: %s",
                  shr_reg_file, errno, MULTIPROCESS_SHARED_REGION_CACHE_DEFAULT);
         shr_reg_file = MULTIPROCESS_SHARED_REGION_CACHE_DEFAULT;
-        fd = open(shr_reg_file, O_RDWR | O_CREAT, 0666);
+        fd = open_cache_file(shr_reg_file);
     }
-    umask(app_umask);
     if (fd == -1) {
         LOG_ERROR("Fail to open shrreg %s: errno=%d", shr_reg_file, errno);
         goto fail;
