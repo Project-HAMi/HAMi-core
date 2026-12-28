@@ -59,6 +59,10 @@ static int core_state_result(int state) {
     return -1;
 }
 
+HAMI_EXPORT void hami_core_restore_hook(void) {
+    reattach_proc_slot();
+}
+
 HAMI_EXPORT int hami_core_init(void) {
     int state = __atomic_load_n(&g_core_ready, __ATOMIC_ACQUIRE);
     if (state != CORE_PENDING) return core_state_result(state);

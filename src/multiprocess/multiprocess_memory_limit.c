@@ -57,6 +57,13 @@ static dev_t region_file_dev;
 static ino_t region_file_ino;
 static atomic_flag postinit_local_lock = ATOMIC_FLAG_INIT;
 static _Thread_local int postinit_lock_held;
+/* This process's own charges, so it can register its slot again after a restore. */
+static struct {
+    _Atomic uint64_t total, context_size, module_size, data_size;
+} self_used[CUDA_DEVICE_MAX_COUNT];
+/* Set once this process has registered a slot, so a missing slot afterwards
+ * means the cache file was replaced and not that the process is still starting. */
+static int slot_registered;
 int env_utilization_switch;
 size_t context_size;
 //lock for record kernel time
@@ -67,6 +74,7 @@ int _record_kernel_interval = 1;
 
 void do_init_device_memory_limits(uint64_t*, int);
 void exit_withlock(int exitcode);
+static void init_proc_slot_nolock(void);
 
 // Process slots are compacted when dead entries are removed. my_slot is local
 // to each process, so verify that it is still in the active portion of procs
@@ -105,6 +113,76 @@ static shrreg_proc_slot_t* get_current_proc_slot(void) {
     }
 
     return NULL;
+}
+
+/* A release wraps modulo 2^64 like the slot's own atomic_fetch_sub. */
+static void self_used_apply(int dev, size_t usage, int type, int release) {
+    uint64_t delta = release ? (uint64_t)0 - usage : usage;
+
+    atomic_fetch_add_explicit(&self_used[dev].total, delta, memory_order_relaxed);
+    switch (type) {
+        case 0:
+            atomic_fetch_add_explicit(&self_used[dev].context_size, delta, memory_order_relaxed);
+            break;
+        case 1:
+            atomic_fetch_add_explicit(&self_used[dev].module_size, delta, memory_order_relaxed);
+            break;
+        case 2:
+            atomic_fetch_add_explicit(&self_used[dev].data_size, delta, memory_order_relaxed);
+            break;
+    }
+}
+
+/* True while a slot of this process is anywhere in the table. Past proc_num it
+ * is only being moved by a compaction; absent altogether, the cache file was
+ * replaced. A compaction copies a slot down and then clears the old place, so
+ * scanning from the top cannot miss both. */
+static int own_slot_in_table(void) {
+    shared_region_t* region = region_info.shared_region;
+    int32_t pid = getpid();
+
+    for (int i = SHARED_REGION_MAX_PROCESS_NUM - 1; i >= 0; i--) {
+        if (atomic_load_explicit(&region->procs[i].pid, memory_order_acquire) == pid) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Region lock held. Registers again, seeded from self_used, and puts back a
+ * memory limit the recreated file lost. Does nothing when the slot is there. */
+static void reattach_proc_slot_nolock(void) {
+    shared_region_t* region = region_info.shared_region;
+    if (!slot_registered || region == NULL || region_info.pid != getpid() ||
+        get_current_proc_slot() != NULL) {
+        return;
+    }
+    LOG_WARN("No slot for pid %d in the shared region, registering again", getpid());
+    uint64_t local_limits[CUDA_DEVICE_MAX_COUNT];
+    do_init_device_memory_limits(local_limits, CUDA_DEVICE_MAX_COUNT);
+    for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
+        if (region->limit[dev] == 0 && local_limits[dev] != 0) {
+            region->limit[dev] = local_limits[dev];
+        }
+    }
+    init_proc_slot_nolock();
+}
+
+void reattach_proc_slot(void) {
+    shared_region_t* region = region_info.shared_region;
+
+    if (region == NULL) {
+        return;
+    }
+    /* Without the semaphore a zeroed region has, locking it waits for minutes. */
+    if (atomic_load_explicit(&region->initialized_flag, memory_order_acquire) !=
+        MULTIPROCESS_SHARED_REGION_MAGIC_FLAG) {
+        LOG_WARN("The shared region is not initialized yet, not registering again");
+        return;
+    }
+    lock_shrreg();
+    reattach_proc_slot_nolock();
+    unlock_shrreg();
 }
 
 void set_current_gpu_status(int status){
@@ -962,6 +1040,12 @@ int add_gpu_device_memory_usage(int32_t pid, int cudadev, size_t usage, int type
     shrreg_proc_slot_t* self_slot = NULL;
     if (pid == getpid()) {
         self_slot = get_current_proc_slot();
+        if (self_slot == NULL && slot_registered && !own_slot_in_table()) {
+            /* The cache file was replaced: keep the charge for
+             * reattach_proc_slot() and report success so nobody retries it. */
+            self_used_apply(dev, usage, type, 0);
+            return 0;
+        }
     }
     if (self_slot != NULL) {
         shrreg_proc_slot_t* slot = self_slot;
@@ -985,6 +1069,7 @@ int add_gpu_device_memory_usage(int32_t pid, int cudadev, size_t usage, int type
 
         // Seqlock protocol: increment to even (write complete)
         atomic_fetch_add_explicit(&slot->seqlock, 1, memory_order_release);
+        self_used_apply(dev, usage, type, 0);
 
         LOG_INFO("gpu_device_memory_added:%d %d %lu", pid, dev, usage);
         return 0;
@@ -1017,6 +1102,9 @@ int add_gpu_device_memory_usage(int32_t pid, int cudadev, size_t usage, int type
 
             // Seqlock protocol: increment to even (write complete)
             atomic_fetch_add_explicit(&slot->seqlock, 1, memory_order_release);
+            if (pid == getpid()) {
+                self_used_apply(dev, usage, type, 0);
+            }
 
             LOG_INFO("gpu_device_memory_added:%d %d %lu", pid, dev, usage);
             return 0;
@@ -1041,6 +1129,11 @@ int rm_gpu_device_memory_usage(int32_t pid, int cudadev, size_t usage, int type)
     shrreg_proc_slot_t* self_slot = NULL;
     if (pid == getpid()) {
         self_slot = get_current_proc_slot();
+        if (self_slot == NULL && slot_registered && !own_slot_in_table()) {
+            /* The cache file was replaced: see add_gpu_device_memory_usage(). */
+            self_used_apply(dev, usage, type, 1);
+            return 0;
+        }
     }
     if (self_slot != NULL) {
         shrreg_proc_slot_t* slot = self_slot;
@@ -1064,6 +1157,7 @@ int rm_gpu_device_memory_usage(int32_t pid, int cudadev, size_t usage, int type)
 
         // Seqlock protocol: increment to even (write complete)
         atomic_fetch_add_explicit(&slot->seqlock, 1, memory_order_release);
+        self_used_apply(dev, usage, type, 1);
 
         uint64_t new_total = atomic_load_explicit(&slot->used[dev].total, memory_order_acquire);
         LOG_INFO("after delete:%lu", new_total);
@@ -1097,6 +1191,9 @@ int rm_gpu_device_memory_usage(int32_t pid, int cudadev, size_t usage, int type)
 
             // Seqlock protocol: increment to even (write complete)
             atomic_fetch_add_explicit(&slot->seqlock, 1, memory_order_release);
+            if (pid == getpid()) {
+                self_used_apply(dev, usage, type, 1);
+            }
 
             uint64_t new_total = atomic_load_explicit(&slot->used[dev].total, memory_order_acquire);
             LOG_INFO("after delete:%lu", new_total);
@@ -1521,8 +1618,13 @@ int clear_proc_slot_nolock(int do_clear) {
 }
 
 void init_proc_slot_withlock() {
-    int32_t current_pid = getpid();
     lock_shrreg();  // Still need lock for modifying process slots
+    init_proc_slot_nolock();
+    unlock_shrreg();
+}
+
+static void init_proc_slot_nolock(void) {
+    int32_t current_pid = getpid();
     shared_region_t* region = region_info.shared_region;
 
     int proc_num = atomic_load_explicit(&region->proc_num, memory_order_acquire);
@@ -1565,10 +1667,14 @@ void init_proc_slot_withlock() {
         atomic_store_explicit(&region->procs[proc_num].status, 1, memory_order_release);
 
         for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
-            atomic_store_explicit(&region->procs[proc_num].used[dev].total, 0, memory_order_relaxed);
-            atomic_store_explicit(&region->procs[proc_num].used[dev].context_size, 0, memory_order_relaxed);
-            atomic_store_explicit(&region->procs[proc_num].used[dev].module_size, 0, memory_order_relaxed);
-            atomic_store_explicit(&region->procs[proc_num].used[dev].data_size, 0, memory_order_relaxed);
+            atomic_store_explicit(&region->procs[proc_num].used[dev].total,
+                atomic_load_explicit(&self_used[dev].total, memory_order_relaxed), memory_order_relaxed);
+            atomic_store_explicit(&region->procs[proc_num].used[dev].context_size,
+                atomic_load_explicit(&self_used[dev].context_size, memory_order_relaxed), memory_order_relaxed);
+            atomic_store_explicit(&region->procs[proc_num].used[dev].module_size,
+                atomic_load_explicit(&self_used[dev].module_size, memory_order_relaxed), memory_order_relaxed);
+            atomic_store_explicit(&region->procs[proc_num].used[dev].data_size,
+                atomic_load_explicit(&self_used[dev].data_size, memory_order_relaxed), memory_order_relaxed);
             atomic_store_explicit(&region->procs[proc_num].device_util[dev].sm_util, 0, memory_order_relaxed);
             atomic_store_explicit(&region->procs[proc_num].monitorused[dev], 0, memory_order_relaxed);
         }
@@ -1578,7 +1684,7 @@ void init_proc_slot_withlock() {
     }
 
     clear_proc_slot_nolock(1);
-    unlock_shrreg();
+    slot_registered = 1;
 }
 
 void print_all() {
@@ -1662,6 +1768,7 @@ void child_reinit_flag() {
     g_last_collect_ms = 0;
     g_last_init_ms = 0;
     g_local_nvml_ok = 0;
+    slot_registered = 0;
 }
 
 int set_env_utilization_switch() {
@@ -1900,6 +2007,7 @@ void initialized() {
     if (_record_kernel_interval_env) {
         _record_kernel_interval = atoi(_record_kernel_interval_env);
     }
+    memset(self_used, 0, sizeof(self_used));
     try_create_shrreg();
     init_proc_slot_withlock();
 }
