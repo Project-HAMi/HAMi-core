@@ -187,6 +187,12 @@ static void check_selector(const void *arg) {
         check((int)cuda_to_nvml_map(i) == visible_nvml[i], msg);
         check((int)nvml_to_cuda_map(visible_nvml[i]) == i, msg);
     }
+    /* CUDA shows only GPU 1, so no CUDA device may stand for GPU 0. */
+    if (c->count == 1 && c->first == 1) {
+        snprintf(msg, sizeof(msg), "%s, %s first: NVML 0 is not visible, got CUDA %d",
+                 c->visible, c->nvml_first ? "NVML" : "CUDA", (int)nvml_to_cuda_map(0));
+        check(nvml_to_cuda_map(0) == ~0u, msg);
+    }
 }
 
 typedef struct {

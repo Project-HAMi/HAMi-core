@@ -467,10 +467,19 @@ int parse_cuda_visible_env() {
     }
     if (!from_uuid && need_cuda_virtualize()) {
         int numeric = 1;
+        int shown = 0;
+        if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetCount) == NULL ||
+            CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetCount, &shown) != CUDA_SUCCESS) {
+            shown = CUDA_DEVICE_MAX_COUNT;
+        }
         for (int i = 0; i < strlen(s); i++) {
             if ((s[i] == ',') || (i == 0)) {
                 if (count >= CUDA_DEVICE_MAX_COUNT) {
                     LOG_ERROR("CUDA_VISIBLE_DEVICES exceeds max count");
+                    break;
+                }
+                /* CUDA shows no device for this entry or any after it. */
+                if (count == shown) {
                     break;
                 }
                 const char *entry = (i == 0) ? s : s + i + 1;
