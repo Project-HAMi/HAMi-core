@@ -446,7 +446,11 @@ int get_used_gpu_utilization(int *userutil,int *sysprocnum) {
       if (cudadev<0)
         continue;
       nvmlDevice_t device;
-      CHECK_NVML_API(nvmlDeviceGetHandleByIndex(devi, &device));
+      nvmlReturn_t status = nvmlDeviceGetHandleByIndex(devi, &device);
+      if (status != NVML_SUCCESS) {
+        LOG_WARN("Cannot get NVML handle for device %d: %d", devi, status);
+        continue;
+      }
 
       // OPTIMIZATION: Do slow NVML queries WITHOUT holding lock
       // This prevents blocking memory allocation operations
