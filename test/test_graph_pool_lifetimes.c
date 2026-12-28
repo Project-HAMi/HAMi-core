@@ -79,6 +79,41 @@ static void test_exec_update_output(int legacy) {
     clean();
 }
 
+/** An upload of the old graph is not charged once an update replaces it. */
+static void test_exec_update_after_upload(void) {
+    CUgraph a = make_graph(), b = make_graph(); CUdeviceptr old_ptr, new_ptr;
+    REQUIRE(add(a, 256, 0, &old_ptr) == CUDA_SUCCESS);
+    REQUIRE(add(b, 512, 0, &new_ptr) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(a);
+    REQUIRE(cuGraphUpload(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(used == 768 * MIB);
+    CUgraphExecUpdateResultInfo info;
+    REQUIRE(cuGraphExecUpdate_v2(exec, b, &info) == CUDA_SUCCESS);
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    reserved = 512 * MIB;
+    REQUIRE(used == 768 * MIB);
+    REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+    REQUIRE(cuGraphDestroy(a) == CUDA_SUCCESS);
+    REQUIRE(cuGraphDestroy(b) == CUDA_SUCCESS);
+    REQUIRE(cuMemFree_v2(new_ptr) == CUDA_SUCCESS);
+    clean();
+}
+
+/** Launches of one executable graph run in turn, also across an update and streams. */
+static void test_exec_update_pending_launch(void) {
+    CUgraph a = make_graph();
+    REQUIRE(add(a, 400, 1, NULL) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(a);
+    REQUIRE(cuGraphLaunch(exec, (CUstream)10) == CUDA_SUCCESS);
+    REQUIRE(used == 656 * MIB);
+    CUgraphExecUpdateResultInfo info;
+    REQUIRE(cuGraphExecUpdate_v2(exec, a, &info) == CUDA_SUCCESS);
+    REQUIRE(cuGraphLaunch(exec, (CUstream)20) == CUDA_SUCCESS);
+    REQUIRE(used == 656 * MIB);
+    destroy(a, exec);
+    clean();
+}
+
 /** Keep the previous accounting when the driver rejects an update. */
 static void test_exec_update_failure(void) {
     CUgraph a = make_graph(), b = make_graph(); CUdeviceptr ptr;
@@ -312,6 +347,7 @@ int main(void) {
     test_query_failure(); test_graph_handle_reuse(); test_capture_queries();
     for (int legacy = 0; legacy < 2; legacy++) test_exec_update_output(legacy);
     test_exec_update_failure();
+    test_exec_update_after_upload(); test_exec_update_pending_launch();
     puts("PASS: graph pool reuse, retained backing, cached peaks, and output lifetimes");
     return 0;
 }

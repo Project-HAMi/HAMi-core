@@ -861,11 +861,10 @@ static CUresult exec_update_begin(CUgraph graph, graph_exec_state **state) {
 }
 
 /* After an update the executable graph runs the memory nodes of the new graph,
- * so its old allocation accounting is retired like a destroyed executable. */
+ * so its accounting moves to them; launches still pending keep their charge. */
 static CUresult exec_update_end(CUresult res, CUgraphExec exec, CUgraph graph, graph_exec_state *state) {
     if (res == CUDA_SUCCESS) {
-        graph_exec_destroyed(exec);
-        graph_exec_commit(state, exec);
+        graph_exec_updated(state, exec);
         launch_cost_record(exec, graph, 1);
     } else {
         graph_exec_discard(state);

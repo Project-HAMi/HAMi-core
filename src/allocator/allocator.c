@@ -928,6 +928,9 @@ typedef struct graph_exec_link {
     uint64_t generation;
     uint64_t saved_freed, saved_generation;
     int has_free, is_free, free_done, saved_free_done;
+    /* Only an upload of this executable graph made the entry resident. */
+    int uploaded;
+    uint64_t upload_generation;
     struct graph_exec_link *update_next;
     struct graph_exec_link *next;
 } graph_exec_link;
@@ -972,6 +975,9 @@ struct graph_exec_state {
     int retired;
     uint64_t submitted;
     uint64_t free_submitted;
+    /* Shared by the states an executable graph has had across updates. */
+    uint64_t lineage;
+    int lineage_group;
     size_t temporary[CUDA_DEVICE_MAX_COUNT];
     struct graph_exec_state *active_next;
     struct graph_exec_state *next;
@@ -994,6 +1000,7 @@ static graph_group *graph_groups;
 static graph_exec_state *graph_states;
 static graph_exec_state *graph_active;
 static graph_exec_state *graph_last_exec;
+static uint64_t graph_lineage_serial;
 static pthread_mutex_t graph_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Graph bookkeeping can wait in lock_shrreg with graph_mutex held. */
@@ -1252,16 +1259,34 @@ static void graph_update_cache(void) {
     graph_pending_dirty = 0;
     if (!graph_active_dirty) return;
     memset(graph_active_bytes, 0, sizeof(graph_active_bytes));
+    /* Work on one stream runs in turn, and so do the launches of one
+     * executable graph, also across its updates: each such group needs only
+     * its largest temporary allocation at a time. */
+    int groups = 0;
+    for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) s->lineage_group = groups++;
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) {
+            for (graph_exec_state *o = s->active_next; o != NULL; o = o->active_next) {
+                if (o->lineage_group == s->lineage_group) continue;
+                if (!graph_stream_equal(&s->key, &o->key) &&
+                    !(s->lineage != 0 && s->lineage == o->lineage)) continue;
+                int low = s->lineage_group < o->lineage_group ? s->lineage_group : o->lineage_group;
+                s->lineage_group = o->lineage_group = low;
+                changed = 1;
+            }
+        }
+    }
     for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) {
         graph_exec_state *o;
         for (o = graph_active; o != s; o = o->active_next) {
-            if (graph_stream_equal(&s->key, &o->key)) break;
+            if (o->lineage_group == s->lineage_group) break;
         }
         if (o != s) continue;
         size_t peak[CUDA_DEVICE_MAX_COUNT];
         memcpy(peak, s->temporary, sizeof(peak));
         for (o = s->active_next; o != NULL; o = o->active_next) {
-            if (!graph_stream_equal(&s->key, &o->key)) continue;
+            if (o->lineage_group != s->lineage_group) continue;
             for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
                 if (o->temporary[dev] > peak[dev]) peak[dev] = o->temporary[dev];
             }
@@ -1822,6 +1847,7 @@ void graph_exec_commit(graph_exec_state *s, CUgraphExec exec) {
     if (s == NULL) return;
     graph_lock();
     s->exec = exec;
+    if (s->lineage == 0) s->lineage = ++graph_lineage_serial;
     graph_last_exec = s;
     graph_unlock();
 }
@@ -1884,6 +1910,36 @@ static graph_exec_state *graph_exec_find(CUgraphExec exec) {
         }
     }
     return NULL;
+}
+
+/** Replace the accounting of an executable graph the driver updated to another graph. */
+void graph_exec_updated(graph_exec_state *s, CUgraphExec exec) {
+    graph_lock();
+    graph_exec_state *old = graph_exec_find(exec);
+    if (old != NULL) {
+        /* An upload only made the old allocations resident; the update
+         * releases them, and the old graph is no longer launched through
+         * this executable graph. */
+        for (graph_exec_link *l = old->updates; l != NULL; l = l->update_next) {
+            graph_charge_entry *e = l->entry;
+            if (l->is_free || !l->uploaded || !e->launched || e->launching ||
+                e->generation != l->upload_generation)
+                continue;
+            e->launched = 0;
+            graph_entry_update(e);
+        }
+        if (s != NULL) s->lineage = old->lineage;
+        graph_exec_retire(old);
+    }
+    if (s != NULL) {
+        s->exec = exec;
+        if (s->lineage == 0) s->lineage = ++graph_lineage_serial;
+        graph_last_exec = s;
+        graph_active_dirty = 1;
+    }
+    graph_refresh();
+    graph_rebalance(0);
+    graph_unlock();
 }
 
 /** Retire accounting state after native executable-graph destruction succeeds. */
@@ -2091,6 +2147,12 @@ void graph_exec_end(graph_exec_state *s, CUstream stream, CUresult result) {
             e->launching--;
             graph_submitted[e->dev] = 1;
             if (l->freed == e->freed) {
+                if (!s->upload) {
+                    l->uploaded = 0;
+                } else if (!e->launched) {
+                    l->uploaded = 1;
+                    l->upload_generation = e->generation;
+                }
                 e->launched = 1;
                 if (!s->upload) e->generation++;
             } else {
