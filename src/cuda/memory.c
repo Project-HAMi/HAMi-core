@@ -1,4 +1,6 @@
 #include <dirent.h>
+#include <inttypes.h>
+#include <stdint.h>
 #include <string.h>
 #include <time.h>
 
@@ -1629,9 +1631,53 @@ CUresult cuMemPoolSetAttribute(CUmemoryPool pool, CUmemPool_attribute attr, void
     return CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemPoolSetAttribute,pool,attr,value);
 }
 
+static void log_mem_pool_attribute(CUmemPool_attribute attr, const void *value) {
+    if (g_log_level < 3 || value == NULL) {
+        return;
+    }
+    switch (attr) {
+#if CUDA_VERSION >= 13020
+        case CU_MEMPOOL_ATTR_LOCATION_ID:
+#endif
+        case CU_MEMPOOL_ATTR_REUSE_FOLLOW_EVENT_DEPENDENCIES:
+        case CU_MEMPOOL_ATTR_REUSE_ALLOW_OPPORTUNISTIC:
+        case CU_MEMPOOL_ATTR_REUSE_ALLOW_INTERNAL_DEPENDENCIES: {
+            int v = 0;
+            memcpy(&v, value, sizeof(v));
+            LOG_INFO("cuMemPoolGetAttribute %d %d", (int)attr, v);
+            break;
+        }
+#if CUDA_VERSION >= 13020
+        case CU_MEMPOOL_ATTR_LOCATION_TYPE: {
+            CUmemLocationType v = CU_MEM_LOCATION_TYPE_INVALID;
+            memcpy(&v, value, sizeof(v));
+            LOG_INFO("cuMemPoolGetAttribute %d %d", (int)attr, (int)v);
+            break;
+        }
+#endif
+#if CUDA_VERSION >= 11030
+        case CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT:
+        case CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH:
+        case CU_MEMPOOL_ATTR_USED_MEM_CURRENT:
+        case CU_MEMPOOL_ATTR_USED_MEM_HIGH:
+#endif
+        case CU_MEMPOOL_ATTR_RELEASE_THRESHOLD: {
+            uint64_t v = 0;
+            memcpy(&v, value, sizeof(v));
+            LOG_INFO("cuMemPoolGetAttribute %d %" PRIu64, (int)attr, v);
+            break;
+        }
+        default:
+            LOG_INFO("cuMemPoolGetAttribute %d", (int)attr);
+            break;
+    }
+}
+
 CUresult cuMemPoolGetAttribute(CUmemoryPool pool, CUmemPool_attribute attr, void *value) {
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemPoolGetAttribute,pool,attr,value);
-    LOG_INFO("cuMemPoolGetAttribute %d %ld",attr,*(long *)value);
+    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolGetAttribute, pool, attr, value);
+    if (res == CUDA_SUCCESS) {
+        log_mem_pool_attribute(attr, value);
+    }
     return res;
 }
 
