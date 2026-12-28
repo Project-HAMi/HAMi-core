@@ -277,6 +277,8 @@ int main(int argc, char **argv) {
             {"GPU-00000001", 1, 1, 0},               /* CUDA accepts a prefix */
             {UUID_GPU1 ",GPU-ffffffff", 1, 1, 0},    /* stops at a bad entry */
             {"1", 1, 1, 0}, {"1,0", 2, 1, 0},        /* indexes still work */
+            /* CUDA stops at an index it cannot use and shows those before it */
+            {"1,-1", 1, 1, 0}, {"1,7", 1, 1, 0}, {"1,", 1, 1, 0}, {"1,0,-1", 2, 1, 0},
         };
         setenv("NVML_FIXTURE_INIT_OK", "1", 1);
         for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -296,6 +298,7 @@ int main(int argc, char **argv) {
             {"1", UUID_GPU1, 1, 1, 1, 1, 1},
             {UUID_GPU0, UUID_GPU0 "," UUID_GPU1, 1, 0, 2, 0, 0},
             {"1", "1", 1, 1, 1, 1, 1},
+            {"1", "1,-1", 1, 1, 1, 1, 1},
             {"1,0", UUID_GPU1 "," UUID_GPU0, 2, 1, 2, 1, 0},
         };
         setenv("NVML_FIXTURE_INIT_OK", "1", 1);

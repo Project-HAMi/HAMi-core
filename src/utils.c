@@ -551,7 +551,8 @@ int need_cuda_virtualize() {
         return 1;
     }
     LOG_DEBUG("count1=%d",count1);
-    if (fromenv ==count1) {
+    /* CUDA stops at an entry it cannot use, so it may show fewer GPUs than listed. */
+    if (fromenv >= count1) {
         return 1;
     }
     return 0;
