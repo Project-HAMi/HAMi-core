@@ -412,7 +412,11 @@ void chunk_green_context_destroyed(CUcontext ctx, cuuint64_t id);
 
 /* VMM accounting: the charge from cuMemCreate is dropped only after the
  * handle is fully released and all of its mappings are unmapped. */
-int vmm_handle_created(CUmemGenericAllocationHandle handle);
+typedef struct vmm_handle_entry vmm_handle_entry;
+int vmm_handle_created(CUmemGenericAllocationHandle handle, size_t bytes, CUdevice dev);
+void vmm_handle_exported(CUmemGenericAllocationHandle handle, int fd);
+int vmm_import_begin(int fd, vmm_handle_entry **out);
+void vmm_import_end(vmm_handle_entry *pending, CUmemGenericAllocationHandle handle, int imported);
 void vmm_handle_retained(CUmemGenericAllocationHandle handle);
 void vmm_handle_released(CUmemGenericAllocationHandle handle);
 typedef struct vmm_map_entry vmm_map_entry;

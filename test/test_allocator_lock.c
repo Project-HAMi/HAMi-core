@@ -1,7 +1,7 @@
 // Copyright 2026 The HAMi Authors.
 /*
  * GPU-free concurrency regression test for device_overallocated locking
- * across add_chunk_only, remove_chunk, remove_chunk_only (via VMM release),
+ * across add_chunk_only, remove_chunk, remove_chunk_only, VMM release,
  * and check_memory_type (issue #445).
  */
 #include <pthread.h>
@@ -108,7 +108,7 @@ static void *worker_vmm_lifecycle(void *arg) {
         if (add_chunk_only(h, CHUNK_SIZE, 0) != 0) {
             return &worker_error;
         }
-        if (vmm_handle_created(h) != 0) {
+        if (remove_chunk_only(h) != 0 || vmm_handle_created(h, CHUNK_SIZE, 0) != 0) {
             return &worker_error;
         }
         vmm_handle_released(h);
@@ -151,7 +151,7 @@ int main(void) {
     EXPECT(device_overallocated->head == NULL);
     EXPECT(device_overallocated->tail == NULL);
     EXPECT(atomic_load_explicit(&removed_bytes, memory_order_relaxed) ==
-           (size_t)ITERATIONS * 2 * CHUNK_SIZE);
+           (size_t)ITERATIONS * 3 * CHUNK_SIZE);
 
     if (failures != 0) {
         return 1;
