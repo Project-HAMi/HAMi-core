@@ -86,7 +86,7 @@ mkdir /tmp/vgpulock/
 The first process to create the shared cache stores the memory and SM limits. Later processes reuse those limits. Recreate the cache after changing limits or when upgrading from a version that cached an invalid SM override. For example, a cached `CUDA_DEVICE_SM_LIMIT_0=150%` can leave GPU 0 unthrottled even with `CUDA_DEVICE_SM_LIMIT=50`.
 
 1. Stop **all processes sharing that cache**. Removing the file while processes still have it mapped can split usage accounting between two files.
-2. Check `/overrideEnv` for `CUDA_DEVICE_MEMORY_SHARED_CACHE` first. A value set there overrides the process environment. If neither sets a path, local runs normally use `/tmp/cudevshr.cache` and pods may use a per-container `usage.cache`. Remove only the affected workload's cache.
+2. Check `/overrideEnv` for `CUDA_DEVICE_MEMORY_SHARED_CACHE` first. A value set there overrides the process environment. If neither sets a path, local runs normally use `/tmp/cudevshr.cache` and pods may use a per-container `usage.cache`. Slurm jobs use a per-job cache file (`/tmp/cudevshr.slurm-<SLURM_JOB_ID>.cache`). Remove only the affected workload's cache.
 3. Restart the workload with the updated library and settings. The first process creates a fresh cache. In the example, GPU 0 now inherits the 50% limit.
 
 ## Configuration
