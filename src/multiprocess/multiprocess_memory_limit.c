@@ -145,7 +145,8 @@ void sig_swap_stub(int signo){
 static int parse_limit_value(const char *value, int is_sm, size_t *out) {
     const char *p = value;
     char *end = NULL;
-    uint64_t digits, frac_num = 0, frac_den = 1, scalar = 1, whole, part;
+    const char *fraction = NULL, *fraction_end = NULL;
+    uint64_t digits, scalar = 1, whole, part = 0;
     int has_frac = 0, has_unit = 0;
 
     while (isspace((unsigned char)*p)) p++;
@@ -162,14 +163,15 @@ static int parse_limit_value(const char *value, int is_sm, size_t *out) {
         end++;
         if (!isdigit((unsigned char)*end)) return 0;
         has_frac = 1;
-        /* Past the ninth digit nothing can move the byte count. */
+        fraction = end;
         for (; isdigit((unsigned char)*end); end++) {
             if (is_sm && digits == 100 && *end != '0') return 0;
-            if (frac_den < UINT64_C(1000000000)) {
-                frac_num = frac_num * 10 + (uint64_t)(*end - '0');
-                frac_den *= 10;
-            }
         }
+        /* Every byte boundary in GiB has a terminating decimal with at
+         * most 30 places (GiB = 2^30 bytes). Smaller units need no more.
+         * SM limits use only the integer part. */
+        fraction_end = is_sm ? fraction :
+            fraction + (end - fraction > 30 ? 30 : end - fraction);
     }
 
     while (isspace((unsigned char)*end)) end++;
@@ -196,8 +198,12 @@ static int parse_limit_value(const char *value, int is_sm, size_t *out) {
 
     if (digits > (uint64_t)SIZE_MAX / scalar) return 0;
     whole = digits * scalar;
-    /* frac_num < frac_den <= 1e9 and scalar <= 2^30, so this cannot overflow. */
-    part = frac_num * scalar / frac_den;
+    /* Multiply the decimal fraction by the unit from right to left.
+     * Each division carries whole bytes into the next decimal place. */
+    while (fraction_end != fraction) {
+        unsigned digit = (unsigned)(*--fraction_end - '0');
+        part = (digit * scalar + part) / 10;
+    }
     if (whole > (uint64_t)SIZE_MAX - part) return 0;
     *out = (size_t)(whole + part);
     return 1;

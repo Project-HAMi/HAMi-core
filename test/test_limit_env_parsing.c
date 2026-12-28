@@ -64,6 +64,9 @@ int main(void) {
 
     /* A fraction needs a unit to round to. */
     expect(MEM_ENV, "1.5G", GiB + GiB / 2);
+    expect(MEM_ENV, "0.0009765625GiB", MiB);
+    expect(MEM_ENV, "0.00000000095GiB", 1);
+    expect(MEM_ENV, "0.00000000093GiB", 0);
     expect(MEM_ENV, "1.5", 0);
 
     /* Refused. 0 here means no limit, which is why none of these may be
