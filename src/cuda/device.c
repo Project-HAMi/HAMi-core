@@ -1,7 +1,7 @@
 #include "include/libcuda_hook.h"
+#include "include/libvgpu.h"
+#include "include/utils.h"
 #include "multiprocess/multiprocess_memory_limit.h"
-#include "include/nvml_prefix.h"
-#include "include/libnvml_hook.h"
 
 #include "allocator/allocator.h"
 #include "include/memory_limit.h"
@@ -110,12 +110,13 @@ CUresult cuDeviceTotalMem_v2 ( size_t* bytes, CUdevice dev ) {
 }
 
 CUresult cuDriverGetVersion(int *driverVersion) {
-    LOG_DEBUG("into cuDriverGetVersion__");
-    
-    //stub dlsym to prelaod cuda functions
-    dlsym(RTLD_DEFAULT,"cuDriverGetVersion");
-
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuDriverGetVersion,driverVersion);
+    /* The runtime may query the version before cuInit. On WSL this can
+     * be the first call that loads and resolves the actual driver. */
+    if (!cuda_driver_loaded() || !CUDA_FIND_ENTRY(cuda_library_entry, cuDriverGetVersion))
+        return CUDA_ERROR_NOT_INITIALIZED;
+    driver_init_enter();
+    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuDriverGetVersion, driverVersion);
+    driver_init_leave();
     if ((res==CUDA_SUCCESS) && (driverVersion!=NULL)) {
         LOG_INFO("driver version=%d",*driverVersion);
     }

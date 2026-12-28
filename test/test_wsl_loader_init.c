@@ -15,7 +15,14 @@
 #include <stdio.h>
 #include <string.h>
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "version") == 0) {
+        int version = 0;
+        if (cuDriverGetVersion(&version) != CUDA_SUCCESS || version != CUDA_VERSION) {
+            fprintf(stderr, "FAIL driver version query before cuInit\n");
+            return 1;
+        }
+    }
     CUresult res = cuInit(0);
 
     if (res != CUDA_SUCCESS) {
