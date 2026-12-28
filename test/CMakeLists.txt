@@ -967,6 +967,15 @@ if (TARGET vgpu)
     endforeach()
 endif()
 
+if (TARGET vgpu)
+    # Needs a GPU: skips (77) when cuInit fails.
+    add_test(NAME graph_temporary_reuse_gpu COMMAND test_graph_temporary_reuse_gpu)
+    set_tests_properties(graph_temporary_reuse_gpu PROPERTIES
+        ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>;CUDA_DEVICE_MEMORY_LIMIT=1g;CUDA_DEVICE_MEMORY_SHARED_CACHE=${CMAKE_CURRENT_BINARY_DIR}/graph_temporary_reuse.cache"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 60)
+endif()
+
 add_test(NAME vulkan_parent_path
     COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_vulkan_parent_path.sh"
         "${CMAKE_SOURCE_DIR}" "${CMAKE_COMMAND}" "$<TARGET_PROPERTY:vulkan_headers,INTERFACE_INCLUDE_DIRECTORIES>")

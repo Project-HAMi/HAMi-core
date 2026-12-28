@@ -331,7 +331,8 @@ static void test_owned_child_admission(void) {
     REQUIRE(nodes == before && used == 656 * MIB);
     REQUIRE(add(root, 300, 1, NULL) == CUDA_SUCCESS);
     before = nodes;
-    REQUIRE(add(root, 100, 1, NULL) == CUDA_ERROR_OUT_OF_MEMORY);
+    /* More than the 300 MiB the root has freed, so it cannot reuse them. */
+    REQUIRE(add(root, 350, 1, NULL) == CUDA_ERROR_OUT_OF_MEMORY);
     REQUIRE(nodes == before && used == 956 * MIB);
     REQUIRE(cuGraphDestroy(root) == CUDA_SUCCESS); clean();
 
@@ -780,7 +781,8 @@ static void test_output_reuses_temporary_address(int async, int temporaries) {
         REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
         for (int replay = 0; replay < 2; replay++) {
             REQUIRE(cuGraphLaunch(exec, stream) == CUDA_SUCCESS);
-            REQUIRE(used == 512 * MIB + bytes);
+            /* An output in a freed temporary's memory adds nothing to it. */
+            REQUIRE(used == 256 * MIB + (reuse ? 1 : 2) * bytes);
             REQUIRE(cuStreamSynchronize(stream) == CUDA_SUCCESS);
             size_t before = used;
             free_result = CUDA_ERROR_INVALID_VALUE;
@@ -790,12 +792,12 @@ static void test_output_reuses_temporary_address(int async, int temporaries) {
             free_output(&output);
             REQUIRE(cuStreamSynchronize(stream) == CUDA_SUCCESS);
             REQUIRE(cuDeviceGraphMemTrim(0) == CUDA_SUCCESS);
-            REQUIRE(used == (reuse ? 256 : 512) * MIB);
-            CUresult admission = reserve_device_memory(0, 640 * MIB);
+            REQUIRE(used == 256 * MIB + (reuse ? 0 : bytes));
+            CUresult admission = reserve_device_memory(0, 768 * MIB);
             REQUIRE(admission == (reuse ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY));
             if (reuse) {
                 REQUIRE(cuGraphLaunch(exec, stream) == CUDA_ERROR_OUT_OF_MEMORY);
-                release_device_memory(0, 640 * MIB);
+                release_device_memory(0, 768 * MIB);
             }
         }
         REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
@@ -817,10 +819,170 @@ static void test_failed_capture_free_query(void) {
     capture_info_result = CUDA_ERROR_UNKNOWN;
     REQUIRE(cuMemFreeAsync(ptr, stream) == CUDA_SUCCESS);
     capture_info_result = CUDA_SUCCESS;
-    REQUIRE(used == 768 * MIB);
+    REQUIRE(used == 512 * MIB);
     REQUIRE(cuStreamEndCapture(stream, &graph) == CUDA_SUCCESS);
     REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
     clean();
+}
+
+/** Add an allocation that the driver places at an address, optionally with its free. */
+static CUresult add_at(CUgraph graph, size_t mib, CUdeviceptr ptr, int with_free) {
+    next_address = ptr;
+    CUresult result = add(graph, mib, with_free, NULL);
+    next_address = 0;
+    return result;
+}
+
+/** Launch a graph twice and leave no charge behind (issue #622). */
+static void expect_graph_needs(CUgraph graph, size_t mib) {
+    REQUIRE(used == (256 + mib) * MIB);
+    CUgraphExec exec = instantiate(graph);
+    for (int replay = 0; replay < 2; replay++) {
+        REQUIRE(cuGraphLaunch(exec, (CUstream)10) == CUDA_SUCCESS);
+        REQUIRE(used == (256 + mib) * MIB);
+        REQUIRE(cuStreamSynchronize((CUstream)10) == CUDA_SUCCESS);
+    }
+    destroy(graph, exec);
+    clean();
+}
+
+/**
+ * Temporaries that take turns in the same memory are charged once (issue #622),
+ * in the 32 MiB blocks the driver uses.
+ */
+static void test_sequential_temporaries(void) {
+    const CUdeviceptr base = 4096 * MIB;
+    CUgraph graph = make_graph();
+    for (int i = 0; i < 8; i++) REQUIRE(add_at(graph, 400, base, 1) == CUDA_SUCCESS);
+    expect_graph_needs(graph, 416);
+
+    /* Two freed neighbours merge, and one freed range splits. */
+    graph = make_graph();
+    REQUIRE(add_at(graph, 300, base, 1) == CUDA_SUCCESS);
+    REQUIRE(add_at(graph, 300, base + 300 * MIB, 1) == CUDA_SUCCESS);
+    REQUIRE(add_at(graph, 600, base, 1) == CUDA_SUCCESS);
+    REQUIRE(add_at(graph, 200, base + 400 * MIB, 1) == CUDA_SUCCESS);
+    REQUIRE(add_at(graph, 200, base + 200 * MIB, 1) == CUDA_SUCCESS);
+    expect_graph_needs(graph, 640);
+
+    /* Only the part outside freed memory adds to the charge. */
+    graph = make_graph();
+    REQUIRE(add_at(graph, 200, base, 1) == CUDA_SUCCESS);
+    REQUIRE(add_at(graph, 300, base + 100 * MIB, 1) == CUDA_SUCCESS);
+    REQUIRE(add_at(graph, 100, base + 600 * MIB, 1) == CUDA_SUCCESS);
+    REQUIRE(add_at(graph, 400, base, 1) == CUDA_SUCCESS);
+    expect_graph_needs(graph, 576);
+
+    /* Placements of a real driver, which reserved these totals for them. */
+    static const struct { size_t mib, at; } small[] = {
+        {2, 0}, {4, 2}, {6, 0}, {8, 6}, {10, 0}, {12, 0}, {14, 0}, {16, 14}, {18, 0},
+        {20, 0}, {22, 0}, {24, 0}, {26, 0}, {28, 0}, {30, 0}, {32, 30}, {34, 0}, {36, 0},
+    }, mixed[] = {{100, 0}, {10, 100}, {80, 0}, {40, 110}};
+    graph = make_graph();
+    for (size_t i = 0; i < sizeof(small) / sizeof(small[0]); i++)
+        REQUIRE(add_at(graph, small[i].mib, base + small[i].at * MIB, 1) == CUDA_SUCCESS);
+    expect_graph_needs(graph, 64);
+    graph = make_graph();
+    for (size_t i = 0; i < sizeof(mixed) / sizeof(mixed[0]); i++)
+        REQUIRE(add_at(graph, mixed[i].mib, base + mixed[i].at * MIB, 1) == CUDA_SUCCESS);
+    expect_graph_needs(graph, 192);
+
+    /* Rounding up to blocks never charges more than the sizes add up to. */
+    graph = make_graph();
+    for (int i = 0; i < 3; i++) REQUIRE(add(graph, 40, 1, NULL) == CUDA_SUCCESS);
+    expect_graph_needs(graph, 120);
+}
+
+/** Memory still in use, or too small, is not counted on for reuse. */
+static void test_live_memory_is_not_reused(void) {
+    CUgraph graph = make_graph();
+    int before;
+    REQUIRE(add(graph, 400, 0, NULL) == CUDA_SUCCESS);
+    before = nodes;
+    REQUIRE(add(graph, 400, 1, NULL) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(nodes == before && used == 656 * MIB);
+    REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
+    clean();
+
+    graph = make_graph();
+    REQUIRE(add(graph, 400, 1, NULL) == CUDA_SUCCESS);
+    before = nodes;
+    REQUIRE(add(graph, 401, 1, NULL) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(nodes == before && used == 656 * MIB);
+    /* Each graph has its own memory. */
+    CUgraph other = make_graph();
+    REQUIRE(add(other, 100, 1, NULL) == CUDA_SUCCESS);
+    REQUIRE(add(other, 400, 1, NULL) == CUDA_SUCCESS);
+    REQUIRE(used == 756 * MIB);
+    REQUIRE(cuGraphDestroy(other) == CUDA_SUCCESS);
+    REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
+    clean();
+}
+
+/**
+ * The driver may place an allocation elsewhere although freed memory could
+ * hold it, for example when no dependency orders it after the free. It is
+ * charged if it fits; if not, the launch is refused before the driver takes
+ * any memory.
+ */
+static void test_expected_reuse_that_did_not_happen(int with_free) {
+    CUgraph graph = make_graph();
+    REQUIRE(add(graph, 300, 1, NULL) == CUDA_SUCCESS);
+    REQUIRE(add(graph, 300, with_free, NULL) == CUDA_SUCCESS);
+    REQUIRE(used == 856 * MIB);
+    REQUIRE(add(graph, 300, with_free, NULL) == CUDA_SUCCESS);
+    REQUIRE(used == 856 * MIB);
+    CUgraphExec exec = instantiate(graph);
+    int before = submissions;
+    REQUIRE(cuGraphLaunch(exec, (CUstream)10) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(submissions == before && used == 856 * MIB);
+    destroy(graph, exec);
+    clean();
+
+    /* A native failure after such an admission leaves the charge alone. */
+    graph = make_graph();
+    REQUIRE(add(graph, 400, 1, NULL) == CUDA_SUCCESS);
+    add_result = CUDA_ERROR_INVALID_VALUE;
+    REQUIRE(add(graph, 400, 1, NULL) == add_result);
+    add_result = CUDA_SUCCESS;
+    REQUIRE(used == 656 * MIB);
+    REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
+    clean();
+}
+
+/** Outputs and temporaries that shared memory leave no charge in any order of release. */
+static void test_outputs_among_reused_temporaries(int outputs, int graph_first, int free_first) {
+    const CUdeviceptr base = 4096 * MIB;
+    const CUstream stream = (CUstream)10;
+    CUgraph graph = make_graph();
+    CUdeviceptr ptr[6];
+    for (int i = 0; i < 6; i++) {
+        /* Outputs keep their memory; temporaries share the rest. */
+        int output = (outputs >> i) & 1;
+        ptr[i] = base + (output ? i * 50 : 300) * MIB;
+        REQUIRE(add_at(graph, output ? 50 : 60 + 10 * i, ptr[i], !output) == CUDA_SUCCESS);
+    }
+    CUgraphExec exec = instantiate(graph);
+    REQUIRE(cuGraphLaunch(exec, stream) == CUDA_SUCCESS);
+    REQUIRE(cuStreamSynchronize(stream) == CUDA_SUCCESS);
+    if (graph_first) REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
+    if (!free_first) REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+    for (int i = 0; i < 6; i++) {
+        if ((outputs >> i) & 1) REQUIRE(cuMemFree(ptr[i]) == CUDA_SUCCESS);
+    }
+    if (free_first) REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+    if (!graph_first) REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
+    clean();
+}
+
+static void test_temporary_reuse(void) {
+    for (int outputs = 0; outputs < 64; outputs++)
+        for (int order = 0; order < 4; order++)
+            test_outputs_among_reused_temporaries(outputs, order & 1, order >> 1);
+    test_sequential_temporaries();
+    test_live_memory_is_not_reused();
+    test_expected_reuse_that_did_not_happen(0);
+    test_expected_reuse_that_did_not_happen(1);
 }
 
 /** Exercise external free ordering through both public free entry points. */
@@ -1115,6 +1277,8 @@ int main(void) {
             test_pending_allocation_free();
         } else if (strcmp(focus, "output-free") == 0) {
             test_output_frees();
+        } else if (strcmp(focus, "temporary-reuse") == 0) {
+            test_temporary_reuse();
         } else if (strcmp(focus, "upload") == 0) {
             for (int mode = 0; mode < 4; mode++)
                 for (int mixed = 0; mixed < 2; mixed++) test_external_free_upload(mode, mixed);
@@ -1158,6 +1322,7 @@ int main(void) {
     test_invalid_capture_free_reference();
     test_pending_allocation_free();
     test_output_frees();
+    test_temporary_reuse();
     test_retired_roots();
 #if CUDA_VERSION >= 13000
     test_owned_children();
