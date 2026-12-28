@@ -221,6 +221,7 @@ static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuCtxSetLimit);
     DLSYM_HOOK_FUNC(cuCtxSetSharedMemConfig);
     DLSYM_HOOK_FUNC(cuCtxSynchronize);
+    DLSYM_HOOK_FUNC(cuCtxSynchronize_v2);
     DLSYM_HOOK_FUNC(cuArray3DCreate_v2);
     DLSYM_HOOK_FUNC(cuArrayCreate_v2);
     DLSYM_HOOK_FUNC(cuArrayDestroy);
@@ -240,6 +241,7 @@ static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuStreamSynchronize);
     DLSYM_HOOK_FUNC(cuDeviceGet);
     DLSYM_HOOK_FUNC(cuCtxGetDevice);
+    DLSYM_HOOK_FUNC(cuCtxGetDevice_v2);
     DLSYM_HOOK_FUNC(cuDeviceGetAttribute);
     DLSYM_HOOK_FUNC(cuDeviceGetCount);
     DLSYM_HOOK_FUNC(cuDeviceGetName);
