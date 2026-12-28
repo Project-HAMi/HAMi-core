@@ -2,7 +2,6 @@
 #include <cuda.h>
 #include <dlfcn.h>
 #include <cuda_runtime.h>
-#include <assert.h>
 
 #include "test_utils.h"
 
@@ -35,8 +34,10 @@ int alloc_trim_test(){
 
     for (k = 0; k < 90; ++k) {
         printf("k=%d,arr[k]=%lu\n",k,arr[k]);
-        assert(test(arr[k])==0);
+        int status = test(arr[k]);
+        if (status != 0) return status;
     }
+    return 0;
 }
 
 int alloc_oversize_test(){
@@ -45,19 +46,20 @@ int alloc_oversize_test(){
     printf("size=%lu\n",tmp_size);
     CUdeviceptr dp[10];
     for (k=0;k<10;k++){
-        cuMemAlloc(&dp[k],tmp_size);
+        CHECK_DRV_API(cuMemAlloc(&dp[k], tmp_size));
     }
     CHECK_NVML_API(get_current_memory_usage(&usage));
 
     for (k=0;k<10;k+=2)
-        cuMemFree(dp[k]);
+        CHECK_DRV_API(cuMemFree(dp[k]));
 
     CHECK_NVML_API(get_current_memory_usage(&usage));
 
     for (k=1;k<10;k+=2)
-        cuMemFree(dp[k]);
+        CHECK_DRV_API(cuMemFree(dp[k]));
 
     CHECK_NVML_API(get_current_memory_usage(&usage));
+    return 0;
 }
 
 
