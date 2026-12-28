@@ -238,6 +238,11 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
     /* Keep post-load sampling and admission/rollback atomic under cancel so a
      * loaded module cannot remain resident without a quota charge. */
     allocator_no_cancel_enter();
+    /* The heap this use backed was charged when its limit was set. Asked
+     * before the sample, so a heap found backed is in it: a launch outside
+     * the load lock that backs the heap after the sample would otherwise
+     * have its heap taken out of code this use placed. */
+    size_t heap = heap_backed_by_use(scope);
     int64_t after = 0;
     size_t size = 0;
     int measured = sample_unaccounted_self_bytes(scope->dev, &after, NULL) == 0;
@@ -248,8 +253,6 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
     } else {
         LOG_WARN("failed to sample post-load GPU memory on dev=%d", scope->dev);
     }
-    /* The heap this use backed was charged when its limit was set. */
-    size_t heap = heap_backed_by_use(scope);
     if (measured) {
         size = size > heap ? size - heap : 0;
     }
