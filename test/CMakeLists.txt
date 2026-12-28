@@ -67,6 +67,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_shrreg_debug"
             OR TEST_TARGET_NAME STREQUAL "test_limit_env_parsing"
             OR TEST_TARGET_NAME STREQUAL "test_override_env"
+            OR TEST_TARGET_NAME STREQUAL "test_slurm_job_cache"
             OR TEST_TARGET_NAME STREQUAL "test_pid_discovery"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_lookup"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_init"
@@ -143,6 +144,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
                 OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
                 OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry"
+                OR TEST_TARGET_NAME STREQUAL "test_slurm_job_cache"
                 OR TEST_TARGET_NAME STREQUAL "test_core_nocuda")
             # A file nothing creates, so no override can move the cache path
             # this test inspects.
@@ -481,6 +483,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_shrreg_debug"
             OR TEST_TARGET_NAME STREQUAL "test_limit_env_parsing"
             OR TEST_TARGET_NAME STREQUAL "test_override_env"
+            OR TEST_TARGET_NAME STREQUAL "test_slurm_job_cache"
             OR TEST_TARGET_NAME STREQUAL "test_pid_discovery"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_lookup"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_init"
@@ -616,6 +619,12 @@ set_tests_properties(limit_env_parsing PROPERTIES TIMEOUT 20)
 add_test(NAME override_env
     COMMAND test_override_env)
 set_tests_properties(override_env PROPERTIES TIMEOUT 20)
+
+# A Slurm job whose cache cannot be opened must fail, not count its usage in
+# another file (issue #636).
+add_test(NAME slurm_job_cache
+    COMMAND test_slurm_job_cache)
+set_tests_properties(slurm_job_cache PROPERTIES TIMEOUT 20)
 
 # Opening a directory for append fails even as root. Invalid overrides must
 # still fall back to the global SM limit in FILEDEBUG builds.

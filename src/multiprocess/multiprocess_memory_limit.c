@@ -1682,6 +1682,19 @@ int set_env_utilization_switch() {
     return 0;
 }
 
+/* SLURM_JOB_ID is a decimal number. Accept nothing else, so the value
+ * cannot point the cache path at another directory. */
+static int is_slurm_job_id(const char* s) {
+    size_t n;
+    if (s == NULL || s[0] == '\0')
+        return 0;
+    for (n = 0; s[n] != '\0'; ++n) {
+        if (n >= 20 || s[n] < '0' || s[n] > '9')
+            return 0;
+    }
+    return 1;
+}
+
 void try_create_shrreg() {
     LOG_DEBUG("Try create shrreg")
     if (region_info.fd == -1) {
@@ -1735,6 +1748,7 @@ void try_create_shrreg() {
         const char* hook_path      = getenv(MULTIPROCESS_SHARED_REGION_HOOK_PATH_ENV);
         const char* pod_uid        = getenv(MULTIPROCESS_SHARED_REGION_POD_UID_ENV);
         const char* container_name = getenv(MULTIPROCESS_SHARED_REGION_CONTAINER_NAME_ENV);
+        const char* slurm_job_id   = getenv(MULTIPROCESS_SHARED_REGION_SLURM_JOB_ID_ENV);
 
         if (hook_path == NULL || hook_path[0] == '\0') {
             hook_path = MULTIPROCESS_SHARED_REGION_HOOK_PATH_DEFAULT;
@@ -1770,6 +1784,20 @@ void try_create_shrreg() {
                 LOG_INFO("CUDA_DEVICE_MEMORY_SHARED_CACHE not set, "
                          "synthesized: %s", shr_reg_file);
             }
+        } else if (is_slurm_job_id(slurm_job_id)) {
+            /* A bare-metal Slurm job has no POD_UID. With the default file,
+             * every job on the node would share one region, so a later job
+             * would keep the first job's limit and count the other jobs'
+             * usage. Give each job its own file; the steps of one job still
+             * share it. If the file cannot be opened, fail below instead of
+             * falling back to the default file: the other processes of the
+             * job may already use the job file, and the two files would
+             * count the job's usage apart. */
+            snprintf(synthesized_cache_path, sizeof(synthesized_cache_path),
+                     MULTIPROCESS_SHARED_REGION_SLURM_CACHE_FMT, slurm_job_id);
+            shr_reg_file = synthesized_cache_path;
+            LOG_INFO("CUDA_DEVICE_MEMORY_SHARED_CACHE not set, "
+                     "using the Slurm job cache: %s", shr_reg_file);
         } else {
             shr_reg_file = MULTIPROCESS_SHARED_REGION_CACHE_DEFAULT;
             LOG_WARN("CUDA_DEVICE_MEMORY_SHARED_CACHE not set and "
