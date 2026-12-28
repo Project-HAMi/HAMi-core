@@ -336,9 +336,23 @@ void module_context_created(CUcontext ctx, CUdevice dev);
  * over quota, for memory the driver already holds and cannot give back. */
 CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
                                      CUdevice dev, int64_t delta, int force);
+/* The same for the malloc heap limit. A refund of either takes only what
+ * that kind of limit was charged. */
+CUresult module_adjust_heap_reserve(CUcontext ctx, cuuint64_t ctx_id,
+                                    CUdevice dev, int64_t delta, int force);
 /* Make sure a context has a limit entry before its limit changes, so its
  * charge always has an owner; -1 if it cannot be allocated. */
 int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
+/* What a context was charged for raising the malloc heap that the driver has
+ * not backed yet (kept on its limit reservation, dropped with the context). */
+size_t module_heap_unbacked(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);
+void module_heap_unbacked_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev, size_t heap);
+/* When the heap limit could not be read after a change, the limit the
+ * context's heap charge was made for: 1 and *limit set if so, else 0. */
+int module_heap_charged_limit(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
+                              size_t *limit);
+void module_heap_charged_limit_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
+                                   int unread, size_t limit);
 /* Refund a context's whole limit charge after a change that could not be
  * measured: its limits are then uncharged, as without limit accounting. */
 /* Bracket a context teardown, so a limit measurement that overlaps one is
