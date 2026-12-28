@@ -136,6 +136,26 @@ void sig_swap_stub(int signo){
     swap_current_gpu_status(1, 2);
 }
 
+static int signal_is_default(int signo) {
+    struct sigaction current;
+
+    return sigaction(signo, NULL, &current) == 0 && current.sa_handler == SIG_DFL;
+}
+
+/*
+ * A program may already use SIGUSR1 or SIGUSR2 for itself: a Slurm preemption
+ * signal, a log reopen, a language runtime. Leave both alone then, since a
+ * suspend without its resume would block the program's CUDA calls for good.
+ * Chaining to the program's handler has the same problem: its own SIGUSR2
+ * would suspend it.
+ */
+static void install_status_handlers(void) {
+    if (signal_is_default(SIGUSR1) && signal_is_default(SIGUSR2)) {
+        signal(SIGUSR2, sig_swap_stub);
+        signal(SIGUSR1, sig_restore_stub);
+    }
+}
+
 
 /* Grammar: optional space, decimal digits, optional fraction, optional space,
    optional binary K/M/G unit that may be spelled Ki, KB or KiB, optional
@@ -1535,8 +1555,7 @@ void init_proc_slot_withlock() {
     if (proc_num >= SHARED_REGION_MAX_PROCESS_NUM) {
         exit_withlock(-1);
     }
-    signal(SIGUSR2,sig_swap_stub);
-    signal(SIGUSR1,sig_restore_stub);
+    install_status_handlers();
 
     // If, by any means a pid of itself is found in region->process, then it is probably caused by crashloop
     // we need to reset it.

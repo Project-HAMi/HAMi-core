@@ -61,6 +61,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_fork_child_exit_cleanup"
             OR TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
             OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
+            OR TEST_TARGET_NAME STREQUAL "test_app_signal_handlers"
             OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
             OR TEST_TARGET_NAME STREQUAL "test_device_id_guard"
             OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
@@ -141,6 +142,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 ENV_OVERRIDE_FILE=\"${CMAKE_CURRENT_BINARY_DIR}/override_env.test\")
         elseif (TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
                 OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
+                OR TEST_TARGET_NAME STREQUAL "test_app_signal_handlers"
                 OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
                 OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
                 OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry"
@@ -476,6 +478,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_fork_child_exit_cleanup"
             OR TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
             OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
+            OR TEST_TARGET_NAME STREQUAL "test_app_signal_handlers"
             OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_fallback_lock"
             OR TEST_TARGET_NAME STREQUAL "test_device_id_guard"
@@ -664,6 +667,11 @@ add_test(NAME exited_slot_usage_procfs
     COMMAND test_exited_slot_usage_procfs)
 set_tests_properties(exited_slot_usage exited_slot_usage_procfs
     PROPERTIES TIMEOUT 20)
+
+# A program's own SIGUSR1 and SIGUSR2 handlers survive registration (issue #161).
+add_test(NAME app_signal_handlers
+    COMMAND test_app_signal_handlers)
+set_tests_properties(app_signal_handlers PROPERTIES TIMEOUT 20)
 
 # Only region creation and kernel launches move the last kernel time, which
 # vGPUmonitor reports; a process attaching to the region does not.
