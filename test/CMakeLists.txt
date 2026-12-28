@@ -535,7 +535,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
     elseif (TEST_TARGET_NAME STREQUAL "bench_cuda_symbol_lookup"
             OR TEST_TARGET_NAME STREQUAL "test_wsl_loader_init")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -ldl -lcuda)
-    elseif (TEST_TARGET_NAME STREQUAL "test_lazy_hostpid")
+    elseif (TEST_TARGET_NAME STREQUAL "test_lazy_hostpid"
+            OR TEST_TARGET_NAME STREQUAL "test_restore_hook_threads")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -lpthread -ldl
             -lnvidia-ml -lcuda -lcudart -L${CUDA_HOME}/lib64)
     else()
@@ -817,6 +818,12 @@ if (TARGET vgpu)
             SKIP_RETURN_CODE 77
             TIMEOUT 30)
     endforeach()
+    # Needs a GPU: skips (77) when cuInit fails.
+    add_test(NAME restore_hook_threads COMMAND test_restore_hook_threads)
+    set_tests_properties(restore_hook_threads PROPERTIES
+        ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>;CUDA_DEVICE_MEMORY_LIMIT=4g;LIBCUDA_LOG_LEVEL=4;CUDA_DEVICE_MEMORY_SHARED_CACHE=${CMAKE_CURRENT_BINARY_DIR}/restore_hook_threads.cache"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 120)
 endif()
 
 # GPU + LD_PRELOAD regression for cross-process cuMemAlloc TOCTOU (#273).

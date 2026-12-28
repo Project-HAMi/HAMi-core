@@ -36,6 +36,11 @@
 static shared_region_t *region;
 static int failures;
 
+/* set_host_pid sizes the devices through NVML; nothing here has one. */
+int setspec(void) {
+    return 0;
+}
+
 unsigned int cuda_to_nvml_map(unsigned int cudadev) {
     return cudadev;
 }
@@ -133,6 +138,29 @@ static void test_nothing_registers_without_the_hook(void) {
                       2 * GIB + 4 * MIB, 2 * GIB);
     get_current_device_memory_usage_with_self(DEV, &self);
     expect_u64("reported own share after the hook", self, 2 * GIB + 4 * MIB);
+}
+
+static void fill_table(int32_t first_pid, int32_t step) {
+    recreate_file();
+    for (int i = 0; i < SHARED_REGION_MAX_PROCESS_NUM; i++) {
+        atomic_store(&region->procs[i].pid, first_pid + i * step);
+    }
+    atomic_store(&region->proc_num, SHARED_REGION_MAX_PROCESS_NUM);
+}
+
+static void test_full_table_of_dead_slots_is_cleaned_first(void) {
+    fill_table(4000000, 1);
+    reattach_proc_slot();
+    if (find_slot(getpid()) == NULL) {
+        fprintf(stderr, "no slot after reattaching into a table full of dead slots\n");
+        failures++;
+    }
+}
+
+static void test_full_table_of_live_slots_does_not_exit(void) {
+    fill_table(1, 0);
+    expect_u64("nothing registers in a table full of live slots", (uint64_t)reattach_proc_slot(), 0);
+    recreate_file();
 }
 
 static void test_limit_not_overwritten(void) {
@@ -269,6 +297,64 @@ static void test_calls_during_compaction_reach_private_charges(void) {
                       total_before + done, data_before + done);
 }
 
+/* A compaction copies a slot down and then clears the old place. A host PID
+ * written between the lookup and the copy lands in the old place and is lost,
+ * although the call reported success. The mover here makes that move as fast
+ * as it can; the last value reported as set must be in the live slot. */
+static void *move_slot(void *unused) {
+    const int32_t me = getpid();
+    int down = 1;
+    (void)unused;
+
+    while (!atomic_load_explicit(&stop_flipping, memory_order_relaxed) || !down) {
+        shrreg_proc_slot_t *to = &region->procs[down ? 0 : 1], *from = &region->procs[down ? 1 : 0];
+
+        lock_shrreg();
+        atomic_store_explicit(&to->hostpid, atomic_load_explicit(&from->hostpid, memory_order_relaxed),
+                              memory_order_relaxed);
+        atomic_store_explicit(&to->pid, me, memory_order_release);
+        atomic_store_explicit(&from->pid, 0, memory_order_release);
+        atomic_store_explicit(&from->hostpid, 0, memory_order_relaxed);
+        unlock_shrreg();
+        down = !down;
+    }
+    return NULL;
+}
+
+static void test_host_pid_set_during_compaction_is_kept(void) {
+    pthread_t mover;
+    int32_t last_set = 0;
+    int kept = 0;
+
+    recreate_file();
+    atomic_store(&region->proc_num, 2);
+    atomic_store_explicit(&region->procs[1].pid, getpid(), memory_order_release);
+    atomic_store(&stop_flipping, 0);
+    if (pthread_create(&mover, NULL, move_slot, NULL) != 0) {
+        perror("pthread_create");
+        failures++;
+        return;
+    }
+    for (int32_t i = 1; i <= 200000; i++) {
+        if (set_host_pid(i) == 0) {
+            last_set = i;
+        }
+    }
+    atomic_store(&stop_flipping, 1);
+    pthread_join(mover, NULL);
+
+    for (int i = 0; i < 2; i++) {
+        if (atomic_load(&region->procs[i].pid) == getpid() &&
+                atomic_load(&region->procs[i].hostpid) == last_set) {
+            kept = 1;
+        }
+    }
+    if (!kept) {
+        fprintf(stderr, "FAIL: host PID %d reported as set is not in the live slot\n", last_set);
+        failures++;
+    }
+}
+
 /* A region nothing has initialized has no usable semaphore: locking it waits
  * for minutes. alarm() turns such a hang into a failure. */
 static void test_hook_on_uninitialized_region(void) {
@@ -318,10 +404,13 @@ int main(void) {
     test_release_while_slot_missing();
     test_nothing_registers_without_the_hook();
     test_limit_not_overwritten();
+    test_full_table_of_dead_slots_is_cleaned_first();
+    test_full_table_of_live_slots_does_not_exit();
     test_fork_child_starts_empty();
     test_retried_calls_count_once();
     test_transient_miss_changes_nothing();
     test_calls_during_compaction_reach_private_charges();
+    test_host_pid_set_during_compaction_is_kept();
     test_hook_on_uninitialized_region();
 
     unlink(cache_path);

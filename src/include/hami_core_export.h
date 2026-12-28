@@ -30,7 +30,10 @@ int hami_core_init(void);
  * the slot exists, in a process that has not initialized HAMi-core, or while
  * nothing has initialized the recreated file, so it is safe to call more than
  * once. An allocation racing with this call can be counted twice or missed.
- * The new slot has host PID 0, so lookups by host PID do not find it. */
+ * It also looks up the host PID again, by allocating a small buffer and finding
+ * the process whose GPU usage grew by that much. When that fails the slot keeps
+ * host PID 0 and modules loaded later are not sampled, until a later call to the
+ * hook finds it. */
 void hami_core_restore_hook(void);
 
 /* Checks the limit and records `size` bytes on `dev`. Each check-and-add

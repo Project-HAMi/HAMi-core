@@ -151,13 +151,21 @@ static int own_slot_in_table(void) {
 
 /* Region lock held. Registers again, seeded from self_used, and puts back a
  * memory limit the recreated file lost. Does nothing when the slot is there. */
-static void reattach_proc_slot_nolock(void) {
+static int reattach_proc_slot_nolock(void) {
     shared_region_t* region = region_info.shared_region;
     if (!slot_registered || region == NULL || region_info.pid != getpid() ||
         get_current_proc_slot() != NULL) {
-        return;
+        return 0;
     }
     LOG_WARN("No slot for pid %d in the shared region, registering again", getpid());
+    /* init_proc_slot_nolock exits the process on a full table before it reclaims dead slots. */
+    if (atomic_load_explicit(&region->proc_num, memory_order_acquire) >= SHARED_REGION_MAX_PROCESS_NUM) {
+        clear_proc_slot_nolock(1);
+        if (atomic_load_explicit(&region->proc_num, memory_order_acquire) >= SHARED_REGION_MAX_PROCESS_NUM) {
+            LOG_WARN("The shared region is full of live slots, not registering again");
+            return 0;
+        }
+    }
     uint64_t local_limits[CUDA_DEVICE_MAX_COUNT];
     do_init_device_memory_limits(local_limits, CUDA_DEVICE_MAX_COUNT);
     for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
@@ -166,23 +174,30 @@ static void reattach_proc_slot_nolock(void) {
         }
     }
     init_proc_slot_nolock();
+    return 1;
 }
 
-void reattach_proc_slot(void) {
+int reattach_proc_slot(void) {
     shared_region_t* region = region_info.shared_region;
+    int registered, cancel_state;
 
-    if (region == NULL) {
-        return;
+    /* Checked before locking: a fork child is turned away anyway and would wait on a lock the parent holds. */
+    if (region == NULL || !slot_registered || region_info.pid != getpid()) {
+        return 0;
     }
     /* Without the semaphore a zeroed region has, locking it waits for minutes. */
     if (atomic_load_explicit(&region->initialized_flag, memory_order_acquire) !=
         MULTIPROCESS_SHARED_REGION_MAGIC_FLAG) {
         LOG_WARN("The shared region is not initialized yet, not registering again");
-        return;
+        return 0;
     }
+    /* A cancel inside the locked section would leave the semaphore held by a live process. */
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
     lock_shrreg();
-    reattach_proc_slot_nolock();
+    registered = reattach_proc_slot_nolock();
     unlock_shrreg();
+    pthread_setcancelstate(cancel_state, NULL);
+    return registered;
 }
 
 void set_current_gpu_status(int status){
@@ -2028,7 +2043,11 @@ int update_host_pid() {
 }
 
 int set_host_pid(int hostpid) {
-    int i,j,found=0;
+    int i,j,found=0,cancel_state;
+    /* A compaction moves slots under this lock; without it the write can land in the slot being cleared.
+     * A cancel inside the locked section would leave the semaphore held by a live process. */
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    lock_shrreg();
     for (i=0;i<region_info.shared_region->proc_num;i++){
         if (region_info.shared_region->procs[i].pid == getpid()){
             LOG_INFO("SET PID= %d",hostpid);
@@ -2038,6 +2057,8 @@ int set_host_pid(int hostpid) {
                 region_info.shared_region->procs[i].monitorused[j]=0;
         }
     }
+    unlock_shrreg();
+    pthread_setcancelstate(cancel_state, NULL);
     if (!found) {
         LOG_ERROR("HOST PID NOT FOUND. %d",hostpid);
         return -1;

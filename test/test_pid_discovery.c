@@ -235,6 +235,108 @@ void test_find_passes_unavailable_usage_through() {
     ASSERT_EQ(used == NOT_AVAILABLE, 1);
 }
 
+#define MIB (1ULL << 20)
+
+typedef struct { const nvmlProcessInfo_t1 *plain; unsigned int n; unsigned int grower; int calls; } growth_fake_t;
+
+// The fake process `grower` gains exactly the marker; everyone else is unchanged.
+static int growth_fake_probe(void *ctx, uint64_t marker, hostpid_probe_t *p) {
+    growth_fake_t *f = ctx;
+    f->calls++;
+    p->n_before = p->n_during = f->n;
+    for (unsigned int i = 0; i < f->n; i++) {
+        p->before[i] = f->plain[i];
+        p->during[i] = f->plain[i];
+        if (f->plain[i].pid == f->grower)
+            p->during[i].usedGpuMemory += marker;
+    }
+    return 0;
+}
+
+static int growth_twin_probe(void *ctx, uint64_t marker, hostpid_probe_t *p) {
+    growth_fake_probe(ctx, marker, p);
+    p->during[0].usedGpuMemory += marker;
+    return 0;
+}
+
+void test_growth_picks_the_one_that_grew() {
+    nvmlProcessInfo_t1 before[] = { {100, 500 * MIB}, {200, 300 * MIB}, {300, 40 * MIB} };
+    nvmlProcessInfo_t1 during[] = { {100, 500 * MIB}, {200, 364 * MIB}, {300, 40 * MIB} };
+    unsigned int out[4];
+    ASSERT_EQ(pids_grown_by(before, 3, during, 3, 64 * MIB, out, 4), 1);
+    ASSERT_EQ(out[0], 200);
+}
+
+void test_growth_ignores_other_sizes_and_missing_pids() {
+    nvmlProcessInfo_t1 before[] = { {100, 500 * MIB}, {200, 300 * MIB} };
+    nvmlProcessInfo_t1 during[] = { {100, 520 * MIB}, {200, 300 * MIB}, {999, 64 * MIB} };
+    unsigned int out[4];
+    ASSERT_EQ(pids_grown_by(before, 2, during, 3, 64 * MIB, out, 4), 0);
+}
+
+void test_growth_skips_unavailable_usage() {
+    nvmlProcessInfo_t1 before[] = { {100, UINT64_MAX} };
+    nvmlProcessInfo_t1 during[] = { {100, UINT64_MAX} };
+    unsigned int out[4];
+    ASSERT_EQ(pids_grown_by(before, 1, during, 1, 64 * MIB, out, 4), 0);
+}
+
+void test_find_by_growth_returns_own_pid() {
+    nvmlProcessInfo_t1 plain[] = { {100, 500 * MIB}, {200, 300 * MIB}, {300, 40 * MIB} };
+    growth_fake_t f = { plain, 3, 200, 0 };
+    unsigned int pid = 0;
+    ASSERT_EQ(find_own_hostpid_by_growth(growth_fake_probe, &f, &pid), 0);
+    ASSERT_EQ(pid, 200);
+    ASSERT_EQ(f.calls, 2);
+}
+
+// A neighbour that happens to grow by the first marker only is dropped by the second one.
+static int growth_neighbour_probe(void *ctx, uint64_t marker, hostpid_probe_t *p) {
+    growth_fake_t *f = ctx;
+    growth_fake_probe(ctx, marker, p);
+    if (f->calls == 1)
+        p->during[0].usedGpuMemory += marker;  // pid 100 grows once, by the same amount
+    return 0;
+}
+
+void test_find_by_growth_drops_a_neighbour_that_matched_once() {
+    nvmlProcessInfo_t1 plain[] = { {100, 500 * MIB}, {200, 300 * MIB} };
+    growth_fake_t f = { plain, 2, 200, 0 };
+    unsigned int pid = 0;
+    ASSERT_EQ(find_own_hostpid_by_growth(growth_neighbour_probe, &f, &pid), 0);
+    ASSERT_EQ(pid, 200);
+}
+
+static int growth_failing_probe(void *ctx, uint64_t marker, hostpid_probe_t *p) {
+    (void)ctx; (void)marker; (void)p;
+    return 2;
+}
+
+// A failed lookup leaves nothing behind: the next call, with a probe that works, finds the pid.
+void test_find_by_growth_recovers_after_a_failed_probe() {
+    nvmlProcessInfo_t1 plain[] = { {100, 500 * MIB}, {200, 300 * MIB} };
+    growth_fake_t f = { plain, 2, 200, 0 };
+    unsigned int pid = 0;
+    ASSERT_EQ(find_own_hostpid_by_growth(growth_failing_probe, &f, &pid) != 0, 1);
+    ASSERT_EQ(find_own_hostpid_by_growth(growth_fake_probe, &f, &pid), 0);
+    ASSERT_EQ(pid, 200);
+}
+
+void test_find_by_growth_gives_up_when_nobody_grew() {
+    nvmlProcessInfo_t1 plain[] = { {100, 500 * MIB} };
+    growth_fake_t f = { plain, 1, 0, 0 };
+    unsigned int pid = 0;
+    ASSERT_EQ(find_own_hostpid_by_growth(growth_fake_probe, &f, &pid) != 0, 1);
+}
+
+void test_find_by_growth_gives_up_when_two_grow_together() {
+    nvmlProcessInfo_t1 plain[] = { {100, 500 * MIB}, {200, 300 * MIB} };
+    growth_fake_t f = { plain, 2, 200, 0 };
+    // Both pids grow by every marker: the process cannot tell which one is its own.
+    unsigned int pid = 0;
+    ASSERT_EQ(find_own_hostpid_by_growth(growth_twin_probe, &f, &pid) != 0, 1);
+}
+
 int main() {
     printf("Running getextrapid tests...\n");
     test_getextrapid_underflow();
@@ -252,6 +354,16 @@ int main() {
     test_own_pid_neighbour_exits_or_listed_twice();
 
     test_retry_seed_differs_for_same_pid_same_second();
+
+    printf("Running growth tests...\n");
+    test_growth_picks_the_one_that_grew();
+    test_growth_ignores_other_sizes_and_missing_pids();
+    test_growth_skips_unavailable_usage();
+    test_find_by_growth_returns_own_pid();
+    test_find_by_growth_drops_a_neighbour_that_matched_once();
+    test_find_by_growth_recovers_after_a_failed_probe();
+    test_find_by_growth_gives_up_when_nobody_grew();
+    test_find_by_growth_gives_up_when_two_grow_together();
 
     printf("Running find_own_hostpid tests...\n");
     test_find_needs_two_matching_probes();

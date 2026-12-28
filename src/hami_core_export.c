@@ -59,8 +59,48 @@ static int core_state_result(int state) {
     return -1;
 }
 
+/* PID of the process whose slot was registered again but whose host PID is still
+ * unknown, so a later call to the hook looks for it again. A fork child inherits
+ * the value but has another PID, so it does not look. */
+static int32_t g_restore_hostpid_pending_pid;
+/* Two lookups of one process at once would see each other's buffers as growth. */
+static pthread_mutex_t g_restore_hostpid_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* A fork child inherits the lock as a parent thread held it, and that thread does not exist there. */
+static void restore_hostpid_lock_after_fork_child(void) {
+    pthread_mutex_init(&g_restore_hostpid_lock, NULL);
+}
+static void register_restore_hostpid_atfork(void) {
+    pthread_atfork(NULL, NULL, restore_hostpid_lock_after_fork_child);
+}
+
 HAMI_EXPORT void hami_core_restore_hook(void) {
-    reattach_proc_slot();
+    static pthread_once_t atfork_once = PTHREAD_ONCE_INIT;
+    int32_t self = (int32_t)getpid();
+    int cancel_state;
+
+    pthread_once(&atfork_once, register_restore_hostpid_atfork);
+    /* A cancel between registering the slot and recording that the host PID is pending would lose the retry. */
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    if (reattach_proc_slot()) {
+        __atomic_store_n(&g_restore_hostpid_pending_pid, self, __ATOMIC_RELEASE);
+    }
+    pthread_setcancelstate(cancel_state, NULL);
+    /* Checked before locking too: a fork child can inherit the lock held by a thread that does not exist there. */
+    if (__atomic_load_n(&g_restore_hostpid_pending_pid, __ATOMIC_ACQUIRE) != self) {
+        return;
+    }
+    pthread_mutex_lock(&g_restore_hostpid_lock);
+    pthread_cleanup_push((void (*)(void *))pthread_mutex_unlock, &g_restore_hostpid_lock);
+    if (__atomic_load_n(&g_restore_hostpid_pending_pid, __ATOMIC_ACQUIRE) == self) {
+        if (set_task_pid_by_growth() == NVML_SUCCESS) {
+            __atomic_store_n(&g_restore_hostpid_pending_pid, 0, __ATOMIC_RELEASE);
+        } else {
+            LOG_WARN("Host PID of the restored process unknown, memory loaded by modules is not sampled; "
+                     "calling the hook again retries");
+        }
+    }
+    pthread_cleanup_pop(1);
 }
 
 HAMI_EXPORT int hami_core_init(void) {
