@@ -7,7 +7,8 @@
  * let this process count its usage apart from the other processes of the job.
  *
  * Each case runs in its own child because the library initializes once per
- * process.
+ * process. Slurm job IDs are 32-bit, so the IDs here, above 4294967295, never
+ * name the cache of a running job.
  */
 #include <limits.h>
 #include <stdio.h>
@@ -97,9 +98,9 @@ int main(void) {
     char job_id[32];
     int failed = 0;
 
-    snprintf(job_id, sizeof(job_id), "%d", (int)getpid());
+    snprintf(job_id, sizeof(job_id), "5000000000%d", (int)getpid());
     failed |= test_job_cache_used(job_id);
-    snprintf(job_id, sizeof(job_id), "%d1", (int)getpid());
+    snprintf(job_id, sizeof(job_id), "5000000001%d", (int)getpid());
     failed |= test_job_cache_unopenable(job_id);
     if (failed == 0) {
         printf("slurm_job_cache: all cases passed\n");
