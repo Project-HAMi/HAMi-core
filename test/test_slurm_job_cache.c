@@ -84,6 +84,10 @@ static int test_job_cache_unopenable(const char *job_id) {
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
         fprintf(stderr, "initialization used another cache instead of failing\n");
         rc = 1;
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != EXIT_FAILURE) {
+        fprintf(stderr, "initialization did not exit with EXIT_FAILURE (status 0x%x)\n",
+                (unsigned)status);
+        rc = 1;
     }
     rmdir(path);
     return rc;
