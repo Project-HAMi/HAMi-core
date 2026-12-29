@@ -74,10 +74,11 @@ FILE *hami_log_stream(void);
     } }                                       \
 
 #define CHECK_CU_RESULT(res)  {               \
-    if (res != CUDA_SUCCESS) {                \
+    CUresult status = (res);                  \
+    if (status != CUDA_SUCCESS) {             \
         LOG_WARN("Driver error at %d: %d",   \
-            __LINE__, res);                   \
-        return res;                           \
+            __LINE__, status);                \
+        return status;                        \
     } }                                       \
 
 

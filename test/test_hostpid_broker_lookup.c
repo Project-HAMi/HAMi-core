@@ -32,6 +32,7 @@ static int fake_set_host_pid_count;
 static int fake_set_host_pid_value;
 static int fake_set_host_pid_result;
 static int fake_retain_count;
+static int fake_retain_failures;
 static int fake_release_count;
 static unsigned int fake_handle_index;
 static unsigned int fake_process_call_count;
@@ -126,6 +127,10 @@ nvmlReturn_t nvmlDeviceGetComputeRunningProcesses(
 CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     (void)dev;
     fake_retain_count++;
+    if (fake_retain_failures > 0) {
+        fake_retain_failures--;
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     *pctx = (CUcontext)(uintptr_t)0x1234U;
     return CUDA_SUCCESS;
 }
@@ -158,6 +163,7 @@ static void reset_fakes(void) {
     fake_set_host_pid_value = 0;
     fake_set_host_pid_result = 0;
     fake_retain_count = 0;
+    fake_retain_failures = 0;
     fake_release_count = 0;
     fake_handle_index = 0;
     fake_mapped_cudadev = 99;
@@ -285,6 +291,17 @@ static void test_fork_reset_disables_inherited_sizing(void) {
           "a child does not size with its parent's host PID");
 }
 
+/* The device is full for the first retain only. Calling it again would hide the
+ * failure, and the probe would be used without its process lists. */
+static void test_failed_retain_ends_the_probe(void) {
+    reset_fakes();
+    fake_retain_failures = 1;
+    check(set_task_pid() != NVML_SUCCESS, "a failed retain fails the lookup");
+    check(fake_retain_count == 1, "a failed retain is not called again");
+    check(fake_release_count == 0, "a failed retain is not released");
+    check(fake_set_host_pid_count == 0, "a failed retain sets no host PID");
+}
+
 int main(void) {
     check(setenv("CUDA_VISIBLE_DEVICES", "2", 1) == 0,
           "set a nonidentity device mapping");
@@ -295,6 +312,7 @@ int main(void) {
     test_no_broker_pid_means_no_lazy_sizing();
     test_nvml_errors_keep_size_unknown();
     test_fork_reset_disables_inherited_sizing();
+    test_failed_retain_ends_the_probe();
 
     if (failures != 0) {
         fprintf(stderr, "%d host PID broker lookup checks failed\n", failures);
