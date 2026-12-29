@@ -32,6 +32,15 @@ typedef int (*hostpid_probe_fn)(void *ctx, hostpid_probe_t *p);
 int find_own_hostpid(hostpid_probe_fn probe, void *ctx, int max_attempts,
                      unsigned int *hostpid, uint64_t *used);
 
+/* A process that already holds a context never shows up as new in NVML, so it
+ * finds itself by allocating `marker` bytes and looking for the PID whose usage
+ * grew by that much. */
+unsigned int pids_grown_by(const nvmlProcessInfo_t1 *before, unsigned int n_before,
+                           const nvmlProcessInfo_t1 *during, unsigned int n_during,
+                           uint64_t marker, unsigned int *out, unsigned int max_out);
+typedef int (*growth_probe_fn)(void *ctx, uint64_t marker, hostpid_probe_t *p);
+int find_own_hostpid_by_growth(growth_probe_fn probe, void *ctx, unsigned int *hostpid);
+
 /* Mark a call into a driver's init. During it, dlsym through another
  * library's handle returns that library's real symbol. */
 void driver_init_enter(void);

@@ -47,6 +47,7 @@ typedef void* (*fp_dlsym)(void*, const char*);
 #endif
 
 nvmlReturn_t set_task_pid();
+nvmlReturn_t set_task_pid_by_growth(void);
 // UNKNOWN means the broker query failed; NOT_FOUND means no shared PID slot.
 nvmlReturn_t set_task_pid_from_broker(void);
 void size_primary_context_lazily(int cudadev);
