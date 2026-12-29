@@ -524,6 +524,7 @@ static CUresult begin_array_allocation(size_t bytes, array_allocation_t **alloca
     if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetCurrent, &new_allocation->ctx) == CUDA_SUCCESS &&
         new_allocation->ctx != NULL) {
         new_allocation->ctx_id = graph_context_id(new_allocation->ctx);
+        memory_owner_context(&new_allocation->ctx, &new_allocation->ctx_id);
     }
     *allocation = new_allocation;
     return CUDA_SUCCESS;

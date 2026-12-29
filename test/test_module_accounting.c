@@ -3749,6 +3749,44 @@ static int test_ctx_set_limit_malloc_heap(void) {
     return 0;
 }
 
+/* The driver keeps the modules and the malloc heap of a green context until the
+ * primary context is torn down, so destroying the green context keeps their
+ * charges, and the last primary release refunds them. */
+static int test_green_context_keeps_its_charges(void) {
+    CUcontext primary = NULL;
+    CUcontext green = (CUcontext)(uintptr_t)0x3a0;
+    cuuint64_t green_id = (cuuint64_t)(uintptr_t)green;
+    CUmodule module = NULL, unloaded = NULL;
+
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    REQUIRE(cuDevicePrimaryCtxRetain(&primary, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(chunk_green_context(green, green_id, TEST_DEV) == 0);
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+
+    current_ctx = green;
+    next_module_size = 64 * MIB;
+    REQUIRE(cuModuleLoadData(&module, "ptx") == CUDA_SUCCESS);
+    REQUIRE(cuModuleLoadData(&unloaded, "ptx") == CUDA_SUCCESS);
+    fake_heap_limit = 8 * MIB;
+    fake_heap_used = 0;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 72 * MIB) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 192 * MIB);
+
+    module_context_destroyed(green, green_id);
+    chunk_green_context_destroyed(green, green_id);
+    current_ctx = primary;
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 192 * MIB);
+
+    REQUIRE(cuModuleUnload(unloaded) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 128 * MIB);
+    /* The primary context has the same heap, so it can lower it. */
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 40 * MIB) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 96 * MIB);
+    REQUIRE(cuDevicePrimaryCtxRelease_v2(TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    return 0;
+}
+
 /* When the launch that backs the heap is sampled as a library kernel's first
  * use, the heap charged when it was set is not charged again, also when the
  * sample fails and is resolved later, while a first use that does not back
@@ -5245,6 +5283,8 @@ static int run_tests(void) {
                                      "ctx_set_limit_malloc_heap");
     extra_fails += run_isolated_case(test_ctx_set_limit_malloc_heap_first_launch,
                                      "ctx_set_limit_malloc_heap_first_launch");
+    extra_fails += run_isolated_case(test_green_context_keeps_its_charges,
+                                     "green_context_keeps_its_charges");
     REQUIRE(extra_fails == 0);
 
     return 0;

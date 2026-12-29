@@ -78,6 +78,17 @@ cuuint64_t graph_context_id(CUcontext ctx) {
     return ctx == current_ctx ? current_ctx_id : 0;
 }
 
+/* A live green context, and the primary context that owns its memory. */
+static CUcontext green_ctx, green_owner;
+static cuuint64_t green_owner_id;
+
+void memory_owner_context(CUcontext *ctx, cuuint64_t *id) {
+    if (*ctx != NULL && *ctx == green_ctx) {
+        *ctx = green_owner;
+        *id = green_owner_id;
+    }
+}
+
 static CUresult driver_ctx_get_current(CUcontext *ctx) {
     *ctx = current_ctx;
     return CUDA_SUCCESS;
@@ -591,6 +602,39 @@ static void test_primary_context_release_refunds_its_arrays(void) {
     EXPECT(op_depth == 0);
 }
 
+/* The driver keeps an array made in a green context until the primary context
+ * is torn down, so destroying the green context must not refund it. */
+static void test_green_context_keeps_its_arrays(void) {
+    CUDA_ARRAY_DESCRIPTOR desc = {4, 2, CU_AD_FORMAT_UNSIGNED_INT16, 2};
+    CUDA_ARRAY3D_DESCRIPTOR mip = {8, 4, 0, CU_AD_FORMAT_FLOAT, 1, 0};
+    CUcontext old_ctx = current_ctx;
+    cuuint64_t old_id = current_ctx_id;
+    CUarray array = NULL, freed = NULL;
+    CUmipmappedArray mipmapped = NULL;
+
+    reset_calls();
+    current_ctx = green_owner = (CUcontext)0x300;
+    current_ctx_id = green_owner_id = 20;
+    array_primary_context(3, green_owner);
+    current_ctx = green_ctx = (CUcontext)0x301;
+    current_ctx_id = 21;
+    EXPECT_CREATED(cuArrayCreate_v2(&array, &desc));
+    EXPECT_CREATED(cuArrayCreate_v2(&freed, &desc));
+    EXPECT_CREATED(cuMipmappedArrayCreate(&mipmapped, &mip, 1));
+
+    array_context_destroyed(green_ctx, 21);
+    green_ctx = NULL;
+    EXPECT(release_calls == 0);
+    /* The arrays stay usable, and each one is refunded once. */
+    EXPECT(cuArrayDestroy(freed) == CUDA_SUCCESS);
+    EXPECT(release_calls == 1);
+    array_primary_context_released(3, 0);
+    EXPECT(release_calls == 3);
+    EXPECT(op_depth == 0);
+    current_ctx = old_ctx;
+    current_ctx_id = old_id;
+}
+
 /* An array over 1 MiB takes whole 2 MiB pages, like other allocations. */
 static void test_arrays_take_whole_pages(void) {
     CUDA_ARRAY_DESCRIPTOR one_mib = {1024, 256, CU_AD_FORMAT_FLOAT, 1};
@@ -919,6 +963,7 @@ int main(void) {
     test_block_formats_check_channels();
     test_context_destroy_refunds_its_arrays();
     test_primary_context_release_refunds_its_arrays();
+    test_green_context_keeps_its_arrays();
     test_driver_padded_size();
     test_video_formats_take_driver_size();
     test_arrays_take_whole_pages();

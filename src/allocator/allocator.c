@@ -406,10 +406,21 @@ static CUdevice chunk_green_device(CUcontext ctx, cuuint64_t id) {
     return dev;
 }
 
+/* Replaces a live green context by its device's primary context, which owns
+ * the memory allocated in it. Other contexts own their memory themselves. */
+void memory_owner_context(CUcontext *ctx, cuuint64_t *id) {
+    CUdevice dev = chunk_green_device(*ctx, *id);
+
+    if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT) {
+        pthread_mutex_lock(&mutex);
+        *ctx = chunk_primary_ctx[dev];
+        *id = chunk_primary_ctx_id[dev];
+        pthread_mutex_unlock(&mutex);
+    }
+}
+
 /* The current context and its generation, read before taking mutex. */
 static void current_chunk_owner(CUcontext *ctx, cuuint64_t *id) {
-    CUdevice green_dev;
-
     *ctx = NULL;
     *id = 0;
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetCurrent) == NULL ||
@@ -419,13 +430,7 @@ static void current_chunk_owner(CUcontext *ctx, cuuint64_t *id) {
         return;
     }
     *id = graph_context_id(*ctx);
-    green_dev = chunk_green_device(*ctx, *id);
-    if (green_dev >= 0 && green_dev < CUDA_DEVICE_MAX_COUNT) {
-        pthread_mutex_lock(&mutex);
-        *ctx = chunk_primary_ctx[green_dev];
-        *id = chunk_primary_ctx_id[green_dev];
-        pthread_mutex_unlock(&mutex);
-    }
+    memory_owner_context(ctx, id);
 }
 
 /* Records a new green context. Returns -1 if it cannot be recorded. */
@@ -3626,6 +3631,7 @@ static CUresult module_record(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
     entry->handle = handle;
     entry->ctx = ctx;
     entry->ctx_id = ctx_id;
+    memory_owner_context(&entry->ctx, &entry->ctx_id);
     entry->dev = dev;
     entry->size = size;
 
@@ -3696,6 +3702,7 @@ static CUresult split_library_charge(CUmodule handle, CUcontext ctx, cuuint64_t 
     own->handle = handle;
     own->ctx = ctx;
     own->ctx_id = ctx_id;
+    memory_owner_context(&own->ctx, &own->ctx_id);
     own->dev = dev;
     own->size = size;
 
@@ -3783,6 +3790,7 @@ static module_alloc_entry_t *find_limit_entry_locked(CUcontext ctx, cuuint64_t c
 
 size_t module_heap_unbacked(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
     size_t heap = 0;
+    memory_owner_context(&ctx, &ctx_id);
     no_cancel_enter();
     lock_module_list();
     module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
@@ -3795,6 +3803,7 @@ size_t module_heap_unbacked(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
 }
 
 void module_heap_unbacked_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev, size_t heap) {
+    memory_owner_context(&ctx, &ctx_id);
     no_cancel_enter();
     lock_module_list();
     module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
@@ -3808,6 +3817,7 @@ void module_heap_unbacked_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev, si
 int module_heap_charged_limit(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
                               size_t *limit) {
     int unread = 0;
+    memory_owner_context(&ctx, &ctx_id);
     no_cancel_enter();
     lock_module_list();
     module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
@@ -3822,6 +3832,7 @@ int module_heap_charged_limit(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
 
 void module_heap_charged_limit_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
                                    int unread, size_t limit) {
+    memory_owner_context(&ctx, &ctx_id);
     no_cancel_enter();
     lock_module_list();
     module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
@@ -3841,6 +3852,7 @@ static CUresult adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id, CUdevice 
     if (ctx == NULL || delta == 0) {
         return CUDA_SUCCESS;
     }
+    memory_owner_context(&ctx, &ctx_id);
     no_cancel_enter();
     if (delta > 0) {
         /* cuCtxSetLimit creates the context's entry before the driver call
@@ -4184,6 +4196,7 @@ static void free_records(module_alloc_entry_t *list) {
  * context it was lazily placed in. */
 
 int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
+    memory_owner_context(&ctx, &ctx_id);
     if (ctx == NULL || dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
         return 0;
     }
