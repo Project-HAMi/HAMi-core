@@ -846,7 +846,12 @@ if (TARGET vgpu)
     add_dependencies(test_resolver_reentry reentry_driver reentry_private reentry_plugin)
     add_test(NAME resolver_reentry COMMAND test_resolver_reentry)
     add_test(NAME resolver_lock_order COMMAND test_resolver_reentry $<TARGET_FILE:reentry_plugin>)
-    set_tests_properties(resolver_reentry resolver_lock_order PROPERTIES TIMEOUT 5
+    # A failed libcuda load must not hide the one another thread completes.
+    add_test(NAME resolver_failed_load COMMAND test_resolver_reentry failed)
+    add_test(NAME resolver_late_load COMMAND test_resolver_reentry late)
+    add_test(NAME resolver_missing_driver COMMAND test_resolver_reentry missing)
+    set_tests_properties(resolver_reentry resolver_lock_order resolver_failed_load
+        resolver_late_load resolver_missing_driver PROPERTIES TIMEOUT 5
         ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:reentry_driver>")
     add_test(NAME legacy_context_api COMMAND test_legacy_context_api)
     set_tests_properties(legacy_context_api PROPERTIES

@@ -22,6 +22,7 @@ extern void init_utilization_watcher(void);
 extern int set_host_pid(int hostpid);
 extern void allocator_init(void);
 static void preInit(void);
+static int is_cuda_hook(const char *symbol);
 void childReinitPostInit();
 
 static __thread int in_preinit;
@@ -96,12 +97,24 @@ fp_dlsym libvgpu_get_real_dlsym(void) {
 /* Never hold the publication once while entering the dynamic loader. A
  * plugin constructor may already hold the loader lock when another caller
  * starts loading CUDA. Each contender resolves privately, then exactly one
- * publishes its complete table. RTLD_NODELETE keeps the addresses valid. */
+ * publishes its complete table. RTLD_NODELETE keeps the addresses valid.
+ * A contender without cuInit found no driver and never publishes. Once no
+ * other one is loading, the process is settled as having no driver, so that
+ * later lookups do not load again. A contender that was not counted yet can
+ * still publish after that, so settling must not use up the publication. */
 static __thread void **pending_dispatch;
 static int dispatch_ready;
 
+/* cuInit goes last: cuda_driver_loaded() then means the table is complete. */
+static void publish_dispatch(void) {
+    for (int i = CUDA_ENTRY_END - 1; i >= 0; --i)
+        __atomic_store_n(&cuda_library_entry[i].fn_ptr, pending_dispatch[i], __ATOMIC_RELEASE);
+}
+
 static int ensure_dispatch(void) {
     static pthread_once_t logging = PTHREAD_ONCE_INIT;
+    static pthread_once_t published = PTHREAD_ONCE_INIT;
+    static int loading;
     if (in_preinit) return 0;
     if (__atomic_load_n(&dispatch_ready, __ATOMIC_ACQUIRE)) return 1;
 
@@ -109,13 +122,19 @@ static int ensure_dispatch(void) {
     pthread_once(&logging, log_utils_init);
     initialize_dlsym();
     void *entries[CUDA_ENTRY_END] = {0};
+    __atomic_add_fetch(&loading, 1, __ATOMIC_ACQ_REL);
     resolve_cuda_libraries(entries);
-    pending_dispatch = entries;
     pthread_once(&pre_cuinit_flag, preInit);
-    pending_dispatch = NULL;
-    __atomic_store_n(&dispatch_ready, 1, __ATOMIC_RELEASE);
+    if (entries[CUDA_OVERRIDE_ENUM(cuInit)] != NULL) {
+        pending_dispatch = entries;
+        pthread_once(&published, publish_dispatch);
+        pending_dispatch = NULL;
+        __atomic_store_n(&dispatch_ready, 1, __ATOMIC_RELEASE);
+    } else if (__atomic_sub_fetch(&loading, 1, __ATOMIC_ACQ_REL) == 0) {
+        __atomic_store_n(&dispatch_ready, 1, __ATOMIC_RELEASE);
+    }
     in_preinit = 0;
-    return 1;
+    return __atomic_load_n(&dispatch_ready, __ATOMIC_ACQUIRE);
 }
 
 /* During its constructor libcuda has not yet returned from dlopen, so its
@@ -153,7 +172,8 @@ void* libvgpu_dlsym_dispatch(void* handle, const char* symbol) {
         /* Keep the CUDA 12.8+ export-table exception. Never inspect an
          * unfinished table or let a cached public pointer bypass HAMi. */
         if (strcmp(symbol, "cuGetExportTable") != 0 && !ensure_dispatch()) {
-            if (!resolver && !init) return NULL;
+            if (!resolver && !init)
+                return is_cuda_hook(symbol) ? NULL : real_dlsym(handle, symbol);
             if (handle != RTLD_DEFAULT) {
                 void *native = real_dlsym(handle, symbol);
                 if (!native) return NULL;
@@ -557,6 +577,10 @@ static const struct cuda_hook *lookup_cuda_hook(const char *symbol) {
     static pthread_once_t initialized = PTHREAD_ONCE_INIT;
     pthread_once(&initialized, build_cuda_hook_index);
     return cuda_hook_slot(symbol);
+}
+
+static int is_cuda_hook(const char *symbol) {
+    return lookup_cuda_hook(symbol)->name != NULL;
 }
 
 /* Match table names; used by cuGetProcAddress, which resolves versions first. */
@@ -1080,8 +1104,6 @@ static void preInit(void) {
     pthread_atfork(hostpid_broker_admission_fork_prepare,
                    hostpid_broker_admission_fork_parent,
                    childReinitPostInit);
-    for (int i = 0; i < CUDA_ENTRY_END; ++i)
-        cuda_library_entry[i].fn_ptr = pending_dispatch[i];
 }
 
 int driver_admission_enabled(void) {
@@ -1253,7 +1275,7 @@ void childReinitPostInit() {
 
 int cuda_driver_loaded(void) {
     if (!ensure_dispatch()) return 0;
-    return CUDA_FIND_ENTRY(cuda_library_entry, cuInit) != NULL;
+    return __atomic_load_n(&cuda_library_entry[CUDA_OVERRIDE_ENUM(cuInit)].fn_ptr, __ATOMIC_ACQUIRE) != NULL;
 }
 
 void ensure_post_init() {
@@ -1271,7 +1293,7 @@ void ensure_hostpid() {
 
 CUresult cuInit(unsigned int Flags){
     LOG_INFO("Into cuInit");
-    if (!ensure_dispatch()) return CUDA_ERROR_NOT_INITIALIZED;
+    if (!cuda_driver_loaded()) return CUDA_ERROR_NOT_INITIALIZED;
     ENSURE_INITIALIZED();
     int lease_fd = -1;
     if (!__atomic_load_n(&cuinit_succeeded, __ATOMIC_ACQUIRE)) {
