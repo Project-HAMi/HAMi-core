@@ -97,13 +97,17 @@ void graph_synchronized(CUcontext ctx, CUstream stream, int whole_context,
                         uint64_t submitted) {
     (void)ctx; (void)stream; (void)whole_context; (void)submitted;
 }
+/* While set, the shared region refuses to add or remove usage. */
+static int add_fails, rm_fails;
 int add_gpu_device_memory_usage(int32_t pid, int dev, size_t usage, int type) {
     (void)pid; (void)dev; (void)type;
+    if (add_fails) return -1;
     charged += (long)usage;
     return 0;
 }
 int rm_gpu_device_memory_usage(int32_t pid, int dev, size_t usage, int type) {
     (void)pid; (void)dev; (void)type;
+    if (rm_fails) return -1;
     charged -= (long)usage;
     return 0;
 }
@@ -375,6 +379,46 @@ int main(void) {
     EXPECT(charged == 0);      /* a release after the reset refunds nothing twice */
     EXPECT(cuDevicePrimaryCtxReset_v2(0) == CUDA_SUCCESS);
     EXPECT(charged == 0);      /* resetting an inactive context refunds nothing */
+
+    /* A reset whose refund fails keeps the charge, so the next retain does
+     * not charge the context a second time. */
+    retain();
+    rm_fails = 1;
+    EXPECT(cuDevicePrimaryCtxReset_v2(0) == CUDA_SUCCESS);
+    rm_fails = 0;
+    EXPECT(charged == 4096);
+    retain();
+    EXPECT(charged == 4096);
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(references == 0);
+    EXPECT(charged == 0);
+
+    /* A retain after a reset that cannot charge leaves nothing for the final
+     * release to refund. */
+    retain();
+    EXPECT(cuDevicePrimaryCtxReset_v2(0) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+    add_fails = 1;
+    retain();
+    add_fails = 0;
+    EXPECT(charged == 0);
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(references == 0);
+    EXPECT(charged == 0);      /* no refund of a charge that never went in */
+
+    /* A final release whose refund fails keeps the context marked charged,
+     * so a later release cannot refund it twice. */
+    retain();
+    rm_fails = 1;
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    rm_fails = 0;
+    EXPECT(charged == 4096);
+    retain();
+    EXPECT(charged == 4096);   /* still marked charged: not charged again */
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
 
 #if CUDA_VERSION >= 12040
     test_green_contexts();

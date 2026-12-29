@@ -384,10 +384,10 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     }
     /* Only a retain that succeeded holds a context to charge. */
     if (res == CUDA_SUCCESS && dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT) {
-        if (ctx_activate[dev] == 0) {
-            add_gpu_device_memory_usage(getpid(),dev,context_size,0); 
-        }
-        if (context_size>0) {
+        // Marked charged only once the charge is in: a retain that could
+        // not charge leaves it to the next one, and no release refunds it.
+        if (ctx_activate[dev] == 0 && context_size > 0 &&
+            change_usage(1, dev, context_size)) {
             ctx_activate[dev] = 1;
         }
     }
@@ -446,8 +446,8 @@ CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
         // leaves another reference does not uncount it.
         if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuDevicePrimaryCtxGetState, dev,
                                &flags, &active) == CUDA_SUCCESS && !active) {
-            if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT && ctx_activate[dev] == 1) {
-                rm_gpu_device_memory_usage(getpid(), dev, context_size, 0);
+            if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT && ctx_activate[dev] == 1 &&
+                change_usage(0, dev, context_size)) {
                 ctx_activate[dev] = 0;
             }
             graph_primary_context_released(dev, 0);
@@ -500,9 +500,10 @@ static CUresult reset_primary_context(CUdevice dev, primary_reset_fn legacy) {
     // stays as it is and releases after the reset count down as before.
     if (res == CUDA_SUCCESS) {
         // The reset destroys the context itself, which then holds no memory
-        // until a retain brings it back; that retain charges it again.
-        if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT && ctx_activate[dev] == 1) {
-            rm_gpu_device_memory_usage(getpid(), dev, context_size, 0);
+        // until a retain brings it back; that retain charges it again. A
+        // refund that fails keeps the charge, so the retain adds nothing.
+        if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT && ctx_activate[dev] == 1 &&
+            change_usage(0, dev, context_size)) {
             ctx_activate[dev] = 0;
         }
         graph_primary_context_released(dev, 1);
