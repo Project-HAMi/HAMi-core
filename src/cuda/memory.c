@@ -73,8 +73,8 @@ static CUresult checked_array_multiply(size_t *value, size_t multiplier) {
 /*
  * Sizes an array the way the driver lays it out. Leaves *bytes at 0 for a
  * descriptor that cannot be sized here (planar or packed video formats,
- * channel counts the driver rejects, or no width or descriptor), so the wrapper forwards
- * it to the driver without a charge, as before array accounting.
+ * channel counts the driver rejects, or no width or descriptor), which leaves
+ * the size to driver_array_bytes.
  */
 static CUresult array_alloc_bytes(CUarray_format format, unsigned int channels,
                                   size_t width, size_t height, size_t depth,
@@ -405,6 +405,9 @@ static size_t small_mipmap_tile_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc,
  * the driver's size. *bytes stays as computed when the twin cannot be made,
  * for example on a driver or device without deferred mapping.
  *
+ * It is the only size for a format array_alloc_bytes does not know, such as
+ * NV12, and leaves *bytes at 0 for a descriptor the driver rejects.
+ *
  * The size is given in whole alignment units (64 KiB), and an array larger
  * than one unit takes about that. An array the driver sizes at one unit is
  * packed with others into far less, so it is charged small_array_tile_bytes
@@ -419,7 +422,9 @@ static void driver_array_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc, int mipmappe
     CUdevice device;
     CUresult res;
 
-    if (desc == NULL || (desc->Flags & CUDA_ARRAY3D_DEFERRED_MAPPING) != 0) {
+    /* Neither kind gets memory of its own when it is created. */
+    if (desc == NULL ||
+        (desc->Flags & (CUDA_ARRAY3D_DEFERRED_MAPPING | CUDA_ARRAY3D_SPARSE)) != 0) {
         return;
     }
     if (mipmapped ? CUDA_FIND_ENTRY(cuda_library_entry, cuMipmappedArrayGetMemoryRequirements) == NULL
@@ -660,11 +665,13 @@ CUresult cuArray3DCreate_v2(CUarray *arr, const CUDA_ARRAY3D_DESCRIPTOR *desc) {
     if (res != CUDA_SUCCESS) {
         return res;
     }
+    ENSURE_RUNNING();
+    if (arr != NULL) {
+        driver_array_bytes(desc, 0, 0, &bytes);
+    }
     if (bytes == 0 || arr == NULL) {
         return CUDA_OVERRIDE_CALL(cuda_library_entry, cuArray3DCreate_v2, arr, desc);
     }
-    ENSURE_RUNNING();
-    driver_array_bytes(desc, 0, 0, &bytes);
     res = begin_array_allocation(bytes, &allocation);
     if (res != CUDA_SUCCESS) {
         return res;
@@ -685,12 +692,14 @@ CUresult cuArrayCreate_v2(CUarray *arr, const CUDA_ARRAY_DESCRIPTOR *desc) {
     if (res != CUDA_SUCCESS) {
         return res;
     }
+    ENSURE_RUNNING();
+    if (arr != NULL && desc != NULL) {
+        desc3d = array_3d_descriptor(desc);
+        driver_array_bytes(&desc3d, 0, 0, &bytes);
+    }
     if (bytes == 0 || arr == NULL) {
         return CUDA_OVERRIDE_CALL(cuda_library_entry, cuArrayCreate_v2, arr, desc);
     }
-    ENSURE_RUNNING();
-    desc3d = array_3d_descriptor(desc);
-    driver_array_bytes(&desc3d, 0, 0, &bytes);
     res = begin_array_allocation(bytes, &allocation);
     if (res != CUDA_SUCCESS) {
         return res;
@@ -1156,6 +1165,10 @@ CUresult cuMipmappedArrayCreate(CUmipmappedArray* pHandle,
     if (res != CUDA_SUCCESS) {
         return res;
     }
+    ENSURE_RUNNING();
+    if (pHandle != NULL) {
+        driver_array_bytes(pMipmappedArrayDesc, 1, numMipmapLevels, &bytes);
+    }
     if (bytes == 0 || pHandle == NULL) {
         /* Cannot be sized here: keep the old after-the-fact check. */
         res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMipmappedArrayCreate, pHandle,
@@ -1166,8 +1179,6 @@ CUresult cuMipmappedArrayCreate(CUmipmappedArray* pHandle,
         }
         return res;
     }
-    ENSURE_RUNNING();
-    driver_array_bytes(pMipmappedArrayDesc, 1, numMipmapLevels, &bytes);
     res = begin_array_allocation(bytes, &allocation);
     if (res != CUDA_SUCCESS) {
         return res;

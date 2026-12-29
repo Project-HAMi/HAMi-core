@@ -918,6 +918,14 @@ set_tests_properties(vmm_locality_domain PROPERTIES
 
 add_test(NAME array_memory_accounting COMMAND test_array_memory_accounting)
 set_tests_properties(array_memory_accounting PROPERTIES TIMEOUT 10)
+if (TARGET vgpu)
+    # Needs a GPU: skips (77) when cuInit or a video format fails.
+    add_test(NAME video_array_limit COMMAND test_video_array_limit)
+    set_tests_properties(video_array_limit PROPERTIES
+        ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>;CUDA_DEVICE_MEMORY_LIMIT=1g;CUDA_DEVICE_MEMORY_SHARED_CACHE=${CMAKE_CURRENT_BINARY_DIR}/video_array_limit.cache"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 60)
+endif()
 
 # The SM limiter refill step must be the same fraction of the bucket on every
 # device (issue #348).
