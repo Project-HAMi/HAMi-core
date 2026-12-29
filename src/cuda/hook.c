@@ -212,6 +212,8 @@ cuda_entry_t cuda_library_entry[] = {
     {.name = "cuMemRelease"},
     {.name = "cuMemMap"},
     {.name = "cuStreamBeginCapture_v2"},
+    {.name = "cuStreamBeginCaptureToGraph"},
+    {.name = "cuStreamBeginCaptureToGraph_ptsz"},
     {.name = "cuStreamEndCapture"},
     {.name = "cuStreamEndCapture_ptsz"},
     {.name = "cuMemUnmap"},
@@ -515,6 +517,8 @@ static void *find_symbols_with_flags(const char *symbol, int cudaVersion, cuuint
             return __dlsym_hook_section(NULL, "cuStreamBeginCapture_v2_ptsz");
         if (strcmp(symbol, "cuStreamEndCapture") == 0)
             return __dlsym_hook_section(NULL, "cuStreamEndCapture_ptsz");
+        if (strcmp(symbol, "cuStreamBeginCaptureToGraph") == 0)
+            return __dlsym_hook_section(NULL, "cuStreamBeginCaptureToGraph_ptsz");
     }
     return find_symbols_in_table_by_cudaversion(symbol, cudaVersion);
 }
@@ -710,6 +714,8 @@ static int resolve_graph_proc(const char *symbol, void **pfn, int version, cuuin
         strcmp(symbol, "cuStreamBeginCapture_ptsz") != 0 &&
         strcmp(symbol, "cuStreamBeginCapture_v2") != 0 &&
         strcmp(symbol, "cuStreamBeginCapture_v2_ptsz") != 0 &&
+        strcmp(symbol, "cuStreamBeginCaptureToGraph") != 0 &&
+        strcmp(symbol, "cuStreamBeginCaptureToGraph_ptsz") != 0 &&
         strcmp(symbol, "cuStreamEndCapture_ptsz") != 0 &&
         strcmp(symbol, "cuDevicePrimaryCtxReset") != 0 &&
         strcmp(symbol, "cuDevicePrimaryCtxReset_v2") != 0 &&
