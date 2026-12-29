@@ -338,7 +338,7 @@ static void test_unsized_descriptors_are_forwarded(void) {
                                         CUDA_ARRAY3D_DEFERRED_MAPPING};
     CUarray array = NULL;
 
-    /* Formats and flags with no size here keep the driver-only path. */
+    /* Without a driver size, formats and flags with no size here stay uncharged. */
     reset_calls();
     EXPECT_CREATED(cuArrayCreate_v2(&array, &nv12));
     EXPECT_CREATED(cuArray3DCreate_v2(&array, &sparse));
@@ -815,6 +815,86 @@ static void test_driver_padded_size(void) {
     EXPECT(op_depth == 0);
 }
 
+/*
+ * A video format is charged the size the driver reports for a deferred twin,
+ * with the same refund and refusal as any other array.
+ */
+static void test_video_formats_take_driver_size(void) {
+    const size_t frame = 24 << 20;  /* 4096 x 4096 NV12 on an RTX 3060 */
+    CUDA_ARRAY_DESCRIPTOR nv12 = {4096, 4096, CU_AD_FORMAT_NV12, 3};
+    CUDA_ARRAY3D_DESCRIPTOR nv12_3d = {4096, 4096, 0, CU_AD_FORMAT_NV12, 3,
+                                       CUDA_ARRAY3D_SURFACE_LDST};
+    CUDA_ARRAY3D_DESCRIPTOR sparse = {4096, 4096, 0, CU_AD_FORMAT_NV12, 3,
+                                      CUDA_ARRAY3D_SPARSE};
+    CUDA_ARRAY3D_DESCRIPTOR deferred = {4096, 4096, 0, CU_AD_FORMAT_NV12, 3,
+                                        CUDA_ARRAY3D_DEFERRED_MAPPING};
+    CUarray array = NULL;
+    CUmipmappedArray mipmap = NULL;
+
+    set_requirement_hooks(1);
+
+    reset_calls();
+    requirement_size = frame;
+    EXPECT_CREATED(cuArray3DCreate_v2(&array, &nv12_3d));
+    EXPECT(deferred_creates == 1);
+    expect_accounting(frame, 1, 0);
+    EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+    expect_accounting(frame, 1, 1);
+
+    reset_calls();
+    requirement_size = frame;
+    EXPECT_CREATED(cuArrayCreate_v2(&array, &nv12));
+    EXPECT(create_calls == 1);
+    expect_accounting(frame, 1, 0);
+    EXPECT(cuArrayDestroy(array) == CUDA_SUCCESS);
+    expect_accounting(frame, 1, 1);
+
+    reset_calls();
+    requirement_size = frame;
+    EXPECT_CREATED(cuMipmappedArrayCreate(&mipmap, &nv12_3d, 2));
+    expect_accounting(frame, 1, 0);
+    EXPECT(cuMipmappedArrayDestroy(mipmap) == CUDA_SUCCESS);
+    expect_accounting(frame, 1, 1);
+
+    /* Over the limit: refused before the driver allocates the real array. */
+    reset_calls();
+    requirement_size = frame;
+    reserve_result = CUDA_ERROR_OUT_OF_MEMORY;
+    EXPECT(cuArrayCreate_v2(&array, &nv12) == CUDA_ERROR_OUT_OF_MEMORY);
+    EXPECT(create_calls == 0);
+    EXPECT(op_depth == 0);
+
+    /* The driver reports its own error for a descriptor it rejects. */
+    reset_calls();
+    requirement_size = frame;
+    deferred_create_result = CUDA_ERROR_INVALID_VALUE;
+    create_result = CUDA_ERROR_INVALID_VALUE;
+    EXPECT(cuArrayCreate_v2(&array, &nv12) == CUDA_ERROR_INVALID_VALUE);
+    EXPECT(create_calls == 1);
+    expect_accounting(0, 0, 0);
+
+    /* Neither kind has memory of its own yet, so neither is charged. */
+    reset_calls();
+    requirement_size = frame;
+    EXPECT_CREATED(cuArray3DCreate_v2(&array, &sparse));
+    EXPECT_CREATED(cuArray3DCreate_v2(&array, &deferred));
+    EXPECT(create_3d_calls == 2);
+    EXPECT(requirement_calls == 0);
+    expect_accounting(0, 0, 0);
+
+    /* NULL arguments still reach the driver. */
+    reset_calls();
+    create_result = CUDA_ERROR_INVALID_VALUE;
+    EXPECT(cuArrayCreate_v2(&array, NULL) == CUDA_ERROR_INVALID_VALUE);
+    EXPECT(cuArrayCreate_v2(NULL, &nv12) == CUDA_ERROR_INVALID_VALUE);
+    EXPECT(create_calls == 2);
+    EXPECT(requirement_calls == 0);
+    expect_accounting(0, 0, 0);
+
+    set_requirement_hooks(0);
+    EXPECT(op_depth == 0);
+}
+
 int main(void) {
     log_utils_init();
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuArrayCreate_v2)].fn_ptr = driver_array_create;
@@ -840,6 +920,7 @@ int main(void) {
     test_context_destroy_refunds_its_arrays();
     test_primary_context_release_refunds_its_arrays();
     test_driver_padded_size();
+    test_video_formats_take_driver_size();
     test_arrays_take_whole_pages();
 
     printf("CUDA array accounting: %d failures\n", failures);
