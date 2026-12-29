@@ -61,6 +61,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
     elseif (TEST_TARGET_NAME STREQUAL "test_postinit_owner_death"
             OR TEST_TARGET_NAME STREQUAL "test_fork_child_exit_cleanup"
             OR TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
+            OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
             OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
             OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
             OR TEST_TARGET_NAME STREQUAL "test_device_id_guard"
@@ -68,6 +69,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_shrreg_debug"
             OR TEST_TARGET_NAME STREQUAL "test_limit_env_parsing"
             OR TEST_TARGET_NAME STREQUAL "test_override_env"
+            OR TEST_TARGET_NAME STREQUAL "test_slurm_job_cache"
             OR TEST_TARGET_NAME STREQUAL "test_pid_discovery"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_lookup"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_init"
@@ -140,10 +142,12 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
                 ENV_OVERRIDE_FILE=\"${CMAKE_CURRENT_BINARY_DIR}/override_env.test\")
         elseif (TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
+                OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
                 OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
                 OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
                 OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
                 OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry"
+                OR TEST_TARGET_NAME STREQUAL "test_slurm_job_cache"
                 OR TEST_TARGET_NAME STREQUAL "test_core_nocuda")
             # A file nothing creates, so no override can move the cache path
             # this test inspects.
@@ -204,6 +208,10 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 OR TEST_TARGET_NAME STREQUAL "test_async_pool_limits")
             target_sources(${TEST_TARGET_NAME} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/allocator/allocator.c)
+            if (TEST_TARGET_NAME STREQUAL "test_async_pool_limits")
+                target_sources(${TEST_TARGET_NAME} PRIVATE
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuda/device.c)
+            endif()
         endif()
         target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
             _GNU_SOURCE HOOK_MEMINFO_ENABLE)
@@ -470,6 +478,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_postinit_owner_death"
             OR TEST_TARGET_NAME STREQUAL "test_fork_child_exit_cleanup"
             OR TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
+            OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
             OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
             OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_fallback_lock"
@@ -478,6 +487,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_shrreg_debug"
             OR TEST_TARGET_NAME STREQUAL "test_limit_env_parsing"
             OR TEST_TARGET_NAME STREQUAL "test_override_env"
+            OR TEST_TARGET_NAME STREQUAL "test_slurm_job_cache"
             OR TEST_TARGET_NAME STREQUAL "test_pid_discovery"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_lookup"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_init"
@@ -533,6 +543,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_library_loader_null")
         target_link_libraries(${TEST_TARGET_NAME} -lpthread -ldl)
     elseif (TEST_TARGET_NAME STREQUAL "bench_cuda_symbol_lookup"
+            OR TEST_TARGET_NAME STREQUAL "test_legacy_context_api"
             OR TEST_TARGET_NAME STREQUAL "test_wsl_loader_init")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -ldl -lcuda)
     elseif (TEST_TARGET_NAME STREQUAL "test_lazy_hostpid")
@@ -614,6 +625,12 @@ add_test(NAME override_env
     COMMAND test_override_env)
 set_tests_properties(override_env PROPERTIES TIMEOUT 20)
 
+# A Slurm job whose cache cannot be opened must fail, not count its usage in
+# another file (issue #636).
+add_test(NAME slurm_job_cache
+    COMMAND test_slurm_job_cache)
+set_tests_properties(slurm_job_cache PROPERTIES TIMEOUT 20)
+
 # Opening a directory for append fails even as root. Invalid overrides must
 # still fall back to the global SM limit in FILEDEBUG builds.
 add_executable(test_override_env_filedebug
@@ -643,6 +660,11 @@ set_tests_properties(fork_child_exit_cleanup PROPERTIES TIMEOUT 20)
 add_test(NAME fork_reinit_leak
     COMMAND test_fork_reinit_leak)
 set_tests_properties(fork_reinit_leak PROPERTIES TIMEOUT 20)
+
+# The cache must be writable by every user without changing the app's umask.
+add_test(NAME umask_unchanged
+    COMMAND test_umask_unchanged)
+set_tests_properties(umask_unchanged PROPERTIES TIMEOUT 20)
 
 # A process that exited must stop counting in NVML and cuMemGetInfo before a
 # new process registers (issue #432).
@@ -718,6 +740,8 @@ set_tests_properties(hostpid_broker_mapping_cold hostpid_broker_mapping_warm
 add_test(NAME nvml_map_restore_retry COMMAND test_nvml_map_restore_retry retry)
 add_test(NAME nvml_map_restore_populated
     COMMAND test_nvml_map_restore_retry populated)
+# An NVML-only process must honor LIBCUDA_LOG_LEVEL (issue #473).
+add_test(NAME nvml_log_level COMMAND test_nvml_map_restore_retry log_level)
 add_test(NAME nvml_uuid_table_recover COMMAND test_nvml_map_restore_retry recover)
 add_test(NAME nvml_uuid_table_gpu0_fails
     COMMAND test_nvml_map_restore_retry gpu0_fails)
@@ -751,6 +775,7 @@ add_test(NAME nvml_uuid_table_miss_while_init_fails
 add_test(NAME nvml_uuid_table_verified_slot_overwritten
     COMMAND test_nvml_map_restore_retry verified_slot_overwritten)
 set_tests_properties(nvml_map_restore_retry nvml_map_restore_populated
+    nvml_log_level
     nvml_uuid_table_recover nvml_uuid_table_gpu0_fails nvml_uuid_table_count_fails
     nvml_map_no_identity_window nvml_uuid_table_legacy_slots
     nvml_uuid_table_legacy_slots_gpu1_fails nvml_map_uuid_selectors
@@ -823,6 +848,11 @@ if (TARGET vgpu)
     add_test(NAME resolver_lock_order COMMAND test_resolver_reentry $<TARGET_FILE:reentry_plugin>)
     set_tests_properties(resolver_reentry resolver_lock_order PROPERTIES TIMEOUT 5
         ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:reentry_driver>")
+    add_test(NAME legacy_context_api COMMAND test_legacy_context_api)
+    set_tests_properties(legacy_context_api PROPERTIES
+        ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>"
+        TIMEOUT 60 SKIP_RETURN_CODE 77)
+    add_dependencies(test_legacy_context_api vgpu)
     add_test(NAME vgpu_needed
         COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vgpu_needed.sh $<TARGET_FILE:vgpu>)
     set_tests_properties(vgpu_needed PROPERTIES TIMEOUT 10)
@@ -834,7 +864,8 @@ if (TARGET vgpu)
         TIMEOUT 10)
     # GPU-free: cuInit through a WSL2-style loader must not re-enter itself.
     add_test(NAME wsl_loader_init COMMAND test_wsl_loader_init)
-    set_tests_properties(wsl_loader_init PROPERTIES
+    add_test(NAME wsl_loader_version_first COMMAND test_wsl_loader_init version)
+    set_tests_properties(wsl_loader_init wsl_loader_version_first PROPERTIES
         ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:wsl_loader_fixture>;WSL_FIXTURE_DRIVER=$<TARGET_FILE:wsl_driver_fixture>"
         TIMEOUT 10)
     add_dependencies(test_wsl_loader_init vgpu wsl_loader_fixture wsl_driver_fixture)
@@ -934,8 +965,9 @@ set_tests_properties(cuda_ptsz_wrappers PROPERTIES TIMEOUT 10)
 
 add_test(NAME cuda_null_args COMMAND test_cuda_null_args)
 set_tests_properties(cuda_null_args PROPERTIES TIMEOUT 10
-    FAIL_REGULAR_EXPRESSION "cuMemAddressReserve:1000 12345678")
+    FAIL_REGULAR_EXPRESSION "cuMemAddressReserve:1000 12345678|cuMemPoolGetAttribute .*9876543210")
 
+target_link_options(test_mem_create_device PRIVATE "-Wl,--wrap=epoll_create1")
 add_test(NAME mem_create_device COMMAND test_mem_create_device)
 set_tests_properties(mem_create_device PROPERTIES TIMEOUT 10)
 

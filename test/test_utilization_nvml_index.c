@@ -28,6 +28,7 @@ typedef unsigned long long nvml_ull;  // NOLINT(runtime/int)
 static unsigned int fake_device_count;
 static nvmlReturn_t fake_count_v2_result = NVML_SUCCESS;
 static unsigned int fake_sm_util[MAX_FAKE_DEVICES];
+static nvmlReturn_t handle_result[MAX_FAKE_DEVICES];
 static nvmlReturn_t sample_result[MAX_FAKE_DEVICES];
 static nvml_ull fake_used_mem[MAX_FAKE_DEVICES];
 static unsigned int handle_requests[MAX_FAKE_DEVICES + 1];
@@ -59,6 +60,7 @@ nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int index,
         return NVML_ERROR_INVALID_ARGUMENT;
     }
     handle_requests[index]++;
+    if (handle_result[index] != NVML_SUCCESS) return handle_result[index];
     *device = (nvmlDevice_t)(uintptr_t)(HANDLE_BASE + index);
     return NVML_SUCCESS;
 }
@@ -203,8 +205,8 @@ static void run_case(const char *name, unsigned int device_count,
         snprintf(what, sizeof(what), "CUDA %u: userutil comes from NVML device %u", cuda, nvml);
         check(userutil[cuda] == want_util, what);
 
-        snprintf(what, sizeof(what), "CUDA %u: per-process sm_util comes from NVML device %u", cuda, nvml);
-        check(test_slot.device_util[cuda].sm_util == fake_sm_util[nvml], what);
+        snprintf(what, sizeof(what), "NVML %u: per-process sm_util is stored at its NVML index", nvml);
+        check(test_slot.device_util[nvml].sm_util == fake_sm_util[nvml], what);
 
         snprintf(what, sizeof(what), "CUDA %u: monitorused comes from NVML device %u", cuda, nvml);
         check(test_slot.monitorused[cuda] == fake_used_mem[nvml], what);
@@ -239,6 +241,11 @@ int main(void) {
     fake_sm_util[1] = 0;
     get_used_gpu_utilization(util, &sysprocnum);
     check(util[0] == 0, "a successful idle sample clears the error");
+
+    handle_result[0] = NVML_ERROR_UNKNOWN;
+    fake_sm_util[1] = 30;
+    get_used_gpu_utilization(util, &sysprocnum);
+    check(util[1] == -1 && util[0] == 30, "a missing handle affects only its device");
 
     /* nvml_to_cuda_map must return -1 on NVML errors and clamp devcount (issue #447). */
     printf("--- nvml_to_cuda_map error and bounds cases ---\n");

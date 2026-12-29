@@ -1,3 +1,7 @@
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+
 #include "allocator.h"
 #include "include/log_utils.h"
 #include "include/libcuda_hook.h"
@@ -718,17 +722,28 @@ int remove_chunk_only(CUdeviceptr dptr) {
 /* VMM accounting. Memory from cuMemCreate stays allocated in the driver until
  * every handle reference is released and every mapping of it is unmapped, so
  * the charge is held until both are true. */
-typedef struct vmm_handle_entry {
+typedef struct vmm_allocation {
+    CUdevice dev;
+    size_t bytes;
+    int handles;  /* distinct handle entries, including pending imports */
+    struct vmm_allocation *next_export;
+    uint64_t tracker_id;
+    int exports;  /* epoll instance for this allocation's exported POSIX fds */
+} vmm_allocation;
+
+struct vmm_handle_entry {
     CUmemGenericAllocationHandle handle;
-    int refs;   /* create + retain - release */
+    vmm_allocation *allocation;
+    int refs;   /* create/import + retain - release */
     int nmaps;  /* live cuMemMap ranges */
     struct vmm_handle_entry *next;
-} vmm_handle_entry;
+};
 struct vmm_map_entry {
     CUdeviceptr ptr;
     vmm_handle_entry *h;
     struct vmm_map_entry *next;
 };
+static vmm_allocation *vmm_exports;
 static vmm_handle_entry *vmm_handles;
 static vmm_map_entry *vmm_maps;
 static pthread_mutex_t vmm_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -740,19 +755,92 @@ static vmm_handle_entry *vmm_find(CUmemGenericAllocationHandle handle) {
     return NULL;
 }
 
-/* Drop the charge once nothing keeps the memory alive. Call with vmm_mutex held. */
+/* Each tracker watches the same process-lifetime marker with a different tag.
+ * fdinfo lets us identify a tracker even after all CUDA exports have closed. */
+static int vmm_marker = -1;
+
+static int vmm_is_tracker(int ep, vmm_allocation *a) {
+    char path[64], line[256];
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", ep);
+    FILE *info = fopen(path, "re");
+    if (info == NULL) return 0;
+    int found = 0, target;
+    unsigned int events;
+    unsigned long long tag;
+    while (fgets(line, sizeof(line), info) != NULL) {
+        if (sscanf(line, "tfd: %d events: %x data: %llx", &target, &events, &tag) == 3 &&
+            target == vmm_marker && tag == a->tracker_id) {
+            found = 1;
+            break;
+        }
+    }
+    fclose(info);
+    return found;
+}
+
+static int vmm_create_tracker(vmm_allocation *a) {
+    if (vmm_marker < 0) vmm_marker = eventfd(0, EFD_CLOEXEC);
+    if (vmm_marker < 0) return -1;
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep < 0) return -1;
+    static uint64_t next_id;  /* protected by vmm_mutex */
+    a->tracker_id = ++next_id;
+    struct epoll_event marker = {.data.u64 = a->tracker_id};
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, vmm_marker, &marker) < 0) {
+        int error = errno;
+        close(ep);
+        errno = error;
+        return -1;
+    }
+    return ep;
+}
+
+/* Pin the open file before checking it, so a later dup2 cannot redirect ctl. */
+static int vmm_tracker_ctl(vmm_allocation *a, int op, int fd, struct epoll_event *event) {
+    int ep = fcntl(a->exports, F_DUPFD_CLOEXEC, 0);
+    if (ep < 0) return -1;
+    int ret = -1;
+    if (vmm_is_tracker(ep, a)) ret = epoll_ctl(ep, op, fd, event);
+    else errno = EBADF;
+    int err = errno;
+    close(ep);
+    errno = err;
+    return ret;
+}
+
+/* Handle values can be reused while another handle still owns the memory.
+ * Keep the charge on the allocation, independent of the original handle. */
+static void vmm_put_allocation(vmm_allocation *a) {
+    if (--a->handles != 0) return;
+    if (a->exports >= 0) {
+        vmm_allocation **pp = &vmm_exports;
+        while (*pp != a) pp = &(*pp)->next_export;
+        *pp = a->next_export;
+        if (vmm_is_tracker(a->exports, a)) close(a->exports);
+    }
+    release_device_memory(a->dev, a->bytes);
+    free(a);
+}
+
+/* Call with vmm_mutex held. */
 static void vmm_maybe_drop(vmm_handle_entry *h) {
     if (h->refs > 0 || h->nmaps > 0) return;
     vmm_handle_entry **pp = &vmm_handles;
     while (*pp != h) pp = &(*pp)->next;
     *pp = h->next;
-    remove_chunk_only(h->handle);
+    vmm_put_allocation(h->allocation);
     free(h);
 }
 
-int vmm_handle_created(CUmemGenericAllocationHandle handle) {
+int vmm_handle_created(CUmemGenericAllocationHandle handle, size_t bytes, CUdevice dev) {
     vmm_handle_entry *h = calloc(1, sizeof(*h));
     if (h == NULL) return -1;
+    h->allocation = malloc(sizeof(*h->allocation));
+    if (h->allocation == NULL) {
+        free(h);
+        return -1;
+    }
+    *h->allocation = (vmm_allocation){.dev = dev, .bytes = bytes, .handles = 1, .exports = -1};
     h->handle = handle;
     h->refs = 1;
     pthread_mutex_lock(&vmm_mutex);
@@ -760,6 +848,71 @@ int vmm_handle_created(CUmemGenericAllocationHandle handle) {
     vmm_handles = h;
     pthread_mutex_unlock(&vmm_mutex);
     return 0;
+}
+
+/* An epoll registration identifies both the fd number and the open file.
+ * It neither duplicates the CUDA fd nor keeps the exported memory alive.
+ * A closed fd reused for an unrelated export will not match EPOLL_CTL_MOD. */
+void vmm_handle_exported(CUmemGenericAllocationHandle handle, int fd) {
+    struct epoll_event event = {0};
+    int error = 0;
+    no_cancel_enter();
+    pthread_mutex_lock(&vmm_mutex);
+    vmm_handle_entry *h = vmm_find(handle);
+    if (h != NULL) {
+        vmm_allocation *a = h->allocation;
+        if (a->exports < 0) {
+            a->exports = vmm_create_tracker(a);
+            if (a->exports >= 0) {
+                a->next_export = vmm_exports;
+                vmm_exports = a;
+            }
+        }
+        if (a->exports < 0 || vmm_tracker_ctl(a, EPOLL_CTL_ADD, fd, &event) != 0) {
+            error = errno;
+        }
+    }
+    pthread_mutex_unlock(&vmm_mutex);
+    no_cancel_leave();
+    if (error) LOG_WARN("Unable to track exported VMM fd %d: %s", fd, strerror(error));
+}
+
+/* Pin the charge across the unlocked import. Unknown fds pass through. */
+int vmm_import_begin(int fd, vmm_handle_entry **out) {
+    struct epoll_event event = {0};
+    int ret = 0;
+    *out = NULL;
+    pthread_mutex_lock(&vmm_mutex);
+    for (vmm_allocation *a = vmm_exports; a != NULL; a = a->next_export) {
+        if (vmm_tracker_ctl(a, EPOLL_CTL_MOD, fd, &event) != 0) continue;
+        *out = calloc(1, sizeof(**out));
+        if (*out == NULL) {
+            ret = -1;
+        } else {
+            a->handles++;
+            (*out)->allocation = a;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&vmm_mutex);
+    return ret;
+}
+
+void vmm_import_end(vmm_handle_entry *pending, CUmemGenericAllocationHandle handle, int imported) {
+    if (pending == NULL) return;
+    pthread_mutex_lock(&vmm_mutex);
+    vmm_handle_entry *existing = imported ? vmm_find(handle) : NULL;
+    if (imported && existing == NULL) {
+        pending->handle = handle;
+        pending->refs = 1;
+        pending->next = vmm_handles;
+        vmm_handles = pending;
+    } else {
+        if (existing != NULL) existing->refs++;
+        vmm_put_allocation(pending->allocation);
+        free(pending);
+    }
+    pthread_mutex_unlock(&vmm_mutex);
 }
 
 void vmm_handle_retained(CUmemGenericAllocationHandle handle) {
@@ -772,10 +925,7 @@ void vmm_handle_retained(CUmemGenericAllocationHandle handle) {
 void vmm_handle_released(CUmemGenericAllocationHandle handle) {
     pthread_mutex_lock(&vmm_mutex);
     vmm_handle_entry *h = vmm_find(handle);
-    if (h == NULL) {
-        /* Not tracked here (e.g. bookkeeping failed at create time). */
-        remove_chunk_only(handle);
-    } else if (h->refs > 0) {
+    if (h != NULL && h->refs > 0) {
         h->refs--;
         vmm_maybe_drop(h);
     }
@@ -2564,11 +2714,10 @@ static void async_pool_limit_release(CUdevice dev, CUmemoryPool pool, size_t siz
     }
 }
 
-void async_pool_limit_forget(CUmemoryPool pool) {
+static void async_pool_limit_forget_locked(CUmemoryPool pool) {
     if (pool == NULL) {
         return;
     }
-    pthread_mutex_lock(&mutex);
     async_pool_limit_entry **pp = &async_pool_limits;
     while (*pp != NULL) {
         async_pool_limit_entry *cur = *pp;
@@ -2579,6 +2728,14 @@ void async_pool_limit_forget(CUmemoryPool pool) {
             pp = &(*pp)->next;
         }
     }
+}
+
+void async_pool_limit_forget(CUmemoryPool pool) {
+    if (pool == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&mutex);
+    async_pool_limit_forget_locked(pool);
     pthread_mutex_unlock(&mutex);
 }
 
@@ -2698,14 +2855,8 @@ static CUresult allocate_captured(CUdeviceptr *address, size_t size, CUdevice de
     return res;
 }
 
-/** Default streams use the current context. An explicit stream has its own owner. */
-CUresult resolve_stream_device(CUstream stream, CUdevice *dev) {
-    if (stream == NULL || stream == CU_STREAM_LEGACY || stream == CU_STREAM_PER_THREAD)
-        return cuCtxGetDevice(dev);
-    if (CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetDevice) != NULL)
-        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuStreamGetDevice, stream, dev);
-
-    /* Older drivers expose the stream's context but no direct device query. */
+/** The device of an explicit stream, read through the stream's context. */
+static CUresult stream_context_device(CUstream stream, CUdevice *dev) {
     CUcontext owner, current;
     CUresult res;
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetCtx_v2) != NULL) {
@@ -2730,6 +2881,33 @@ CUresult resolve_stream_device(CUstream stream, CUdevice *dev) {
     return res == CUDA_SUCCESS ? pop : res;
 }
 
+/** Default streams use the current context. An explicit stream has its own owner. */
+CUresult resolve_stream_device(CUstream stream, CUdevice *dev) {
+    if (stream == NULL || stream == CU_STREAM_LEGACY || stream == CU_STREAM_PER_THREAD)
+        return cuCtxGetDevice(dev);
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetDevice) != NULL)
+        return CUDA_OVERRIDE_CALL(cuda_library_entry, cuStreamGetDevice, stream, dev);
+    /* Older drivers expose the stream's context but no direct device query. */
+    return stream_context_device(stream, dev);
+}
+
+/* The device of a stream that may be capturing. cuStreamGetDevice on a
+ * capturing stream fails with CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED and
+ * invalidates the capture, in every capture mode; reading the stream's
+ * context is allowed during capture. */
+static CUresult resolve_capture_stream_device(CUstream stream, CUdevice *dev) {
+    if (stream == NULL || stream == CU_STREAM_LEGACY || stream == CU_STREAM_PER_THREAD)
+        return cuCtxGetDevice(dev);
+    CUstreamCaptureStatus cap = CU_STREAM_CAPTURE_STATUS_NONE;
+    cuuint64_t id;
+    CUgraph graph;
+    if (graph_capture_info(stream, &cap, &id, &graph) == CUDA_SUCCESS &&
+        cap != CU_STREAM_CAPTURE_STATUS_NONE) {
+        return stream_context_device(stream, dev);
+    }
+    return resolve_stream_device(stream, dev);
+}
+
 /** Reserve captured allocation quota before native stream-selected allocation. */
 int add_chunk_async(CUdeviceptr *address, size_t size, CUstream hStream) {
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemAllocAsync) == NULL) {
@@ -2740,13 +2918,26 @@ int add_chunk_async(CUdeviceptr *address, size_t size, CUstream hStream) {
     }
     size_t addr = 0;
     CUdevice dev;
-    CUresult res = resolve_stream_device(hStream, &dev);
+    CUresult res = resolve_capture_stream_device(hStream, &dev);
     if (res != CUDA_SUCCESS) return res;
     int capturing;
     res = allocate_captured(address, size, dev, NULL, hStream, 0, &capturing);
     if (capturing) return res;
     if (reserve_device_memory(dev, size) != CUDA_SUCCESS)
         return CUDA_ERROR_OUT_OF_MEMORY;
+
+    /* Resolve the stream device's current pool once up front and allocate
+     * directly from that pool handle so driver allocation and high-water
+     * accounting always target the same pool under concurrent switches. */
+    CUmemoryPool pool;
+    res = CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetMemPool) == NULL
+        ? CUDA_ERROR_NOT_SUPPORTED
+        : CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetMemPool, &pool, dev);
+    if (res != CUDA_SUCCESS) {
+        LOG_ERROR("cuDeviceGetMemPool failed res=%d", res);
+        release_device_memory(dev, size);
+        return res;
+    }
 
     allocated_list_entry *e;
     if (new_allocated_list_entry(&e, addr, size, dev) != 0) {
@@ -2759,25 +2950,18 @@ int add_chunk_async(CUdeviceptr *address, size_t size, CUstream hStream) {
         free_untracked_async_entry(e, hStream, 0);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemAllocAsync, &e->entry->address, size, hStream);
+    /* Callers hold mutex (serializing cuDeviceSetMemPool and cuMemPoolDestroy);
+     * the cuMemAllocAsync fallback is only for partial unit-test stub tables. */
+    res = CUDA_FIND_ENTRY(cuda_library_entry, cuMemAllocFromPoolAsync) != NULL
+        ? CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemAllocFromPoolAsync,
+                             &e->entry->address, size, pool, hStream)
+        : CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemAllocAsync,
+                             &e->entry->address, size, hStream);
     if (res != CUDA_SUCCESS) {
         LOG_ERROR("cuMemAllocAsync failed res=%d", res);
         free(spare);
         free_untracked_async_entry(e, hStream, 0);
         release_device_memory(dev, size);
-        return res;
-    }
-    /* cuMemAllocAsync draws from the stream device's current pool. */
-    CUmemoryPool pool;
-    res = CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetMemPool) == NULL
-        ? CUDA_ERROR_NOT_SUPPORTED
-        : CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetMemPool, &pool, dev);
-    if (res != CUDA_SUCCESS) {
-        LOG_ERROR("cuDeviceGetMemPool failed res=%d", res);
-        free(spare);
-        if (free_untracked_async_entry(e, hStream, 1) == CUDA_SUCCESS) {
-            release_device_memory(dev, size);
-        }
         return res;
     }
     CUdeviceptr allocated = e->entry->address;
@@ -2997,6 +3181,36 @@ int allocate_from_pool_async_raw(CUdeviceptr *dptr, size_t size, CUmemoryPool po
     return tmp;
 }
 
+CUresult set_device_mem_pool_raw(CUdevice dev, CUmemoryPool pool) {
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceSetMemPool) == NULL) {
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    CUresult res;
+    no_cancel_enter();
+    pthread_mutex_lock(&mutex);
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceSetMemPool, dev, pool);
+    pthread_mutex_unlock(&mutex);
+    no_cancel_leave();
+    return res;
+}
+
+CUresult destroy_mem_pool_raw(CUmemoryPool pool) {
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemPoolDestroy) == NULL) {
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    CUresult res;
+    no_cancel_enter();
+    pthread_mutex_lock(&mutex);
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolDestroy, pool);
+    if (res == CUDA_SUCCESS) {
+        mem_pool_forget(pool);
+        async_pool_limit_forget_locked(pool);
+    }
+    pthread_mutex_unlock(&mutex);
+    no_cancel_leave();
+    return res;
+}
+
 /* A NULL handle marks a context limit's reservation (see
  * module_adjust_limit_reserve); it is charged as context memory. */
 typedef struct module_alloc_entry {
@@ -3005,6 +3219,16 @@ typedef struct module_alloc_entry {
     cuuint64_t ctx_id;
     CUdevice dev;
     size_t size;
+    /* On a limit's reservation: the part of size charged for raising the
+     * malloc heap, which the driver has not backed yet. */
+    size_t heap;
+    /* Set when the heap limit could not be read after a change: the limit
+     * the charge was made for, which the next change is measured from. */
+    size_t heap_charged_limit;
+    int heap_limit_unread;
+    /* On a limit's reservation: the part of size charged for the malloc
+     * heap, backed or not. Only a heap change refunds it. */
+    size_t heap_held;
     struct module_alloc_entry *next;
 } module_alloc_entry_t;
 
@@ -3399,8 +3623,63 @@ static module_alloc_entry_t *find_limit_entry_locked(CUcontext ctx, cuuint64_t c
     return entry;
 }
 
-CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
-                                     CUdevice dev, int64_t delta, int force) {
+size_t module_heap_unbacked(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
+    size_t heap = 0;
+    no_cancel_enter();
+    lock_module_list();
+    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
+    if (entry != NULL) {
+        heap = entry->heap;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    no_cancel_leave();
+    return heap;
+}
+
+void module_heap_unbacked_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev, size_t heap) {
+    no_cancel_enter();
+    lock_module_list();
+    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
+    if (entry != NULL) {
+        entry->heap = heap;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    no_cancel_leave();
+}
+
+int module_heap_charged_limit(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
+                              size_t *limit) {
+    int unread = 0;
+    no_cancel_enter();
+    lock_module_list();
+    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
+    if (entry != NULL && entry->heap_limit_unread) {
+        unread = 1;
+        *limit = entry->heap_charged_limit;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    no_cancel_leave();
+    return unread;
+}
+
+void module_heap_charged_limit_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
+                                   int unread, size_t limit) {
+    no_cancel_enter();
+    lock_module_list();
+    module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
+    if (entry != NULL) {
+        entry->heap_limit_unread = unread;
+        entry->heap_charged_limit = unread ? limit : 0;
+    }
+    pthread_mutex_unlock(&module_list_mutex);
+    no_cancel_leave();
+}
+
+/* heap tells a heap change from a change of another limit: each refunds
+ * only what it was charged, so a stack refund that was never charged cannot
+ * take what the heap still holds. */
+static CUresult adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
+                                     int64_t delta, int force, int heap) {
     if (ctx == NULL || delta == 0) {
         return CUDA_SUCCESS;
     }
@@ -3432,6 +3711,9 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
         module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
         if (entry != NULL) {
             entry->size += (size_t)delta;
+            if (heap) {
+                entry->heap_held += (size_t)delta;
+            }
         } else {
             /* Only if the context is destroyed while its limit is being set:
              * the charge stays until the process exits, never undercounted. */
@@ -3452,9 +3734,13 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
         pp = &(*pp)->next;
     }
     if (*pp != NULL) {
-        /* Refund at most what this context was charged. */
-        refund = (size_t)(-delta) < (*pp)->size ? (size_t)(-delta) : (*pp)->size;
+        /* Refund at most what this context was charged for this limit. */
+        size_t held = heap ? (*pp)->heap_held : (*pp)->size - (*pp)->heap_held;
+        refund = (size_t)(-delta) < held ? (size_t)(-delta) : held;
         (*pp)->size -= refund;
+        if (heap) {
+            (*pp)->heap_held -= refund;
+        }
         if ((*pp)->size == 0) {
             emptied = *pp;
             *pp = emptied->next;
@@ -3468,6 +3754,16 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
     }
     no_cancel_leave();
     return CUDA_SUCCESS;
+}
+
+CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
+                                     CUdevice dev, int64_t delta, int force) {
+    return adjust_limit_reserve(ctx, ctx_id, dev, delta, force, 0);
+}
+
+CUresult module_adjust_heap_reserve(CUcontext ctx, cuuint64_t ctx_id,
+                                    CUdevice dev, int64_t delta, int force) {
+    return adjust_limit_reserve(ctx, ctx_id, dev, delta, force, 1);
 }
 
 CUresult module_admit_library_load(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
@@ -3745,6 +4041,10 @@ int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
             fresh->ctx_id = ctx_id;
             fresh->dev = dev;
             fresh->size = 0;
+            fresh->heap = 0;
+            fresh->heap_charged_limit = 0;
+            fresh->heap_limit_unread = 0;
+            fresh->heap_held = 0;
             fresh->next = module_alloc_list;
             module_alloc_list = fresh;
             fresh = NULL;

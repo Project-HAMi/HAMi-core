@@ -7,10 +7,24 @@
  */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+static int poll_on_wait(const struct timespec *, struct timespec *);
+#define nanosleep poll_on_wait
 
 #include "multiprocess/multiprocess_utilization_watcher.c"  // NOLINT(build/include)
 
-int get_recent_kernel(void) { return 0; }
+#undef nanosleep
+
+CUresult resolve_stream_device(CUstream stream, CUdevice *dev) {
+    (void)stream;
+    *dev = 0;
+    return CUDA_SUCCESS;
+}
+
+int cas_recent_kernel(int old, int desired) { (void)old; (void)desired; return 1; }
+int get_recent_kernel(void) { return 2; }
 int set_recent_kernel(int value) { (void)value; return 0; }
 
 #define FACTOR_UNDER_TEST 32
@@ -41,7 +55,44 @@ static int close_enough(int64_t a, int64_t b) {
     return a - b <= 1 && b - a <= 1;
 }
 
+/* Advance one watcher poll per limiter wait, without wall-clock timing. */
+static int polls, idle_poll;
+static int64_t launch_share;
+
+static int poll_on_wait(const struct timespec *delay, struct timespec *remaining) {
+    (void)delay;
+    (void)remaining;
+    if (++polls > 2) {
+        fprintf(stderr, "launch still waiting after grace period\n");
+        exit(1);
+    }
+    limit_device(0, polls == idle_poll ? 0 : UTIL_UNAVAILABLE, &launch_share);
+    return 0;
+}
+
+static void check_waiting_launch(void) {
+    setup(20);
+    g_sm_limit[0] = cached_sm_limit[0] = 50;
+    cached_util_switch = 1;
+    int64_t step = delta(50, 0, 0, 0);
+    g_cur_cuda_cores[0] = -2 * step;
+    idle_poll = 2;
+    rate_limiter(1, 1, NULL);
+    check(polls == idle_poll && launch_share > 0 && g_cur_cuda_cores[0] == -1,
+          "a valid idle sample after a missed poll releases a waiting launch");
+
+    idle_poll = 0;
+    launch_share = 0;
+    g_cur_cuda_cores[0] = -2 * step;
+    polls = 0;
+    rate_limiter(1, 1, NULL);
+    check(polls == 2 && launch_share == 0 && g_cur_cuda_cores[0] == -1,
+          "persistent missing feedback repays debt and releases a waiting launch");
+}
+
 int main(void) {
+    check_waiting_launch();
+
     /* {limit, current}: the second case takes the accelerated branch. */
     const int cases[][2] = {{50, 30}, {20, 0}};
     int j;

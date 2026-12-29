@@ -534,6 +534,12 @@ void *primary_context_reset_legacy(void *native) {
 }
 
 
+CUresult cuCtxGetDevice_v2(CUdevice *device, CUcontext ctx) {
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetDevice_v2) == NULL)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    return CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetDevice_v2, device, ctx);
+}
+
 CUresult cuCtxGetDevice(CUdevice* device) {
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxGetDevice,device);
     return res;
@@ -931,19 +937,31 @@ CUresult cuCtxSetSharedMemConfig ( CUsharedconfig config ){
     return CUDA_OVERRIDE_CALL(cuda_library_entry,cuCtxSetSharedMemConfig,config);
 }
 
-/** Synchronize the current context and release charges covered by the submission snapshot. */
-CUresult cuCtxSynchronize(void) {
-    LOG_DEBUG("INTO CtxSync");
+/* Retire only submissions covered by the snapshot for the synchronized
+ * context. The legacy API and a NULL v2 argument select the current one. */
+static CUresult synchronize_context(CUcontext ctx, int explicit_api) {
     uint64_t submitted = graph_sync_begin();
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSynchronize);
-    CUcontext ctx;
-    if (res == CUDA_SUCCESS &&
-        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetCurrent, &ctx) == CUDA_SUCCESS) {
-        memory_op_enter();
-        graph_synchronized(ctx, NULL, 1, submitted);
-        memory_op_leave();
-    }
+    CUresult res = explicit_api
+        ? CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSynchronize_v2, ctx)
+        : CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxSynchronize);
+    if (res != CUDA_SUCCESS) return res;
+    if (ctx == NULL &&
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetCurrent, &ctx) != CUDA_SUCCESS)
+        return res;
+    memory_op_enter();
+    graph_synchronized(ctx, NULL, 1, submitted);
+    memory_op_leave();
     return res;
+}
+
+CUresult cuCtxSynchronize(void) {
+    return synchronize_context(NULL, 0);
+}
+
+CUresult cuCtxSynchronize_v2(CUcontext ctx) {
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxSynchronize_v2) == NULL)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    return synchronize_context(ctx, 1);
 }
 
 /** Attach to the current context, counting the reference a later cuCtxDetach drops. */

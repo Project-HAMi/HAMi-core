@@ -69,7 +69,15 @@ CUresult cuCtxGetDevice(CUdevice *dev) {
     return CUDA_SUCCESS;
 }
 
+static int stream_device_rejected;
+
+/* Like the driver, cuStreamGetDevice refuses a capturing stream and
+ * invalidates its capture. */
 static CUresult native_stream_device(CUstream stream, CUdevice *dev) {
+    if (captured_graph != NULL) {
+        stream_device_rejected++;
+        return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+    }
     if (stream != (CUstream)3) return CUDA_ERROR_INVALID_HANDLE;
     *dev = accounting_device;
     return CUDA_SUCCESS;
@@ -415,12 +423,38 @@ static void check_async_stream_device(void) {
     REQUIRE(used == 256 * MIB);
 }
 
+/** A named stream that is capturing gets its device from its context:
+ * cuStreamGetDevice would invalidate the capture (c5d3ec6 called it first). */
+static void check_capture_on_named_stream(void) {
+    CUdeviceptr ptr = 0;
+    CUstream stream = (CUstream)3;
+    CUgraph graph;
+    current_context = (CUcontext)2;
+    end_result = CUDA_SUCCESS;
+    int rejected = stream_device_rejected;
+    size_t before = used;
+    REQUIRE(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
+    REQUIRE(cuMemAllocAsync(&ptr, 4 * MIB, stream) == CUDA_SUCCESS);
+    REQUIRE(stream_device_rejected == rejected);
+    REQUIRE(current_context == (CUcontext)2);
+    REQUIRE(used == before + 4 * MIB);
+    REQUIRE(cuMemFreeAsync(ptr, stream) == CUDA_SUCCESS);
+    REQUIRE(cuStreamEndCapture(stream, &graph) == CUDA_SUCCESS);
+    graph_release(graph);
+    REQUIRE(used == before);
+    current_context = NULL;
+}
+
 /** Run admission regressions for explicit and captured graph allocations. */
 int main(void) {
     log_utils_init();
     device_allocasync = &async_list;
     cuda_library_entry[OVERRIDE_cuDeviceGetCount].fn_ptr = native_device_count;
     cuda_library_entry[OVERRIDE_cuStreamGetDevice].fn_ptr = native_stream_device;
+    cuda_library_entry[OVERRIDE_cuStreamGetCtx].fn_ptr = native_stream_context;
+    cuda_library_entry[OVERRIDE_cuCtxGetCurrent].fn_ptr = native_current;
+    cuda_library_entry[OVERRIDE_cuCtxPushCurrent_v2].fn_ptr = native_push;
+    cuda_library_entry[OVERRIDE_cuCtxPopCurrent_v2].fn_ptr = native_pop;
     cuda_library_entry[OVERRIDE_cuGraphAddMemAllocNode].fn_ptr = native_add;
     cuda_library_entry[OVERRIDE_cuGraphDestroyNode].fn_ptr = native_undo;
     cuda_library_entry[OVERRIDE_cuGraphAddNode].fn_ptr = native_generic;
@@ -471,6 +505,7 @@ int main(void) {
     REQUIRE(cuStreamEndCapture((CUstream)3, &graph) == end_result);
     REQUIRE(used == 256 * MIB);
     mem_pool_forget((CUmemoryPool)7);
+    check_capture_on_named_stream();
     check_async_stream_device();
     puts("PASS: graph allocation admission, rollback, and concurrent reservation");
     return 0;

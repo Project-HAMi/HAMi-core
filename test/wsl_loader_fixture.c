@@ -41,8 +41,15 @@ CUresult cuInit(unsigned int flags) {
 }
 
 CUresult cuDriverGetVersion(int *version) {
-    *version = CUDA_VERSION;
-    return CUDA_SUCCESS;
+    if (in_init) return CUDA_ERROR_NOT_INITIALIZED;
+    in_init = 1;
+    const char *path = getenv("WSL_FIXTURE_DRIVER");
+    void *driver = path ? dlopen(path, RTLD_NOW | RTLD_LOCAL) : NULL;
+    CUresult (*query)(int *) = driver ? dlsym(driver, "cuDriverGetVersion") : NULL;
+    CUresult res = query ? query(version) : CUDA_ERROR_NO_DEVICE;
+    if (driver) dlclose(driver);
+    in_init = 0;
+    return res;
 }
 
 CUresult cuDeviceGetCount(int *count) {

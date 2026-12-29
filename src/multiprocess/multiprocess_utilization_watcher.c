@@ -446,7 +446,11 @@ int get_used_gpu_utilization(int *userutil,int *sysprocnum) {
       if (cudadev<0)
         continue;
       nvmlDevice_t device;
-      CHECK_NVML_API(nvmlDeviceGetHandleByIndex(devi, &device));
+      nvmlReturn_t status = nvmlDeviceGetHandleByIndex(devi, &device);
+      if (status != NVML_SUCCESS) {
+        LOG_WARN("Cannot get NVML handle for device %d: %d", devi, status);
+        continue;
+      }
 
       // OPTIMIZATION: Do slow NVML queries WITHOUT holding lock
       // This prevents blocking memory allocation operations
@@ -479,7 +483,8 @@ int get_used_gpu_utilization(int *userutil,int *sysprocnum) {
           proc = find_proc_by_hostpid(processes_sample[i].pid);
           if (proc != NULL){
               sum += processes_sample[i].smUtil;
-              proc->device_util[cudadev].sm_util = processes_sample[i].smUtil;
+              // device_util[] is NVML indexed like uuids[] and used[]
+              proc->device_util[devi].sm_util = processes_sample[i].smUtil;
           }
         }
       }

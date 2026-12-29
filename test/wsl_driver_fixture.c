@@ -6,3 +6,8 @@ CUresult cuInit(unsigned int flags) {
     (void)flags;
     return CUDA_SUCCESS;
 }
+
+CUresult cuDriverGetVersion(int *version) {
+    *version = CUDA_VERSION;
+    return CUDA_SUCCESS;
+}
