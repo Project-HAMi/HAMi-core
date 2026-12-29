@@ -730,6 +730,8 @@ set_tests_properties(hostpid_broker_mapping_cold hostpid_broker_mapping_warm
 add_test(NAME nvml_map_restore_retry COMMAND test_nvml_map_restore_retry retry)
 add_test(NAME nvml_map_restore_populated
     COMMAND test_nvml_map_restore_retry populated)
+# An NVML-only process must honor LIBCUDA_LOG_LEVEL (issue #473).
+add_test(NAME nvml_log_level COMMAND test_nvml_map_restore_retry log_level)
 add_test(NAME nvml_uuid_table_recover COMMAND test_nvml_map_restore_retry recover)
 add_test(NAME nvml_uuid_table_gpu0_fails
     COMMAND test_nvml_map_restore_retry gpu0_fails)
@@ -763,6 +765,7 @@ add_test(NAME nvml_uuid_table_miss_while_init_fails
 add_test(NAME nvml_uuid_table_verified_slot_overwritten
     COMMAND test_nvml_map_restore_retry verified_slot_overwritten)
 set_tests_properties(nvml_map_restore_retry nvml_map_restore_populated
+    nvml_log_level
     nvml_uuid_table_recover nvml_uuid_table_gpu0_fails nvml_uuid_table_count_fails
     nvml_map_no_identity_window nvml_uuid_table_legacy_slots
     nvml_uuid_table_legacy_slots_gpu1_fails nvml_map_uuid_selectors

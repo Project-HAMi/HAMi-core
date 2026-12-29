@@ -14,10 +14,11 @@
  * LIBCUDA_LOG_LEVEL is unset.
  *
  * Levels: 0=off, 1=error-only, 2=warn(default), 3=info, 4=debug
+ * Threads may log while log_utils_init() runs, so access it atomically.
  */
 extern int g_log_level;
 
-/* Call once during early initialization to cache LIBCUDA_LOG_LEVEL. */
+/* Caches LIBCUDA_LOG_LEVEL. Called early and again once the override file is loaded. */
 void log_utils_init(void);
 
 #ifdef FILEDEBUG
@@ -28,25 +29,25 @@ FILE *hami_log_stream(void);
 #endif
 
 #define LOG_DEBUG(msg, ...) { \
-    if (g_log_level >= 4) { \
+    if (__atomic_load_n(&g_log_level, __ATOMIC_RELAXED) >= 4) { \
         fprintf(HAMI_LOG_STREAM, "[HAMI-core Debug(%d:%ld:%s:%d)]: " msg "\n", \
                 getpid(), pthread_self(), basename(__FILE__), __LINE__, ##__VA_ARGS__); \
     } \
 }
 #define LOG_INFO(msg, ...) { \
-    if (g_log_level >= 3) { \
+    if (__atomic_load_n(&g_log_level, __ATOMIC_RELAXED) >= 3) { \
         fprintf(HAMI_LOG_STREAM, "[HAMI-core Info(%d:%ld:%s:%d)]: " msg "\n", \
                 getpid(), pthread_self(), basename(__FILE__), __LINE__, ##__VA_ARGS__); \
     } \
 }
 #define LOG_WARN(msg, ...) { \
-    if (g_log_level >= 2) { \
+    if (__atomic_load_n(&g_log_level, __ATOMIC_RELAXED) >= 2) { \
         fprintf(HAMI_LOG_STREAM, "[HAMI-core Warn(%d:%ld:%s:%d)]: " msg "\n", \
                 getpid(), pthread_self(), basename(__FILE__), __LINE__, ##__VA_ARGS__); \
     } \
 }
 #define LOG_MSG(msg, ...) { \
-    if (g_log_level >= 2) { \
+    if (__atomic_load_n(&g_log_level, __ATOMIC_RELAXED) >= 2) { \
         fprintf(HAMI_LOG_STREAM, "[HAMI-core Msg(%d:%ld:%s:%d)]: " msg "\n", \
                 getpid(), pthread_self(), basename(__FILE__), __LINE__, ##__VA_ARGS__); \
     } \

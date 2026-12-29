@@ -574,6 +574,8 @@ int load_env_from_file(char *filename) {
     char tmp[10000];
     int lineno = 0;
     size_t tmplen = 0;
+    /* A log level the process was started with wins over the file. */
+    int keep_log_level = getenv("LIBCUDA_LOG_LEVEL") != NULL;
     while (fgets(tmp, sizeof(tmp), f) != NULL) {
         lineno++;
         tmplen = strlen(tmp);
@@ -589,6 +591,8 @@ int load_env_from_file(char *filename) {
             continue;
         }
         *eq = '\0';
+        if (keep_log_level && strcmp(tmp, "LIBCUDA_LOG_LEVEL") == 0)
+            continue;
         setenv(tmp, eq + 1, 1);
         LOG_INFO("SET %s to %s", tmp, eq + 1);
     }
@@ -1596,7 +1600,7 @@ void print_all() {
         } devices[CUDA_DEVICE_MAX_COUNT];
     } process_snapshot_t;
 
-    if (g_log_level < 4 || region_info.shared_region == NULL) {
+    if (__atomic_load_n(&g_log_level, __ATOMIC_RELAXED) < 4 || region_info.shared_region == NULL) {
         return;
     }
     process_snapshot_t snapshot[SNAPSHOT_MAX_PROCESSES] = {0};
@@ -1929,6 +1933,7 @@ void initialized() {
     /* A process started from SSH, su -, sudo or cron has no limit variables.
        Load the override file first, so try_create_shrreg() below sees them. */
     load_env_from_file(ENV_OVERRIDE_FILE);
+    log_utils_init();  /* the file may set LIBCUDA_LOG_LEVEL */
     pthread_mutex_init(&_kernel_mutex, NULL);
     char* _record_kernel_interval_env = getenv("RECORD_KERNEL_INTERVAL");
     if (_record_kernel_interval_env) {

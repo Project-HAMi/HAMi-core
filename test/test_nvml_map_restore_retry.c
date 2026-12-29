@@ -11,6 +11,7 @@
  *              during the failed init, and the map must already be restored;
  *              readiness must wait for this process's own nvmlInit, so the
  *              next lookup retries it
+ *   log_level  nvmlInit applies LIBCUDA_LOG_LEVEL (issue #473)
  *   recover    GPU 1's UUID query fails for longer than any fixed retry cap,
  *              then recovers: a later lookup must still pick it up
  *
@@ -314,7 +315,13 @@ int main(int argc, char **argv) {
     }
     ensure_initialized();   /* map the shared region, as hami_core_init does */
 
-    if (strcmp(mode, "retry") == 0) {
+    if (strcmp(mode, "log_level") == 0) {
+        /* A process that only uses NVML never runs preInit(). */
+        setenv("LIBCUDA_LOG_LEVEL", "1", 1);
+        g_log_level = 2;
+        nvmlInit_v2();
+        check(g_log_level == 1, "nvmlInit reads LIBCUDA_LOG_LEVEL");
+    } else if (strcmp(mode, "retry") == 0) {
         check(nvml_index_for_device_uuid(gpu1) == -2,
               "lookup reports not ready while the first nvmlInit fails");
         check_map("right after the failed nvmlInit");
