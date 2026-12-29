@@ -1199,17 +1199,21 @@ CUresult cuMipmappedArrayDestroy(CUmipmappedArray hMipmappedArray) {
     return res;
 }
 
-/* A kernel launched into a capturing stream is only recorded, not run. It is charged
- * every time the captured graph is launched instead (see submit_graph in graph.c). */
-static int kernel_charged(CUstream stream) {
-    if (pidfound != 1) return 0;
-    if (CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetCaptureInfo_v3) == NULL &&
-        CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetCaptureInfo_v2) == NULL)
-        return 1;
-    CUstreamCaptureStatus cap;
-    cuuint64_t id;
-    CUgraph graph;
-    return graph_capture_info(stream, &cap, &id, &graph) != CUDA_SUCCESS || cap == CU_STREAM_CAPTURE_STATUS_NONE;
+/* Capture records work for submit_graph() to account for on replay.
+ * Only the limiter needs a known host PID, not the last kernel timestamp. */
+static int prepare_kernel_launch(CUstream stream) {
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetCaptureInfo_v3) != NULL ||
+        CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetCaptureInfo_v2) != NULL) {
+        CUstreamCaptureStatus cap;
+        cuuint64_t id;
+        CUgraph graph;
+        if (graph_capture_info(stream, &cap, &id, &graph) == CUDA_SUCCESS &&
+            cap != CU_STREAM_CAPTURE_STATUS_NONE) {
+            return 0;
+        }
+    }
+    pre_launch_kernel();
+    return pidfound == 1;
 }
 
 /* A CUDA 12+ runtime launches a library kernel by passing its CUkernel as the
@@ -1251,8 +1255,7 @@ static CUresult launch_kernel_ex_native(void *arg) {
 
 CUresult cuLaunchKernel ( CUfunction f, unsigned int  gridDimX, unsigned int  gridDimY, unsigned int  gridDimZ, unsigned int  blockDimX, unsigned int  blockDimY, unsigned int  blockDimZ, unsigned int  sharedMemBytes, CUstream hStream, void** kernelParams, void** extra ){
     ENSURE_RUNNING();
-    pre_launch_kernel();
-    if (kernel_charged(hStream)){
+    if (prepare_kernel_launch(hStream)) {
         rate_limiter((int64_t)gridDimX * gridDimY * gridDimZ,
                    (int64_t)blockDimX * blockDimY * blockDimZ, hStream);
     }
@@ -1277,8 +1280,7 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **ker
         }
         return CUDA_OVERRIDE_CALL(cuda_library_entry, cuLaunchKernelEx, config, f, kernelParams, extra);
     }
-    pre_launch_kernel();
-    if (kernel_charged(config->hStream)){
+    if (prepare_kernel_launch(config->hStream)) {
         rate_limiter((int64_t)config->gridDimX * config->gridDimY * config->gridDimZ,
                    (int64_t)config->blockDimX * config->blockDimY * config->blockDimZ, config->hStream);
     }
@@ -1297,8 +1299,7 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **ker
 
 CUresult cuLaunchCooperativeKernel ( CUfunction f, unsigned int  gridDimX, unsigned int  gridDimY, unsigned int  gridDimZ, unsigned int  blockDimX, unsigned int  blockDimY, unsigned int  blockDimZ, unsigned int  sharedMemBytes, CUstream hStream, void** kernelParams ){
     ENSURE_RUNNING();
-    pre_launch_kernel();
-    if (kernel_charged(hStream)){
+    if (prepare_kernel_launch(hStream)) {
         rate_limiter((int64_t)gridDimX * gridDimY * gridDimZ,
                    (int64_t)blockDimX * blockDimY * blockDimZ, hStream);
     }

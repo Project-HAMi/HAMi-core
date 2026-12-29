@@ -69,7 +69,8 @@ static int capture_ready, capture_finish;
 int pidfound;
 static int64_t limited_threads;
 static int limited_launches;
-void pre_launch_kernel(void) {}
+static _Thread_local int recorded_launches;
+void pre_launch_kernel(void) { recorded_launches++; }
 int is_gpu_core_limit_enabled(void) { return 0; }
 int wait_status_self(int status) { (void)status; return 1; }
 void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
