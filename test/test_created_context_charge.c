@@ -280,6 +280,16 @@ static void *sync_worker(void *arg) {
     return NULL;
 }
 
+/* The old cuCtxDestroy export, which cuda.h maps to _v2. Like the real
+ * driver's, it refuses a context that is not current to the caller. */
+#undef cuCtxDestroy
+CUresult cuCtxDestroy(CUcontext ctx);
+static int old_destroys, old_destroy_refuses;
+static CUresult driver_old_destroy(CUcontext ctx) {
+    old_destroys++;
+    return old_destroy_refuses ? CUDA_ERROR_INVALID_CONTEXT : driver_destroy(ctx);
+}
+
 int main(void) {
     CUcontext a, b, c, d;
 
@@ -319,6 +329,18 @@ int main(void) {
     EXPECT(cuCtxDestroy_v2(a) == CUDA_SUCCESS);
     EXPECT(cuCtxDestroy_v2(c) == CUDA_SUCCESS);
     EXPECT(charged == 0);
+
+    /* the old export goes to the driver's old entry and refunds the same way */
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuCtxDestroy)].fn_ptr = driver_old_destroy;
+    EXPECT(cuCtxCreate_v2(&a, 0, 0) == CUDA_SUCCESS);
+    EXPECT(charged == 4096);
+    old_destroy_refuses = 1;
+    EXPECT(cuCtxDestroy(a) == CUDA_ERROR_INVALID_CONTEXT);
+    EXPECT(charged == 4096);
+    old_destroy_refuses = 0;
+    EXPECT(cuCtxDestroy(a) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+    EXPECT(old_destroys == 2);
 
     /* a failed create charges nothing */
     create_result = CUDA_ERROR_OUT_OF_MEMORY;

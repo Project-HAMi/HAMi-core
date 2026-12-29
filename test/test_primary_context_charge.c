@@ -66,10 +66,11 @@ void array_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; 
 void array_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)reset; }
 void array_context_destroyed(CUcontext ctx, cuuint64_t id) { (void)ctx; (void)id; }
 void chunk_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; }
-static int primary_teardowns;
+static int primary_teardowns, primary_resets;
 void chunk_primary_context_released(CUdevice dev, int reset) {
     (void)dev;
-    if (!reset) primary_teardowns++;
+    if (reset) primary_resets++;
+    else primary_teardowns++;
 }
 static int green_records;
 static int green_record_result;
@@ -312,6 +313,44 @@ static void test_green_contexts(void) {
 }
 #endif
 
+/* The old exports, which cuda.h maps to _v2. */
+#undef cuDevicePrimaryCtxRelease
+#undef cuDevicePrimaryCtxReset
+CUresult cuDevicePrimaryCtxRelease(CUdevice dev);
+CUresult cuDevicePrimaryCtxReset(CUdevice dev);
+static int old_releases, old_resets;
+/* Unlike _v2, the driver's old release accepts a call without a reference. */
+static CUresult driver_old_release(CUdevice dev) {
+    (void)dev;
+    old_releases++;
+    if (references > 0) references--;
+    return CUDA_SUCCESS;
+}
+static CUresult driver_old_reset(CUdevice dev) {
+    (void)dev;
+    old_resets++;
+    return CUDA_SUCCESS;
+}
+
+static void test_old_exports(void) {
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxRelease)].fn_ptr = driver_old_release;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxReset)].fn_ptr = driver_old_reset;
+    primary_teardowns = primary_resets = 0;
+    retain();
+    retain();
+    EXPECT(cuDevicePrimaryCtxRelease(0) == CUDA_SUCCESS);
+    EXPECT(charged == 4096);
+    EXPECT(primary_teardowns == 0);
+    EXPECT(cuDevicePrimaryCtxReset(0) == CUDA_SUCCESS);
+    EXPECT(primary_resets == 1);
+    EXPECT(cuDevicePrimaryCtxRelease(0) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+    EXPECT(primary_teardowns == 1);
+    EXPECT(cuDevicePrimaryCtxRelease(0) == CUDA_SUCCESS);
+    EXPECT(charged == 0);      /* an extra release refunds nothing twice */
+    EXPECT(old_releases == 3 && old_resets == 1);
+}
+
 int main(void) {
     log_utils_init();
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxRetain)].fn_ptr = driver_retain;
@@ -423,6 +462,7 @@ int main(void) {
 #if CUDA_VERSION >= 12040
     test_green_contexts();
 #endif
+    test_old_exports();
 
     if (failures) return 1;
     puts("primary context charge tests passed");

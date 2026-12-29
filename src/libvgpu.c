@@ -179,6 +179,13 @@ static void register_cuda_hook(const char *written, const char *exported, void *
 }
 
 #define CUDA_EXPORTED_NAME(function) #function
+/* cuda.h maps these to their _v2 names; the old exports are hooked as well. */
+#undef cuCtxDestroy
+#undef cuDevicePrimaryCtxRelease
+#undef cuDevicePrimaryCtxReset
+CUresult cuCtxDestroy(CUcontext ctx);
+CUresult cuDevicePrimaryCtxRelease(CUdevice dev);
+CUresult cuDevicePrimaryCtxReset(CUdevice dev);
 #define DLSYM_HOOK_FUNC(function) register_cuda_hook(#function, CUDA_EXPORTED_NAME(function), (void *)function)
 
 static void build_cuda_hook_index(void) {
@@ -216,12 +223,15 @@ static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuDevicePrimaryCtxRetain);
     DLSYM_HOOK_FUNC(cuDevicePrimaryCtxSetFlags_v2);
     DLSYM_HOOK_FUNC(cuDevicePrimaryCtxRelease_v2);
+    DLSYM_HOOK_FUNC(cuDevicePrimaryCtxRelease);
     DLSYM_HOOK_FUNC(cuDevicePrimaryCtxReset_v2);
+    DLSYM_HOOK_FUNC(cuDevicePrimaryCtxReset);
     DLSYM_HOOK_FUNC(cuDriverGetVersion);
     DLSYM_HOOK_FUNC(cuDeviceGetTexture1DLinearMaxWidth);
     DLSYM_HOOK_FUNC(cuDeviceSetMemPool);
     DLSYM_HOOK_FUNC(cuFlushGPUDirectRDMAWrites);
     DLSYM_HOOK_FUNC(cuCtxDestroy_v2);
+    DLSYM_HOOK_FUNC(cuCtxDestroy);
     DLSYM_HOOK_FUNC(cuCtxAttach);
     DLSYM_HOOK_FUNC(cuCtxDetach);
     DLSYM_HOOK_FUNC(cuCtxGetApiVersion);
