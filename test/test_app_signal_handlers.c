@@ -143,7 +143,7 @@ static void test_later_handler_wins(void) {
 
 static int run_in_child(void (*test)(void)) {
     int status = 0;
-    pid_t child;
+    pid_t child, waited;
 
     fflush(NULL);
     child = fork();
@@ -153,9 +153,13 @@ static int run_in_child(void (*test)(void)) {
         fflush(NULL);
         _exit(failures == 0 ? 0 : 1);
     }
-    while (child > 0 && waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    if (child < 0) {
+        return 0;
     }
-    return child > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 /* A forked worker registers again, with the handlers it inherited. */
@@ -176,6 +180,38 @@ static void test_forked_worker_suspends_and_resumes(void) {
     expect_suspend_and_resume();
 }
 
+/* The worker takes one signal over from the pair it inherited. */
+static void test_forked_worker_installs_own_handler(void) {
+    ensure_initialized();
+    EXPECT(run_in_child(test_sigusr1_handler_kept));
+    EXPECT(run_in_child(test_sigusr2_handler_kept));
+    expect_suspend_and_resume();
+}
+
+static void worker_resets_sigusr1(void) {
+    signal(SIGUSR1, SIG_DFL);
+    ensure_initialized();
+    expect_suspend_and_resume();
+}
+
+/* A reset signal is unused, so the worker gets the complete pair again. */
+static void test_forked_worker_resets_signal(void) {
+    ensure_initialized();
+    EXPECT(run_in_child(worker_resets_sigusr1));
+}
+
+static void failing_child(void) {
+    failures = 1;
+}
+
+/* While SIGCHLD is ignored the kernel reaps the child, and its exit status is
+ * lost. That must not count as success. */
+static void test_lost_child_status_is_a_failure(void) {
+    EXPECT(!run_in_child(failing_child));
+    signal(SIGCHLD, SIG_IGN);
+    EXPECT(!run_in_child(failing_child));
+}
+
 int main(void) {
     static const struct {
         const char *name;
@@ -189,6 +225,9 @@ int main(void) {
         {"later handler wins", test_later_handler_wins},
         {"forked worker keeps handler", test_forked_worker_keeps_app_handler},
         {"forked worker suspends and resumes", test_forked_worker_suspends_and_resumes},
+        {"forked worker installs own handler", test_forked_worker_installs_own_handler},
+        {"forked worker resets signal", test_forked_worker_resets_signal},
+        {"lost child status is a failure", test_lost_child_status_is_a_failure},
     };
     char cache_path[] = "/tmp/hami-app-signals.XXXXXX";
     int cache_fd = mkstemp(cache_path);
@@ -206,6 +245,8 @@ int main(void) {
         return 1;
     }
     log_utils_init();
+    /* The launcher may have left SIGCHLD ignored; run_in_child needs the status. */
+    signal(SIGCHLD, SIG_DFL);
     /* Each case registers in its own process, as a program does at cuInit. */
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
         int ok = run_in_child(tests[i].run);

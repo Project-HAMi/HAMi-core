@@ -136,10 +136,10 @@ void sig_swap_stub(int signo){
     swap_current_gpu_status(1, 2);
 }
 
-static int signal_is_default(int signo) {
+static int signal_has_handler(int signo, void (*handler)(int)) {
     struct sigaction current;
 
-    return sigaction(signo, NULL, &current) == 0 && current.sa_handler == SIG_DFL;
+    return sigaction(signo, NULL, &current) == 0 && current.sa_handler == handler;
 }
 
 /*
@@ -148,11 +148,25 @@ static int signal_is_default(int signo) {
  * suspend without its resume would block the program's CUDA calls for good.
  * Chaining to the program's handler has the same problem: its own SIGUSR2
  * would suspend it.
+ *
+ * A forked child registers again with the handlers it inherited. If the program
+ * has taken one signal over since, our handler for the other one has to go.
  */
 static void install_status_handlers(void) {
-    if (signal_is_default(SIGUSR1) && signal_is_default(SIGUSR2)) {
+    int resume_is_ours = signal_has_handler(SIGUSR1, sig_restore_stub);
+    int suspend_is_ours = signal_has_handler(SIGUSR2, sig_swap_stub);
+
+    if ((resume_is_ours || signal_has_handler(SIGUSR1, SIG_DFL)) &&
+        (suspend_is_ours || signal_has_handler(SIGUSR2, SIG_DFL))) {
         signal(SIGUSR2, sig_swap_stub);
         signal(SIGUSR1, sig_restore_stub);
+        return;
+    }
+    if (suspend_is_ours) {
+        signal(SIGUSR2, SIG_DFL);
+    }
+    if (resume_is_ours) {
+        signal(SIGUSR1, SIG_DFL);
     }
 }
 
