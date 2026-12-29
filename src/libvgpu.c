@@ -1291,7 +1291,7 @@ void ensure_hostpid() {
     in_hostpid_init = 0;
 }
 
-CUresult cuInit(unsigned int Flags){
+CUresult cuInit(unsigned int Flags) {
     LOG_INFO("Into cuInit");
     if (!cuda_driver_loaded()) return CUDA_ERROR_NOT_INITIALIZED;
     ENSURE_INITIALIZED();

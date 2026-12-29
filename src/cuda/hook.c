@@ -377,7 +377,7 @@ void resolve_cuda_libraries(void **entries) {
             table != NULL ? real_dlsym(table, cuda_library_entry[i].name) : NULL;
         if (!entries[i]) {
             entries[i] = real_dlsym(RTLD_NEXT, cuda_library_entry[i].name);
-            if (!entries[i]){
+            if (!entries[i]) {
                 LOG_INFO("can't find function %s in %s", cuda_library_entry[i].name,cuda_filename);
                 /* Older spellings of these take other arguments; leave the slot empty instead. */
                 if (i == OVERRIDE_cuStreamGetCtx_v2 ||
