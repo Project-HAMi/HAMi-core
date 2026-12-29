@@ -56,6 +56,170 @@ static void test_peak_removal(void) {
     clean();
 }
 
+/** Account an updated executable graph by the allocations of the graph it was updated from. */
+static void test_exec_update_output(int legacy) {
+    CUgraph a = make_graph(), b = make_graph(); CUdeviceptr old_ptr, new_ptr;
+    REQUIRE(add(a, 256, 0, &old_ptr) == CUDA_SUCCESS);
+    REQUIRE(add(b, 512, 0, &new_ptr) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(a);
+    if (legacy) {
+        CUgraphNode error_node; CUgraphExecUpdateResult result;
+        REQUIRE(cuGraphExecUpdate(exec, b, &error_node, &result) == CUDA_SUCCESS);
+    } else {
+        CUgraphExecUpdateResultInfo info;
+        REQUIRE(cuGraphExecUpdate_v2(exec, b, &info) == CUDA_SUCCESS);
+    }
+    REQUIRE(cuGraphDestroy(a) == CUDA_SUCCESS);
+    REQUIRE(cuGraphDestroy(b) == CUDA_SUCCESS);
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    reserved = 512 * MIB;
+    REQUIRE(used == 768 * MIB);
+    REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+    REQUIRE(cuMemFree_v2(new_ptr) == CUDA_SUCCESS);
+    clean();
+}
+
+/** An upload of the old graph is not charged once an update replaces it. */
+static void test_exec_update_after_upload(void) {
+    CUgraph a = make_graph(), b = make_graph(); CUdeviceptr old_ptr, new_ptr;
+    REQUIRE(add(a, 256, 0, &old_ptr) == CUDA_SUCCESS);
+    REQUIRE(add(b, 512, 0, &new_ptr) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(a);
+    REQUIRE(cuGraphUpload(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(used == 768 * MIB);
+    CUgraphExecUpdateResultInfo info;
+    REQUIRE(cuGraphExecUpdate_v2(exec, b, &info) == CUDA_SUCCESS);
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    reserved = 512 * MIB;
+    REQUIRE(used == 768 * MIB);
+    REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+    REQUIRE(cuGraphDestroy(a) == CUDA_SUCCESS);
+    REQUIRE(cuGraphDestroy(b) == CUDA_SUCCESS);
+    REQUIRE(cuMemFree_v2(new_ptr) == CUDA_SUCCESS);
+    clean();
+}
+
+static void update_exec(CUgraphExec exec, CUgraph graph, int legacy) {
+    if (legacy) {
+        CUgraphNode error_node; CUgraphExecUpdateResult result;
+        REQUIRE(cuGraphExecUpdate(exec, graph, &error_node, &result) == CUDA_SUCCESS);
+    } else {
+        CUgraphExecUpdateResultInfo info;
+        REQUIRE(cuGraphExecUpdate_v2(exec, graph, &info) == CUDA_SUCCESS);
+    }
+}
+
+/** Launches of one executable graph run in turn, also across an update and streams. */
+static void test_exec_update_pending_launch(int legacy) {
+    CUgraph a = make_graph();
+    REQUIRE(add(a, 400, 1, NULL) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(a);
+    REQUIRE(cuGraphLaunch(exec, (CUstream)10) == CUDA_SUCCESS);
+    REQUIRE(used == 656 * MIB);
+    update_exec(exec, a, legacy);
+    REQUIRE(cuGraphLaunch(exec, (CUstream)20) == CUDA_SUCCESS);
+    REQUIRE(used == 656 * MIB);
+    destroy(a, exec);
+    clean();
+}
+
+/** Other work queued behind the old launch can still run beside the updated one. */
+static void test_exec_update_beside_other_work(int legacy) {
+    CUgraph a = make_graph(), b = make_graph();
+    REQUIRE(add(a, 400, 1, NULL) == CUDA_SUCCESS);
+    REQUIRE(add(b, 400, 1, NULL) == CUDA_SUCCESS);
+    CUgraphExec x = instantiate(a), y = instantiate(b);
+    REQUIRE(cuGraphLaunch(x, (CUstream)10) == CUDA_SUCCESS);
+    REQUIRE(cuGraphLaunch(y, (CUstream)10) == CUDA_SUCCESS);
+    REQUIRE(used == 656 * MIB);
+    update_exec(x, a, legacy);
+    int before = submissions;
+    REQUIRE(cuGraphLaunch(x, (CUstream)20) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(submissions == before);
+    REQUIRE(used == 656 * MIB);
+    destroy(a, x); destroy(b, y);
+    clean();
+}
+
+/** The old launch's memory stays in use for the work queued behind it on its stream. */
+static void test_exec_update_stream_keeps_old(int legacy) {
+    CUgraph a = make_graph(), b = make_graph(), c = make_graph();
+    REQUIRE(add(a, 512, 1, NULL) == CUDA_SUCCESS);
+    REQUIRE(add(b, 384, 1, NULL) == CUDA_SUCCESS);
+    REQUIRE(add(c, 384, 1, NULL) == CUDA_SUCCESS);
+    CUgraphExec x = instantiate(a), y = instantiate(b);
+    REQUIRE(cuGraphLaunch(x, (CUstream)10) == CUDA_SUCCESS);
+    REQUIRE(cuGraphLaunch(y, (CUstream)10) == CUDA_SUCCESS);
+    REQUIRE(used == 768 * MIB);
+    update_exec(x, c, legacy);
+    int before = submissions;
+    REQUIRE(cuGraphLaunch(x, (CUstream)20) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(submissions == before);
+    REQUIRE(used == 768 * MIB);
+    destroy(a, x); destroy(b, y);
+    REQUIRE(cuGraphDestroy(c) == CUDA_SUCCESS);
+    clean();
+}
+
+/** Updated graphs relaunched on their own stream add no choices to try. */
+static void test_exec_update_same_stream_many(void) {
+    CUgraph g[7]; CUgraphExec x[7];
+    for (int i = 0; i < 7; i++) {
+        g[i] = make_graph();
+        REQUIRE(add(g[i], 320, 1, NULL) == CUDA_SUCCESS);
+        x[i] = instantiate(g[i]);
+        REQUIRE(cuGraphLaunch(x[i], (CUstream)(uintptr_t)(i < 6 ? 10 : 20)) == CUDA_SUCCESS);
+    }
+    REQUIRE(used == 896 * MIB);
+    for (int i = 0; i < 6; i++) {
+        update_exec(x[i], g[i], 0);
+        REQUIRE(cuGraphLaunch(x[i], (CUstream)10) == CUDA_SUCCESS);
+    }
+    update_exec(x[6], g[6], 0);
+    REQUIRE(cuGraphLaunch(x[6], (CUstream)30) == CUDA_SUCCESS);
+    REQUIRE(used == 896 * MIB);
+    for (int i = 0; i < 7; i++) destroy(g[i], x[i]);
+    clean();
+}
+
+/** Many updated graphs with launches pending are still counted once each. */
+static void test_exec_update_many_pending(void) {
+    CUgraph g[7]; CUgraphExec x[7];
+    for (int i = 0; i < 7; i++) {
+        g[i] = make_graph();
+        REQUIRE(add(g[i], 100, 1, NULL) == CUDA_SUCCESS);
+        x[i] = instantiate(g[i]);
+        REQUIRE(cuGraphLaunch(x[i], (CUstream)(uintptr_t)(10 + i)) == CUDA_SUCCESS);
+    }
+    REQUIRE(used == 956 * MIB);
+    for (int i = 0; i < 7; i++) {
+        update_exec(x[i], g[i], 0);
+        REQUIRE(cuGraphLaunch(x[i], (CUstream)(uintptr_t)(30 + i)) == CUDA_SUCCESS);
+    }
+    REQUIRE(used == 956 * MIB);
+    for (int i = 0; i < 7; i++) destroy(g[i], x[i]);
+    clean();
+}
+
+/** Keep the previous accounting when the driver rejects an update. */
+static void test_exec_update_failure(void) {
+    CUgraph a = make_graph(), b = make_graph(); CUdeviceptr ptr;
+    REQUIRE(add(a, 256, 0, &ptr) == CUDA_SUCCESS);
+    REQUIRE(add(b, 512, 0, NULL) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(a);
+    CUgraphExecUpdateResultInfo info;
+    update_result = CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
+    REQUIRE(cuGraphExecUpdate_v2(exec, b, &info) == update_result);
+    update_result = CUDA_SUCCESS;
+    REQUIRE(cuGraphDestroy(b) == CUDA_SUCCESS);
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    reserved = 256 * MIB;
+    destroy(a, exec);
+    REQUIRE(used == 512 * MIB);
+    REQUIRE(cuMemFree_v2(ptr) == CUDA_SUCCESS);
+    clean();
+}
+
 /** Keep a previous charge when the driver cannot confirm that pool backing was freed. */
 static void test_query_failure(void) {
     CUgraph graph = make_graph();
@@ -261,11 +425,22 @@ int main(void) {
     DRIVER(cuCtxGetId, driver_context_id);
     DRIVER(cuCtxPushCurrent_v2, driver_push);
     DRIVER(cuCtxPopCurrent_v2, driver_pop);
+    DRIVER(cuGraphExecUpdate_v2, driver_exec_update);
+    DRIVER(cuGraphExecUpdate, driver_exec_update_legacy);
     test_persistent_and_pending(); test_trim_pressure(); test_futile_trim();
     for (int mode = 0; mode < 3; mode++) test_output_admission(mode);
     test_output_submission_failure(); test_output_host_lifetime();
     test_serial_pool(); test_output_replay(); test_peak_removal();
     test_query_failure(); test_graph_handle_reuse(); test_capture_queries();
+    for (int legacy = 0; legacy < 2; legacy++) test_exec_update_output(legacy);
+    test_exec_update_failure();
+    test_exec_update_after_upload();
+    test_exec_update_many_pending();
+    test_exec_update_same_stream_many();
+    for (int legacy = 0; legacy < 2; legacy++) {
+        test_exec_update_pending_launch(legacy); test_exec_update_beside_other_work(legacy);
+        test_exec_update_stream_keeps_old(legacy);
+    }
     puts("PASS: graph pool reuse, retained backing, cached peaks, and output lifetimes");
     return 0;
 }

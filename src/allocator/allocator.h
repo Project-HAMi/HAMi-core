@@ -382,6 +382,7 @@ int graph_child_begin(CUgraph parent, CUgraph child);
 void graph_child_end(CUgraph parent, CUgraph child, CUresult result);
 void graph_exec_commit(graph_exec_state *state, CUgraphExec exec);
 void graph_exec_discard(graph_exec_state *state);
+void graph_exec_updated(graph_exec_state *state, CUgraphExec exec);
 void graph_exec_destroyed(CUgraphExec exec);
 int graph_exec_reserve(graph_exec_state *state, CUstream stream, int upload);
 int graph_exec_begin(CUgraphExec exec, CUstream stream, int upload, graph_exec_state **out);
