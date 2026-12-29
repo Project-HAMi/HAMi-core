@@ -141,6 +141,47 @@ static void test_exec_update_beside_other_work(int legacy) {
     clean();
 }
 
+/** The old launch's memory stays in use for the work queued behind it on its stream. */
+static void test_exec_update_stream_keeps_old(int legacy) {
+    CUgraph a = make_graph(), b = make_graph(), c = make_graph();
+    REQUIRE(add(a, 512, 1, NULL) == CUDA_SUCCESS);
+    REQUIRE(add(b, 384, 1, NULL) == CUDA_SUCCESS);
+    REQUIRE(add(c, 384, 1, NULL) == CUDA_SUCCESS);
+    CUgraphExec x = instantiate(a), y = instantiate(b);
+    REQUIRE(cuGraphLaunch(x, (CUstream)10) == CUDA_SUCCESS);
+    REQUIRE(cuGraphLaunch(y, (CUstream)10) == CUDA_SUCCESS);
+    REQUIRE(used == 768 * MIB);
+    update_exec(x, c, legacy);
+    int before = submissions;
+    REQUIRE(cuGraphLaunch(x, (CUstream)20) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(submissions == before);
+    REQUIRE(used == 768 * MIB);
+    destroy(a, x); destroy(b, y);
+    REQUIRE(cuGraphDestroy(c) == CUDA_SUCCESS);
+    clean();
+}
+
+/** Updated graphs relaunched on their own stream add no choices to try. */
+static void test_exec_update_same_stream_many(void) {
+    CUgraph g[7]; CUgraphExec x[7];
+    for (int i = 0; i < 7; i++) {
+        g[i] = make_graph();
+        REQUIRE(add(g[i], 320, 1, NULL) == CUDA_SUCCESS);
+        x[i] = instantiate(g[i]);
+        REQUIRE(cuGraphLaunch(x[i], (CUstream)(uintptr_t)(i < 6 ? 10 : 20)) == CUDA_SUCCESS);
+    }
+    REQUIRE(used == 896 * MIB);
+    for (int i = 0; i < 6; i++) {
+        update_exec(x[i], g[i], 0);
+        REQUIRE(cuGraphLaunch(x[i], (CUstream)10) == CUDA_SUCCESS);
+    }
+    update_exec(x[6], g[6], 0);
+    REQUIRE(cuGraphLaunch(x[6], (CUstream)30) == CUDA_SUCCESS);
+    REQUIRE(used == 896 * MIB);
+    for (int i = 0; i < 7; i++) destroy(g[i], x[i]);
+    clean();
+}
+
 /** Many updated graphs with launches pending are still counted once each. */
 static void test_exec_update_many_pending(void) {
     CUgraph g[7]; CUgraphExec x[7];
@@ -395,8 +436,10 @@ int main(void) {
     test_exec_update_failure();
     test_exec_update_after_upload();
     test_exec_update_many_pending();
+    test_exec_update_same_stream_many();
     for (int legacy = 0; legacy < 2; legacy++) {
         test_exec_update_pending_launch(legacy); test_exec_update_beside_other_work(legacy);
+        test_exec_update_stream_keeps_old(legacy);
     }
     puts("PASS: graph pool reuse, retained backing, cached peaks, and output lifetimes");
     return 0;

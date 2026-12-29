@@ -977,8 +977,6 @@ struct graph_exec_state {
     uint64_t free_submitted;
     /* Shared by the states an executable graph has had across updates. */
     uint64_t lineage;
-    struct graph_exec_state *lineage_head;
-    int lineage_size, lineage_pos, lineage_pick, included;
     size_t temporary[CUDA_DEVICE_MAX_COUNT];
     struct graph_exec_state *active_next;
     struct graph_exec_state *next;
@@ -1247,27 +1245,13 @@ static void graph_refresh(void) {
     graph_refresh_pool(0);
 }
 
-/* Choices of one state per executable graph tried before counting them all. */
+/* Stream choices of executable graphs tried before bounding them instead. */
 #define GRAPH_LINEAGE_COMBOS 64
 
-/** Sum, over streams, the largest temporary allocation of the included active states. */
-static void graph_active_sum(size_t *sum) {
+/** Bound active demand by every temporary allocation when bookkeeping memory is short. */
+static void graph_active_all(void) {
     for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) {
-        if (!s->included) continue;
-        graph_exec_state *o;
-        for (o = graph_active; o != s; o = o->active_next) {
-            if (o->included && graph_stream_equal(&s->key, &o->key)) break;
-        }
-        if (o != s) continue;
-        size_t peak[CUDA_DEVICE_MAX_COUNT];
-        memcpy(peak, s->temporary, sizeof(peak));
-        for (o = s->active_next; o != NULL; o = o->active_next) {
-            if (!o->included || !graph_stream_equal(&s->key, &o->key)) continue;
-            for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
-                if (o->temporary[dev] > peak[dev]) peak[dev] = o->temporary[dev];
-            }
-        }
-        for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) sum[dev] += peak[dev];
+        for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) graph_active_bytes[dev] += s->temporary[dev];
     }
 }
 
@@ -1284,63 +1268,120 @@ static void graph_update_cache(void) {
     graph_pending_dirty = 0;
     if (!graph_active_dirty) return;
     memset(graph_active_bytes, 0, sizeof(graph_active_bytes));
-    /* Launches of one executable graph run in turn, also across its updates,
-     * so at most one of its states runs at a time. Each choice of one state
-     * per executable graph is summed like independent work, and the largest
-     * sum is kept. */
-    int combos = 1;
-    for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) {
-        s->lineage_head = s;
-        s->lineage_size = 0;
-        for (graph_exec_state *o = graph_active; o != s; o = o->active_next) {
-            if (s->lineage != 0 && o->lineage == s->lineage) {
-                s->lineage_head = o;
+    graph_active_dirty = 0;
+    int n = 0;
+    for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) n++;
+    if (n == 0) return;
+    /* Graph memory used on a stream stays in use for the stream's later
+     * work, so a stream is charged its largest temporary allocation while
+     * any of its states can run. Launches of one executable graph run in
+     * turn, also across updates, so an executable graph whose states are on
+     * several streams needs only one of those streams at a time. Each choice
+     * of stream is tried and the largest total is kept. */
+    graph_exec_state **state = malloc(n * sizeof(*state));
+    int *ints = malloc(7 * (size_t)n * sizeof(int));
+    size_t (*peak)[CUDA_DEVICE_MAX_COUNT] = malloc(n * sizeof(*peak));
+    if (state == NULL || ints == NULL || peak == NULL) {
+        free(state); free(ints); free(peak);
+        graph_active_all();
+        return;
+    }
+    int *group = ints, *head = ints + n, *start = ints + 2 * n, *count = ints + 3 * n;
+    int *member = ints + 4 * n, *forced = ints + 5 * n, *mark = ints + 6 * n;
+    int groups = 0, i = 0;
+    for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) state[i++] = s;
+    /* Group the states by stream once; unknown streams stay apart. */
+    for (i = 0; i < n; i++) {
+        group[i] = -1;
+        for (int j = 0; j < i; j++) {
+            if (graph_stream_equal(&state[i]->key, &state[j]->key)) {
+                group[i] = group[j];
                 break;
             }
         }
-        s->lineage_pos = s->lineage_head->lineage_size++;
-        if (s->lineage_head != s && combos <= GRAPH_LINEAGE_COMBOS)
-            combos = combos / s->lineage_pos * (s->lineage_pos + 1);
+        if (group[i] < 0) {
+            group[i] = groups;
+            forced[groups] = 0;
+            mark[groups] = 0;
+            memset(peak[groups], 0, sizeof(peak[groups]));
+            groups++;
+        }
+        for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
+            if (state[i]->temporary[dev] > peak[group[i]][dev]) peak[group[i]][dev] = state[i]->temporary[dev];
+        }
+        head[i] = i;
+        for (int j = 0; j < i && state[i]->lineage != 0; j++) {
+            if (state[j]->lineage == state[i]->lineage) {
+                head[i] = head[j];
+                break;
+            }
+        }
+    }
+    /* List the streams of each executable graph. One with a single stream
+     * always keeps that stream in use. */
+    int used = 0, combos = 1;
+    for (i = 0; i < n; i++) {
+        if (head[i] != i) continue;
+        start[i] = used;
+        count[i] = 0;
+        for (int j = i; j < n; j++) {
+            if (head[j] != i) continue;
+            int k;
+            for (k = start[i]; k < used && member[k] != group[j]; k++) {}
+            if (k == used) {
+                member[used++] = group[j];
+                count[i]++;
+            }
+        }
+        if (count[i] == 1) forced[member[start[i]]] = 1;
+        else if (combos <= GRAPH_LINEAGE_COMBOS) combos *= count[i];
+    }
+    size_t base[CUDA_DEVICE_MAX_COUNT] = {0};
+    for (int g = 0; g < groups; g++) {
+        if (!forced[g]) continue;
+        for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) base[dev] += peak[g][dev];
     }
     if (combos > GRAPH_LINEAGE_COMBOS) {
-        /* Too many choices to try. Counting every state as if none were
-         * ordered and counting each executable graph by its largest state
-         * both bound every choice, so the smaller of the two is kept. */
-        size_t unordered[CUDA_DEVICE_MAX_COUNT] = {0};
-        size_t ordered[CUDA_DEVICE_MAX_COUNT] = {0};
-        for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) s->included = 1;
-        graph_active_sum(unordered);
-        for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) {
-            if (s->lineage_head != s) continue;
+        /* Too many choices to try. Counting every stream, and counting each
+         * executable graph by its largest stream beside the streams always
+         * in use, both bound every choice, so the smaller one is kept. */
+        size_t every[CUDA_DEVICE_MAX_COUNT] = {0};
+        size_t each[CUDA_DEVICE_MAX_COUNT];
+        memcpy(each, base, sizeof(each));
+        for (int g = 0; g < groups; g++) {
+            for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) every[dev] += peak[g][dev];
+        }
+        for (i = 0; i < n; i++) {
+            if (head[i] != i || count[i] < 2) continue;
             for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
-                size_t peak = 0;
-                for (graph_exec_state *o = s; o != NULL; o = o->active_next) {
-                    if (o->lineage_head == s && o->temporary[dev] > peak) peak = o->temporary[dev];
+                size_t largest = 0;
+                for (int k = start[i]; k < start[i] + count[i]; k++) {
+                    if (!forced[member[k]] && peak[member[k]][dev] > largest) largest = peak[member[k]][dev];
                 }
-                ordered[dev] += peak;
+                each[dev] += largest;
             }
         }
         for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++)
-            graph_active_bytes[dev] = ordered[dev] < unordered[dev] ? ordered[dev] : unordered[dev];
-        graph_active_dirty = 0;
-        return;
-    }
-    for (int c = 0; c < combos; c++) {
-        int rest = c;
-        for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) {
-            if (s->lineage_head != s || s->lineage_size < 2) continue;
-            s->lineage_pick = rest % s->lineage_size;
-            rest /= s->lineage_size;
+            graph_active_bytes[dev] = each[dev] < every[dev] ? each[dev] : every[dev];
+    } else {
+        for (int c = 0; c < combos; c++) {
+            size_t sum[CUDA_DEVICE_MAX_COUNT];
+            memcpy(sum, base, sizeof(sum));
+            int rest = c;
+            for (i = 0; i < n; i++) {
+                if (head[i] != i || count[i] < 2) continue;
+                int g = member[start[i] + rest % count[i]];
+                rest /= count[i];
+                if (forced[g] || mark[g] == c + 1) continue;
+                mark[g] = c + 1;
+                for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) sum[dev] += peak[g][dev];
+            }
+            for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
+                if (sum[dev] > graph_active_bytes[dev]) graph_active_bytes[dev] = sum[dev];
+            }
         }
-        for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next)
-            s->included = s->lineage_head->lineage_size < 2 || s->lineage_pos == s->lineage_head->lineage_pick;
-        size_t sum[CUDA_DEVICE_MAX_COUNT] = {0};
-        graph_active_sum(sum);
-        for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
-            if (sum[dev] > graph_active_bytes[dev]) graph_active_bytes[dev] = sum[dev];
-        }
     }
-    graph_active_dirty = 0;
+    free(state); free(ints); free(peak);
 }
 
 /** Combine cached pending and active graph demand. */
