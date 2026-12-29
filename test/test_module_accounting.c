@@ -3787,6 +3787,46 @@ static int test_green_context_keeps_its_charges(void) {
     return 0;
 }
 
+/* A first use in a green context whose sample failed waits for the next
+ * sample on the device. Destroying the green context does not drop it: the
+ * driver keeps what the use placed until the primary context goes away, so
+ * the next launch in the primary context charges it once. */
+static int test_green_context_keeps_pending_first_use(void) {
+    CUcontext primary = NULL;
+    CUcontext green = (CUcontext)(uintptr_t)0x3b0;
+    cuuint64_t green_id = (cuuint64_t)(uintptr_t)green;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    REQUIRE(cuDevicePrimaryCtxRetain(&primary, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(chunk_green_context(green, green_id, TEST_DEV) == 0);
+    current_ctx = green;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 96 * MIB;
+    fail_sample_after_launch = 1;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+
+    module_context_destroyed(green, green_id);
+    chunk_green_context_destroyed(green, green_id);
+    current_ctx = primary;
+    /* The code is already there: the primary context shares it. */
+    lib_first_use_size = 0;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 96 * MIB);
+    int samples = nvml_sample_calls;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(nvml_sample_calls == samples);
+    REQUIRE(library_charge() == 96 * MIB);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(cuDevicePrimaryCtxRelease_v2(TEST_DEV) == CUDA_SUCCESS);
+    return 0;
+}
+
 /* When the launch that backs the heap is sampled as a library kernel's first
  * use, the heap charged when it was set is not charged again, also when the
  * sample fails and is resolved later, while a first use that does not back
@@ -5285,6 +5325,8 @@ static int run_tests(void) {
                                      "ctx_set_limit_malloc_heap_first_launch");
     extra_fails += run_isolated_case(test_green_context_keeps_its_charges,
                                      "green_context_keeps_its_charges");
+    extra_fails += run_isolated_case(test_green_context_keeps_pending_first_use,
+                                     "green_context_keeps_pending_first_use");
     REQUIRE(extra_fails == 0);
 
     return 0;

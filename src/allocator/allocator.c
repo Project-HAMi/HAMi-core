@@ -4099,6 +4099,9 @@ void module_pending_set(CUdevice dev, CUmodule handle, const void *kernel, CUcon
         free(record);
         return;
     }
+    /* Keyed like the record it becomes, so a green context's teardown does
+     * not drop memory its primary context still holds. */
+    memory_owner_context(&ctx, &ctx_id);
     lock_module_list();
     module_alloc_entry_t *old = module_pending[dev].record;
     module_pending[dev] = (module_pending_t){1, handle, kernel, ctx, ctx_id, every_context,
@@ -4331,12 +4334,20 @@ uint64_t module_kernel_generation(void) {
     return atomic_load(&module_kernel_gen);
 }
 
+/* A kernel used in a green context is placed in its primary context, so its
+ * uses are kept under the context that owns the memory, like its charge. */
+static void kernel_use_owner(CUcontext *ctx) {
+    cuuint64_t id = graph_context_id(*ctx);
+    memory_owner_context(ctx, &id);
+}
+
 /* Returns 0 if kernel was used in ctx, 1 if not or if its use still waits
  * for the sample that charges it. */
 int module_kernel_unused(const void *kernel, CUcontext ctx, const void **library) {
     if (kernel == NULL || ctx == NULL || atomic_load(&module_kernel_count) == 0) {
         return 0;
     }
+    kernel_use_owner(&ctx);
     int unused = 0;
     lock_module_list();
     module_kernel_entry_t *cur = module_kernels[module_kernel_bucket(kernel)];
@@ -4363,6 +4374,7 @@ static void mark_kernel_use(const void *kernel, CUcontext ctx, int pending) {
     if (kernel == NULL || ctx == NULL) {
         return;
     }
+    kernel_use_owner(&ctx);
     module_kernel_use_t *use = malloc(sizeof(*use));
     lock_module_list();
     module_kernel_entry_t *cur = module_kernels[module_kernel_bucket(kernel)];
