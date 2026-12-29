@@ -81,6 +81,15 @@ static CUresult native_begin_original(CUstream stream) {
     return native_begin(stream, CU_STREAM_CAPTURE_MODE_GLOBAL);
 }
 
+/** Capture into the caller's graph, which the driver reports as the capturing graph. */
+static CUresult native_begin_to_graph(CUstream stream, CUgraph graph, const CUgraphNode *deps,
+                                      const CUgraphEdgeData *data, size_t count, CUstreamCaptureMode mode) {
+    (void)deps; (void)data; (void)count;
+    CUresult res = native_begin(stream, mode);
+    if (res == CUDA_SUCCESS) capture = graph;
+    return res;
+}
+
 /** Simulate terminal and nonterminal native capture results. */
 static CUresult native_end(CUstream stream, CUgraph *graph) {
     (void)stream; end_calls++;
@@ -125,6 +134,20 @@ static void check_failed_end(void) {
     end_result = CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD;
     REQUIRE(cuStreamEndCapture((CUstream)10, &graph) == end_result);
     REQUIRE(graph_capture_token((CUstream)10, &id) == 0 && used == 256 * MIB);
+    end_result = CUDA_SUCCESS;
+}
+
+/** Refund a capture into an existing graph when the driver invalidates it. */
+static void check_capture_to_graph(void) {
+    CUgraph target = (CUgraph)(uintptr_t)500, graph;
+    REQUIRE(cuStreamBeginCaptureToGraph((CUstream)10, target, NULL, NULL, 0,
+                                        CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
+    REQUIRE(capture == target);
+    REQUIRE(graph_record(capture, 0, 100 * MIB, 1, capture_id) == CUDA_SUCCESS);
+    REQUIRE(used == 356 * MIB);
+    end_result = CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    REQUIRE(cuStreamEndCapture((CUstream)10, &graph) == end_result);
+    REQUIRE(used == 256 * MIB);
     end_result = CUDA_SUCCESS;
 }
 
@@ -269,12 +292,13 @@ int main(void) {
     cuda_library_entry[OVERRIDE_cuDeviceGetMemPool].fn_ptr = native_pool;
     cuda_library_entry[OVERRIDE_cuMemPoolGetAttribute].fn_ptr = native_attribute;
     cuda_library_entry[OVERRIDE_cuStreamBeginCapture].fn_ptr = native_begin_original;
+    cuda_library_entry[OVERRIDE_cuStreamBeginCaptureToGraph].fn_ptr = native_begin_to_graph;
     CUgraph graph;
     REQUIRE(cuStreamBeginCapture((CUstream)10) == CUDA_SUCCESS);
     REQUIRE(cuStreamEndCapture((CUstream)10, &graph) == CUDA_SUCCESS);
     REQUIRE(cuStreamBeginCapture_ptsz(NULL) == CUDA_SUCCESS);
     REQUIRE(cuStreamEndCapture_ptsz(NULL, &graph) == CUDA_SUCCESS);
-    check_failed_end(); check_thread_identity(); check_context_identity();
+    check_failed_end(); check_capture_to_graph(); check_thread_identity(); check_context_identity();
     check_context_failure(); check_transition_serialization();
     puts("PASS: capture identity, terminal errors, and allocation transition ordering");
     return 0;

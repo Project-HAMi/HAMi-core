@@ -244,6 +244,8 @@ typedef enum {
     CUDA_OVERRIDE_ENUM(cuMemRelease),
     CUDA_OVERRIDE_ENUM(cuMemMap),
     CUDA_OVERRIDE_ENUM(cuStreamBeginCapture_v2),
+    CUDA_OVERRIDE_ENUM(cuStreamBeginCaptureToGraph),
+    CUDA_OVERRIDE_ENUM(cuStreamBeginCaptureToGraph_ptsz),
     CUDA_OVERRIDE_ENUM(cuStreamEndCapture),
     CUDA_OVERRIDE_ENUM(cuStreamEndCapture_ptsz),
     CUDA_OVERRIDE_ENUM(cuMemUnmap),
@@ -410,6 +412,11 @@ CUresult cuGraphExecKernelNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNod
 
 #undef cuStreamBeginCapture
 CUresult cuStreamBeginCapture_v2(CUstream stream, CUstreamCaptureMode mode);
+#undef cuStreamBeginCaptureToGraph
+CUresult cuStreamBeginCaptureToGraph(CUstream stream, CUgraph graph, const CUgraphNode *deps,
+                                     const CUgraphEdgeData *data, size_t count, CUstreamCaptureMode mode);
+CUresult cuStreamBeginCaptureToGraph_ptsz(CUstream stream, CUgraph graph, const CUgraphNode *deps,
+                                          const CUgraphEdgeData *data, size_t count, CUstreamCaptureMode mode);
 #undef cuStreamEndCapture
 CUresult cuStreamEndCapture(CUstream stream, CUgraph *graph);
 

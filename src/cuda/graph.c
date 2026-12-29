@@ -804,6 +804,21 @@ CUresult cuStreamBeginCapture_v2(CUstream stream, CUstreamCaptureMode mode) {
     return begin_capture((cuda_sym_t)CUDA_FIND_ENTRY(cuda_library_entry, cuStreamBeginCapture_v2), stream, mode, 0);
 }
 
+/** Track a capture into an existing graph like any other capture, so its end settles the charges. */
+CUresult cuStreamBeginCaptureToGraph(CUstream stream, CUgraph graph, const CUgraphNode *deps,
+                                     const CUgraphEdgeData *data, size_t count, CUstreamCaptureMode mode) {
+    pthread_mutex_lock(&mutex);
+    uint64_t token;
+    CUresult res = graph_capture_prepare(stream, mode, &token);
+    if (res == CUDA_SUCCESS) {
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuStreamBeginCaptureToGraph, stream, graph, deps, data,
+                                 count, mode);
+        graph_capture_started(token, res);
+    }
+    pthread_mutex_unlock(&mutex);
+    return res;
+}
+
 
 /** Release capture protection and finalize charges once native capture terminates. */
 static CUresult end_capture(cuda_sym_t end, CUstream stream, CUgraph *graph, int per_thread) {
@@ -960,6 +975,13 @@ CUresult cuGraphUpload_ptsz(CUgraphExec exec, CUstream stream) {
 /** Begin capture with per-thread NULL-stream semantics. */
 CUresult cuStreamBeginCapture_v2_ptsz(CUstream stream, CUstreamCaptureMode mode) {
     return cuStreamBeginCapture_v2(stream == NULL ? CU_STREAM_PER_THREAD : stream, mode);
+}
+
+/** Begin a capture into an existing graph with per-thread NULL-stream semantics. */
+CUresult cuStreamBeginCaptureToGraph_ptsz(CUstream stream, CUgraph graph, const CUgraphNode *deps,
+                                          const CUgraphEdgeData *data, size_t count, CUstreamCaptureMode mode) {
+    return cuStreamBeginCaptureToGraph(stream == NULL ? CU_STREAM_PER_THREAD : stream, graph, deps, data,
+                                       count, mode);
 }
 
 
