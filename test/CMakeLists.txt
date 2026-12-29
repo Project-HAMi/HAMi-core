@@ -542,6 +542,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_library_loader_null")
         target_link_libraries(${TEST_TARGET_NAME} -lpthread -ldl)
     elseif (TEST_TARGET_NAME STREQUAL "bench_cuda_symbol_lookup"
+            OR TEST_TARGET_NAME STREQUAL "test_legacy_context_api"
             OR TEST_TARGET_NAME STREQUAL "test_wsl_loader_init")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -ldl -lcuda)
     elseif (TEST_TARGET_NAME STREQUAL "test_lazy_hostpid")
@@ -826,6 +827,11 @@ add_test(NAME rate_limiter_recent_kernel
     COMMAND test_rate_limiter_recent_kernel)
 set_tests_properties(rate_limiter_recent_kernel PROPERTIES TIMEOUT 20)
 if (TARGET vgpu)
+    add_test(NAME legacy_context_api COMMAND test_legacy_context_api)
+    set_tests_properties(legacy_context_api PROPERTIES
+        ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>"
+        TIMEOUT 60 SKIP_RETURN_CODE 77)
+    add_dependencies(test_legacy_context_api vgpu)
     add_test(NAME vgpu_needed
         COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vgpu_needed.sh $<TARGET_FILE:vgpu>)
     set_tests_properties(vgpu_needed PROPERTIES TIMEOUT 10)
