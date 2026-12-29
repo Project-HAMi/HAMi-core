@@ -498,7 +498,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
     elseif (TEST_TARGET_NAME STREQUAL "test_dlsym_rtld_next")
         target_link_libraries(${TEST_TARGET_NAME}
             -ldl dlsym_rtld_next_caller)
-    elseif (TEST_TARGET_NAME STREQUAL "test_nvml_v2_signatures"
+    elseif (TEST_TARGET_NAME STREQUAL "test_nvml_usage_helper"
+            OR TEST_TARGET_NAME STREQUAL "test_nvml_v2_signatures"
             OR TEST_TARGET_NAME STREQUAL "test_nvml_meminfo_null"
             OR TEST_TARGET_NAME STREQUAL "test_allocator_lock"
             OR TEST_TARGET_NAME STREQUAL "test_allocator_index"
@@ -574,6 +575,10 @@ target_compile_options(test_exited_slot_usage_procfs PRIVATE
 set_target_properties(test_exited_slot_usage_procfs PROPERTIES
     LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections")
 target_link_libraries(test_exited_slot_usage_procfs -lrt -lpthread)
+
+foreach(scenario init lookup success)
+    add_test(NAME nvml_usage_helper_${scenario} COMMAND test_nvml_usage_helper ${scenario})
+endforeach()
 
 add_test(NAME build_path_spaces
     COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_build_path_spaces.sh" "${CMAKE_SOURCE_DIR}/build.sh")
