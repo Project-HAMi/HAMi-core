@@ -135,12 +135,18 @@ int remove_chunk_only(CUdeviceptr address) {
     return address == 0 ? -1 : 0;
 }
 
-int vmm_handle_created(CUmemGenericAllocationHandle handle, size_t bytes, CUdevice dev) {
-    if (handle == 0 || bytes != 4096 || dev < 0) {
-        return -1;
-    }
-    g_vmm_created_calls++;
-    return 0;
+struct vmm_handle_entry { CUdevice dev; size_t bytes; };
+
+vmm_handle_entry *vmm_create_begin(size_t bytes, CUdevice dev) {
+    static vmm_handle_entry entry;
+    entry.dev = dev;
+    entry.bytes = bytes;
+    return &entry;
+}
+
+void vmm_create_end(vmm_handle_entry *pending, const CUmemGenericAllocationHandle *handle) {
+    if (handle != NULL && *handle != 0 && pending->bytes == 4096 && pending->dev >= 0)
+        g_vmm_created_calls++;
 }
 
 static CUresult stub_cuLaunchKernelEx(const CUlaunchConfig *config,

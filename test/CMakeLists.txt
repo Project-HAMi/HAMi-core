@@ -946,7 +946,7 @@ add_test(NAME cuda_null_args COMMAND test_cuda_null_args)
 set_tests_properties(cuda_null_args PROPERTIES TIMEOUT 10
     FAIL_REGULAR_EXPRESSION "cuMemAddressReserve:1000 12345678|cuMemPoolGetAttribute .*9876543210")
 
-target_link_options(test_mem_create_device PRIVATE "-Wl,--wrap=epoll_create1")
+target_link_options(test_mem_create_device PRIVATE "-Wl,--wrap=epoll_create1,--wrap=calloc,--wrap=malloc")
 add_test(NAME mem_create_device COMMAND test_mem_create_device)
 set_tests_properties(mem_create_device PROPERTIES TIMEOUT 10)
 

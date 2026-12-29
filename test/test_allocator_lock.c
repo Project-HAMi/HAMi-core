@@ -108,9 +108,12 @@ static void *worker_vmm_lifecycle(void *arg) {
         if (add_chunk_only(h, CHUNK_SIZE, 0) != 0) {
             return &worker_error;
         }
-        if (remove_chunk_only(h) != 0 || vmm_handle_created(h, CHUNK_SIZE, 0) != 0) {
+        if (remove_chunk_only(h) != 0) {
             return &worker_error;
         }
+        vmm_handle_entry *pending = vmm_create_begin(CHUNK_SIZE, 0);
+        if (pending == NULL) return &worker_error;
+        vmm_create_end(pending, &h);
         vmm_handle_released(h);
     }
     return NULL;

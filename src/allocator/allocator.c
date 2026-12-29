@@ -832,22 +832,30 @@ static void vmm_maybe_drop(vmm_handle_entry *h) {
     free(h);
 }
 
-int vmm_handle_created(CUmemGenericAllocationHandle handle, size_t bytes, CUdevice dev) {
+vmm_handle_entry *vmm_create_begin(size_t bytes, CUdevice dev) {
     vmm_handle_entry *h = calloc(1, sizeof(*h));
-    if (h == NULL) return -1;
+    if (h == NULL) return NULL;
     h->allocation = malloc(sizeof(*h->allocation));
     if (h->allocation == NULL) {
         free(h);
-        return -1;
+        return NULL;
     }
     *h->allocation = (vmm_allocation){.dev = dev, .bytes = bytes, .handles = 1, .exports = -1};
-    h->handle = handle;
     h->refs = 1;
+    return h;
+}
+
+void vmm_create_end(vmm_handle_entry *pending, const CUmemGenericAllocationHandle *handle) {
+    if (handle == NULL) {
+        vmm_put_allocation(pending->allocation);
+        free(pending);
+        return;
+    }
+    pending->handle = *handle;
     pthread_mutex_lock(&vmm_mutex);
-    h->next = vmm_handles;
-    vmm_handles = h;
+    pending->next = vmm_handles;
+    vmm_handles = pending;
     pthread_mutex_unlock(&vmm_mutex);
-    return 0;
 }
 
 /* An epoll registration identifies both the fd number and the open file.
