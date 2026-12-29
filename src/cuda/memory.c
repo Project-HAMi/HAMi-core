@@ -1392,26 +1392,25 @@ CUresult cuMemCreate ( CUmemGenericAllocationHandle* handle, size_t size, const 
         }
     }
 #endif
+    vmm_handle_entry *pending = NULL;
     if (do_oom_check) {
         memory_op_enter();
-    }
-    if (do_oom_check && reserve_device_memory(dev, size) != 0) {
-        memory_op_leave();
-        return CUDA_ERROR_OUT_OF_MEMORY;
+        if (reserve_device_memory(dev, size) != 0) {
+            memory_op_leave();
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        /* Once CUDA creates the handle, publishing it must not need memory. */
+        pending = vmm_create_begin(size, dev);
+        if (pending == NULL) {
+            release_device_memory(dev, size);
+            memory_op_leave();
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
     }
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,
         cuMemCreate, handle, size, prop, flags);
-    if (do_oom_check) {
-        if (res == CUDA_SUCCESS) {
-            if (vmm_handle_created(*handle, size, dev) != 0) {
-                CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemRelease, *handle);
-                release_device_memory(dev, size);
-                memory_op_leave();
-                return CUDA_ERROR_OUT_OF_MEMORY;
-            }
-        } else {
-            release_device_memory(dev, size);
-        }
+    if (pending != NULL) {
+        vmm_create_end(pending, res == CUDA_SUCCESS ? handle : NULL);
         memory_op_leave();
     }
     return res;
