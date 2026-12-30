@@ -407,8 +407,11 @@ CUresult cuDevicePrimaryCtxSetFlags_v2( CUdevice dev, unsigned int  flags ){
     return CUDA_OVERRIDE_CALL(cuda_library_entry,cuDevicePrimaryCtxSetFlags_v2,dev,flags);
 }
 
-/** Release a primary context and retire graph accounting once it becomes inactive. */
-CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
+typedef CUresult (*primary_teardown_fn)(CUdevice dev);
+
+/** Release a primary context and retire graph accounting once it becomes inactive.
+ * driver_release is the driver entry point the caller asked for. */
+static CUresult release_primary_context(CUdevice dev, primary_teardown_fn driver_release) {
     int lease_fd = -1;
     primary_context_locks_t locks;
     CUresult res;
@@ -433,7 +436,7 @@ CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
     if (tearing_down) module_teardown_begin();
     pthread_cleanup_push(end_teardown_cleanup, &tearing_down);
     graph_primary_context_prepare_release(dev);
-    res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuDevicePrimaryCtxRelease_v2,dev);
+    res = driver_release(dev);
     driver_admission_release(&lease_fd);
     if (res == CUDA_SUCCESS) {
         unsigned int flags;
@@ -465,11 +468,15 @@ CUresult cuDevicePrimaryCtxRelease_v2( CUdevice dev ){
 }
 
 
-typedef CUresult (*primary_reset_fn)(CUdevice dev);
+CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
+    return release_primary_context(
+        dev, (primary_teardown_fn)CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxRelease_v2));
+}
+
 
 /* Reset a primary context and retire its previous accounting generation.
  * legacy is the driver's pre-11.0 cuDevicePrimaryCtxReset, or NULL for _v2. */
-static CUresult reset_primary_context(CUdevice dev, primary_reset_fn legacy) {
+static CUresult reset_primary_context(CUdevice dev, primary_teardown_fn legacy) {
     int lease_fd = -1;
     primary_context_locks_t locks;
     CUresult res;
@@ -496,9 +503,11 @@ static CUresult reset_primary_context(CUdevice dev, primary_reset_fn legacy) {
         res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuDevicePrimaryCtxReset_v2, dev);
     }
     driver_admission_release(&lease_fd);
-    // The driver keeps its retain count across a reset, so the count here
-    // stays as it is and releases after the reset count down as before.
+    // The _v2 reset keeps the driver's retain count, so releases after it
+    // count down as before. The legacy reset clears it.
     if (res == CUDA_SUCCESS) {
+        if (legacy != NULL && dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT)
+            __atomic_store_n(&primary_context_retains[dev], 0, __ATOMIC_RELAXED);
         // The reset destroys the context itself, which then holds no memory
         // until a retain brings it back; that retain charges it again. A
         // refund that fails keeps the charge, so the retain adds nothing.
@@ -524,7 +533,7 @@ CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
 }
 
 /* The driver's legacy reset, as found by the last cuGetProcAddress for it. */
-static primary_reset_fn native_legacy_reset;
+static primary_teardown_fn native_legacy_reset;
 
 static CUresult legacy_primary_context_reset(CUdevice dev) {
     return reset_primary_context(dev, __atomic_load_n(&native_legacy_reset, __ATOMIC_ACQUIRE));
@@ -536,7 +545,7 @@ static CUresult legacy_primary_context_reset(CUdevice dev) {
  * context was charged. */
 void *primary_context_reset_legacy(void *native) {
     if (native == NULL) return NULL;
-    __atomic_store_n(&native_legacy_reset, (primary_reset_fn)native, __ATOMIC_RELEASE);
+    __atomic_store_n(&native_legacy_reset, (primary_teardown_fn)native, __ATOMIC_RELEASE);
     return (void *)legacy_primary_context_reset;
 }
 
@@ -844,21 +853,24 @@ CUresult cuCtxCreate_v4(CUcontext* pctx, CUctxCreateParams* ctxCreateParams, uns
 }
 
 
-/** Destroy a context and retire graph charges for its recorded generation. */
-CUresult cuCtxDestroy_v2 ( CUcontext ctx ){
+typedef CUresult (*context_destroy_fn)(CUcontext ctx);
+
+/** Destroy a context and retire graph charges for its recorded generation.
+ * driver_destroy is the driver entry point the caller asked for. */
+static CUresult destroy_context(CUcontext ctx, context_destroy_fn driver_destroy) {
     CUresult res;
     int loads_locked = lock_module_loads();
     pthread_cleanup_push(unlock_module_loads_cleanup, &loads_locked);
     pthread_mutex_t *legacy = legacy_context_lock();
     pthread_cleanup_push(unlock_legacy_context_cleanup, legacy);
     cuuint64_t id = graph_context_id(ctx);
-    LOG_DEBUG("into cuCtxDestroy_v2 ctx=%p",ctx);
+    LOG_DEBUG("into cuCtxDestroy ctx=%p",ctx);
     memory_op_enter();
     pthread_cleanup_push(leave_ctx_memory_op_cleanup, NULL);
     module_teardown_begin();
     pthread_cleanup_push(end_teardown_cleanup, NULL);
     graph_context_prepare_destroy(ctx, id);
-    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxDestroy_v2, ctx);
+    res = driver_destroy(ctx);
     if (res == CUDA_SUCCESS) {
         graph_context_destroyed(ctx, id);
         module_context_destroyed(ctx, id);
@@ -871,6 +883,12 @@ CUresult cuCtxDestroy_v2 ( CUcontext ctx ){
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     return res;
+}
+
+
+CUresult cuCtxDestroy_v2(CUcontext ctx) {
+    return destroy_context(
+        ctx, (context_destroy_fn)CUDA_FIND_ENTRY(cuda_library_entry, cuCtxDestroy_v2));
 }
 
 
@@ -1018,4 +1036,29 @@ CUresult cuCtxDetach(CUcontext ctx) {
     pthread_cleanup_pop(1);
     pthread_cleanup_pop(1);
     return res;
+}
+
+/* The driver still exports the names cuda.h maps to _v2 today. A program that
+ * looks them up by name frees the same memory, so they run the same cleanup.
+ * They keep the driver's old entry points, which are stricter: the old
+ * cuCtxDestroy refuses a context that is not current to the caller. */
+#undef cuDevicePrimaryCtxRelease
+CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
+    void *driver = CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxRelease);
+    if (driver == NULL) return CUDA_ERROR_NOT_SUPPORTED;
+    return release_primary_context(dev, (primary_teardown_fn)driver);
+}
+
+#undef cuDevicePrimaryCtxReset
+CUresult cuDevicePrimaryCtxReset(CUdevice dev) {
+    void *driver = CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxReset);
+    if (driver == NULL) return CUDA_ERROR_NOT_SUPPORTED;
+    return reset_primary_context(dev, (primary_teardown_fn)driver);
+}
+
+#undef cuCtxDestroy
+CUresult cuCtxDestroy(CUcontext ctx) {
+    void *driver = CUDA_FIND_ENTRY(cuda_library_entry, cuCtxDestroy);
+    if (driver == NULL) return CUDA_ERROR_NOT_SUPPORTED;
+    return destroy_context(ctx, (context_destroy_fn)driver);
 }
