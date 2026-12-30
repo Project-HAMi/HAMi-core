@@ -147,7 +147,7 @@ static CUresult native_allocate(CUdeviceptr *ptr, size_t size, CUstream stream) 
     (void)size; (void)stream; native_calls++;
     if (compete) competing_result = reserve_device_memory(0, 400 * MIB);
     if (native_result != CUDA_SUCCESS) return native_result;
-    *ptr = ++serial * MIB; nodes++;
+    *ptr = ++serial * 1024 * MIB; nodes++;
     return CUDA_SUCCESS;
 }
 

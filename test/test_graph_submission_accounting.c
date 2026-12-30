@@ -331,7 +331,7 @@ static void test_owned_child_admission(void) {
     REQUIRE(nodes == before && used == 656 * MIB);
     REQUIRE(add(root, 300, 1, NULL) == CUDA_SUCCESS);
     before = nodes;
-    REQUIRE(add(root, 100, 1, NULL) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(add(root, 350, 1, NULL) == CUDA_ERROR_OUT_OF_MEMORY);
     REQUIRE(nodes == before && used == 956 * MIB);
     REQUIRE(cuGraphDestroy(root) == CUDA_SUCCESS); clean();
 
@@ -780,7 +780,7 @@ static void test_output_reuses_temporary_address(int async, int temporaries) {
         REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
         for (int replay = 0; replay < 2; replay++) {
             REQUIRE(cuGraphLaunch(exec, stream) == CUDA_SUCCESS);
-            REQUIRE(used == 512 * MIB + bytes);
+            REQUIRE(used == 256 * MIB + (reuse ? 1 : 2) * bytes);
             REQUIRE(cuStreamSynchronize(stream) == CUDA_SUCCESS);
             size_t before = used;
             free_result = CUDA_ERROR_INVALID_VALUE;
@@ -790,12 +790,12 @@ static void test_output_reuses_temporary_address(int async, int temporaries) {
             free_output(&output);
             REQUIRE(cuStreamSynchronize(stream) == CUDA_SUCCESS);
             REQUIRE(cuDeviceGraphMemTrim(0) == CUDA_SUCCESS);
-            REQUIRE(used == (reuse ? 256 : 512) * MIB);
-            CUresult admission = reserve_device_memory(0, 640 * MIB);
+            REQUIRE(used == 256 * MIB + (reuse ? 0 : bytes));
+            CUresult admission = reserve_device_memory(0, 768 * MIB);
             REQUIRE(admission == (reuse ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY));
             if (reuse) {
                 REQUIRE(cuGraphLaunch(exec, stream) == CUDA_ERROR_OUT_OF_MEMORY);
-                release_device_memory(0, 640 * MIB);
+                release_device_memory(0, 768 * MIB);
             }
         }
         REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
@@ -817,9 +817,62 @@ static void test_failed_capture_free_query(void) {
     capture_info_result = CUDA_ERROR_UNKNOWN;
     REQUIRE(cuMemFreeAsync(ptr, stream) == CUDA_SUCCESS);
     capture_info_result = CUDA_SUCCESS;
-    REQUIRE(used == 768 * MIB);
+    REQUIRE(used == 512 * MIB);
     REQUIRE(cuStreamEndCapture(stream, &graph) == CUDA_SUCCESS);
     REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
+    clean();
+}
+
+/** Temporaries that take turns at one address are charged once (issue #622). If the driver places
+ * the last allocation elsewhere and it does not fit, the launch is refused. */
+static void test_sequential_temporaries(int elsewhere, int output) {
+    CUstream stream = (CUstream)10;
+    CUgraph graph;
+    int before = refusals;
+    REQUIRE(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
+    for (int i = 0; i < 4; i++) {
+        CUdeviceptr ptr = (elsewhere && i == 3 ? 256 + 390 : 256) * MIB;
+        REQUIRE(graph_record(capturing, 0, 400 * MIB, ptr, capture_id) == CUDA_SUCCESS);
+        if (!output || i < 3) REQUIRE(cuMemFreeAsync(ptr, stream) == CUDA_SUCCESS);
+        if (i < 3) REQUIRE(used == 656 * MIB);
+    }
+    /* 10 MiB of the last allocation overlap the freed memory; all 400 are uncharged. */
+    size_t charged = (elsewhere ? 646 : 656) * MIB;
+    REQUIRE(used == charged && refusals == before);
+    REQUIRE(cuStreamEndCapture(stream, &graph) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(graph);
+    REQUIRE(cuGraphLaunch(exec, stream) == (elsewhere ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
+    REQUIRE(used == charged && refusals == before + elsewhere);
+    REQUIRE(cuStreamSynchronize(stream) == CUDA_SUCCESS);
+    if (output && !elsewhere) REQUIRE(cuMemFree(256 * MIB) == CUDA_SUCCESS);
+    destroy(graph, exec);
+    clean();
+}
+
+/** Allocations that overlap freed memory only partly add just their new bytes. */
+static void test_partial_reuse(void) {
+    static const struct { size_t at, mib, charged; } steps[] = {
+        {0, 300, 300}, {300, 100, 400}, {200, 150, 400}, {350, 200, 550}, {0, 550, 550}, {50, 550, 600},
+    };
+    CUstream stream = (CUstream)10;
+    CUgraph graph;
+    REQUIRE(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        CUdeviceptr ptr = (4096 + steps[i].at) * MIB;
+        REQUIRE(graph_record(capturing, 0, steps[i].mib * MIB, ptr, capture_id) == CUDA_SUCCESS);
+        REQUIRE(cuMemFreeAsync(ptr, stream) == CUDA_SUCCESS);
+        REQUIRE(used == (256 + steps[i].charged) * MIB);
+    }
+    REQUIRE(cuStreamEndCapture(stream, &graph) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(graph);
+    REQUIRE(cuGraphLaunch(exec, stream) == CUDA_SUCCESS);
+    REQUIRE(used == 856 * MIB);
+    /* An allocation the driver rejects leaves the charge alone. */
+    add_result = CUDA_ERROR_INVALID_VALUE;
+    REQUIRE(add(graph, 400, 1, NULL) == add_result);
+    add_result = CUDA_SUCCESS;
+    REQUIRE(used == 856 * MIB);
+    destroy(graph, exec);
     clean();
 }
 
@@ -834,6 +887,8 @@ static void test_output_frees(void) {
     }
     test_output_address_reuse();
     test_failed_capture_free_query();
+    for (int i = 0; i < 4; i++) test_sequential_temporaries(i & 1, i >> 1);
+    test_partial_reuse();
 }
 
 /** Perform one stream or context synchronization in a test thread. */

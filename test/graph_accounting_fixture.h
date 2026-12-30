@@ -94,7 +94,8 @@ unsigned int cuda_to_nvml_map(unsigned int dev) { return dev; }
 uint64_t get_current_device_memory_limit(const int dev) { REQUIRE(dev == 0); return 1024 * MIB; }
 size_t get_gpu_memory_usage(const int dev) { REQUIRE(dev == 0); return used; }
 int clear_proc_slot_nolock(int force) { (void)force; return 0; }
-void count_memory_refusal(int dev) { (void)dev; }
+static int refusals;
+void count_memory_refusal(int dev) { (void)dev; refusals++; }
 int add_gpu_device_memory_usage(int32_t pid, int dev, size_t bytes, int type) {
     (void)pid; (void)type; REQUIRE(dev == 0); used += bytes; return 0;
 }
@@ -112,7 +113,7 @@ static CUresult driver_add(CUgraphNode *node, CUgraph graph, const CUgraphNode *
     if (add_result != CUDA_SUCCESS) return add_result;
     nodes++;
     *node = (CUgraphNode)++serial;
-    params->dptr = ++serial * MIB;
+    params->dptr = ++serial * 1024 * MIB;
     graph_nodes[(uintptr_t)*node].graph = graph;
     graph_nodes[(uintptr_t)*node].type = CU_GRAPH_NODE_TYPE_MEM_ALLOC;
     return CUDA_SUCCESS;

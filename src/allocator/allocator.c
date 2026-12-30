@@ -1066,6 +1066,7 @@ struct graph_charge_entry {
     CUdevice dev;
     size_t size;
     CUdeviceptr ptr;
+    CUdeviceptr start, end;  /* charged part, shrinks when a later allocation reuses it */
     cuuint64_t capid;    /* stream capture it was recorded in, 0 for explicit nodes */
     int capturing;       /* that capture has not ended yet */
     int has_free;
@@ -1577,7 +1578,9 @@ static unsigned int graph_trim_mask(int dev, size_t addon) {
     return mask;
 }
 
-/** Apply cached graph demand changes under the shared quota lock. */
+/** Apply cached graph demand changes under the shared quota lock. GRAPH_TRY checks
+ *  the limit without counting a refusal. */
+#define GRAPH_TRY 2
 static int graph_rebalance(int check) {
     graph_update_cache();
     int ret = 0;
@@ -1587,7 +1590,7 @@ static int graph_rebalance(int check) {
         if (want > have) {
             if (check) {
                 if (reserve_device_memory_impl(dev, want - have) != 0) {
-                    count_memory_refusal(dev);
+                    if (check != GRAPH_TRY) count_memory_refusal(dev);
                     ret = CUDA_ERROR_OUT_OF_MEMORY;
                     continue;
                 }
@@ -1670,7 +1673,6 @@ int graph_alloc_begin(CUgraph graph, CUdevice dev, size_t size, cuuint64_t capid
     g->graph = graph;
     g->dev = dev;
     g->size = size;
-    g->held = 1;
     g->capid = capid;
     g->capturing = capturing;
     graph_lock();
@@ -1697,7 +1699,9 @@ int graph_alloc_begin(CUgraph graph, CUdevice dev, size_t size, cuuint64_t capid
     group->refs++;
     group->total[dev] += size;
     graph_total[dev] += size;
-    graph_pending_add(group, dev, size);
+    /* It may reuse memory the graph has freed; graph_alloc_end() tells by the address. */
+    g->held = group->temporary[dev] < size;
+    if (g->held) graph_pending_add(group, dev, size);
     g->next = graph_charges;
     graph_charges = g;
     if (!capturing) graph_refresh();
@@ -1719,6 +1723,28 @@ void graph_alloc_end(graph_charge_entry *entry, CUdeviceptr ptr, CUresult result
     graph_lock();
     if (result == CUDA_SUCCESS) {
         entry->ptr = ptr;
+        entry->start = ptr;
+        entry->end = ptr + entry->size;
+        /* The graph reuses freed memory at its old address. Charge it to the newest allocation only. */
+        for (graph_charge_entry *g = entry->next; g != NULL; g = g->next) {
+            if (g->group != entry->group || g->dev != entry->dev || !g->has_free || g->resident ||
+                g->start >= entry->end || g->end <= entry->start) continue;
+            if (entry->start <= g->start) g->start = entry->end < g->end ? entry->end : g->end;
+            else if (entry->end >= g->end) g->end = entry->start;
+            size_t bytes = g->size - (g->end - g->start);
+            if (g->held) graph_pending_remove(g->group, g->dev, bytes);
+            g->group->total[g->dev] -= bytes;
+            g->group->temporary[g->dev] -= bytes;
+            graph_total[g->dev] -= bytes;
+            g->size -= bytes;
+        }
+        graph_entry_update(entry);
+        if (graph_rebalance(GRAPH_TRY) != 0) {
+            /* Not reused and over the limit: the launch check refuses the graph. */
+            entry->freed = 1;
+            graph_entry_update(entry);
+            graph_rebalance(0);
+        }
     } else {
         int capturing = entry->capturing;
         graph_drop_entry(entry);
