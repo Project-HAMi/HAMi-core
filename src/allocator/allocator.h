@@ -382,6 +382,7 @@ int graph_child_begin(CUgraph parent, CUgraph child);
 void graph_child_end(CUgraph parent, CUgraph child, CUresult result);
 void graph_exec_commit(graph_exec_state *state, CUgraphExec exec);
 void graph_exec_discard(graph_exec_state *state);
+void graph_exec_updated(graph_exec_state *state, CUgraphExec exec);
 void graph_exec_destroyed(CUgraphExec exec);
 int graph_exec_reserve(graph_exec_state *state, CUstream stream, int upload);
 int graph_exec_begin(CUgraphExec exec, CUstream stream, int upload, graph_exec_state **out);
@@ -427,7 +428,10 @@ void chunk_green_context_destroyed(CUcontext ctx, cuuint64_t id);
 /* VMM accounting: the charge from cuMemCreate is dropped only after the
  * handle is fully released and all of its mappings are unmapped. */
 typedef struct vmm_handle_entry vmm_handle_entry;
-int vmm_handle_created(CUmemGenericAllocationHandle handle, size_t bytes, CUdevice dev);
+/* Prepare after quota reservation. Pass NULL to vmm_create_end on driver
+ * failure to discard the private records and refund the reservation. */
+vmm_handle_entry *vmm_create_begin(size_t bytes, CUdevice dev);
+void vmm_create_end(vmm_handle_entry *pending, const CUmemGenericAllocationHandle *handle);
 void vmm_handle_exported(CUmemGenericAllocationHandle handle, int fd);
 int vmm_import_begin(int fd, vmm_handle_entry **out);
 void vmm_import_end(vmm_handle_entry *pending, CUmemGenericAllocationHandle handle, int imported);

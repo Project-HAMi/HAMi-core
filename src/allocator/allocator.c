@@ -832,22 +832,30 @@ static void vmm_maybe_drop(vmm_handle_entry *h) {
     free(h);
 }
 
-int vmm_handle_created(CUmemGenericAllocationHandle handle, size_t bytes, CUdevice dev) {
+vmm_handle_entry *vmm_create_begin(size_t bytes, CUdevice dev) {
     vmm_handle_entry *h = calloc(1, sizeof(*h));
-    if (h == NULL) return -1;
+    if (h == NULL) return NULL;
     h->allocation = malloc(sizeof(*h->allocation));
     if (h->allocation == NULL) {
         free(h);
-        return -1;
+        return NULL;
     }
     *h->allocation = (vmm_allocation){.dev = dev, .bytes = bytes, .handles = 1, .exports = -1};
-    h->handle = handle;
     h->refs = 1;
+    return h;
+}
+
+void vmm_create_end(vmm_handle_entry *pending, const CUmemGenericAllocationHandle *handle) {
+    if (handle == NULL) {
+        vmm_put_allocation(pending->allocation);
+        free(pending);
+        return;
+    }
+    pending->handle = *handle;
     pthread_mutex_lock(&vmm_mutex);
-    h->next = vmm_handles;
-    vmm_handles = h;
+    pending->next = vmm_handles;
+    vmm_handles = pending;
     pthread_mutex_unlock(&vmm_mutex);
-    return 0;
 }
 
 /* An epoll registration identifies both the fd number and the open file.
@@ -1078,6 +1086,9 @@ typedef struct graph_exec_link {
     uint64_t generation;
     uint64_t saved_freed, saved_generation;
     int has_free, is_free, free_done, saved_free_done;
+    /* Only an upload of this executable graph made the entry resident. */
+    int uploaded;
+    uint64_t upload_generation;
     struct graph_exec_link *update_next;
     struct graph_exec_link *next;
 } graph_exec_link;
@@ -1122,6 +1133,8 @@ struct graph_exec_state {
     int retired;
     uint64_t submitted;
     uint64_t free_submitted;
+    /* Shared by the states an executable graph has had across updates. */
+    uint64_t lineage;
     size_t temporary[CUDA_DEVICE_MAX_COUNT];
     struct graph_exec_state *active_next;
     struct graph_exec_state *next;
@@ -1144,6 +1157,7 @@ static graph_group *graph_groups;
 static graph_exec_state *graph_states;
 static graph_exec_state *graph_active;
 static graph_exec_state *graph_last_exec;
+static uint64_t graph_lineage_serial;
 static pthread_mutex_t graph_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Graph bookkeeping can wait in lock_shrreg with graph_mutex held. */
@@ -1389,6 +1403,16 @@ static void graph_refresh(void) {
     graph_refresh_pool(0);
 }
 
+/* Stream choices of executable graphs tried before bounding them instead. */
+#define GRAPH_LINEAGE_COMBOS 64
+
+/** Bound active demand by every temporary allocation when bookkeeping memory is short. */
+static void graph_active_all(void) {
+    for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) {
+        for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) graph_active_bytes[dev] += s->temporary[dev];
+    }
+}
+
 /** Refresh cached peaks only when graph or execution state changes. */
 static void graph_update_cache(void) {
     for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
@@ -1402,23 +1426,120 @@ static void graph_update_cache(void) {
     graph_pending_dirty = 0;
     if (!graph_active_dirty) return;
     memset(graph_active_bytes, 0, sizeof(graph_active_bytes));
-    for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) {
-        graph_exec_state *o;
-        for (o = graph_active; o != s; o = o->active_next) {
-            if (graph_stream_equal(&s->key, &o->key)) break;
-        }
-        if (o != s) continue;
-        size_t peak[CUDA_DEVICE_MAX_COUNT];
-        memcpy(peak, s->temporary, sizeof(peak));
-        for (o = s->active_next; o != NULL; o = o->active_next) {
-            if (!graph_stream_equal(&s->key, &o->key)) continue;
-            for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
-                if (o->temporary[dev] > peak[dev]) peak[dev] = o->temporary[dev];
+    graph_active_dirty = 0;
+    int n = 0;
+    for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) n++;
+    if (n == 0) return;
+    /* Graph memory used on a stream stays in use for the stream's later
+     * work, so a stream is charged its largest temporary allocation while
+     * any of its states can run. Launches of one executable graph run in
+     * turn, also across updates, so an executable graph whose states are on
+     * several streams needs only one of those streams at a time. Each choice
+     * of stream is tried and the largest total is kept. */
+    graph_exec_state **state = malloc(n * sizeof(*state));
+    int *ints = malloc(7 * (size_t)n * sizeof(int));
+    size_t (*peak)[CUDA_DEVICE_MAX_COUNT] = malloc(n * sizeof(*peak));
+    if (state == NULL || ints == NULL || peak == NULL) {
+        free(state); free(ints); free(peak);
+        graph_active_all();
+        return;
+    }
+    int *group = ints, *head = ints + n, *start = ints + 2 * n, *count = ints + 3 * n;
+    int *member = ints + 4 * n, *forced = ints + 5 * n, *mark = ints + 6 * n;
+    int groups = 0, i = 0;
+    for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) state[i++] = s;
+    /* Group the states by stream once; unknown streams stay apart. */
+    for (i = 0; i < n; i++) {
+        group[i] = -1;
+        for (int j = 0; j < i; j++) {
+            if (graph_stream_equal(&state[i]->key, &state[j]->key)) {
+                group[i] = group[j];
+                break;
             }
         }
-        for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) graph_active_bytes[dev] += peak[dev];
+        if (group[i] < 0) {
+            group[i] = groups;
+            forced[groups] = 0;
+            mark[groups] = 0;
+            memset(peak[groups], 0, sizeof(peak[groups]));
+            groups++;
+        }
+        for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
+            if (state[i]->temporary[dev] > peak[group[i]][dev]) peak[group[i]][dev] = state[i]->temporary[dev];
+        }
+        head[i] = i;
+        for (int j = 0; j < i && state[i]->lineage != 0; j++) {
+            if (state[j]->lineage == state[i]->lineage) {
+                head[i] = head[j];
+                break;
+            }
+        }
     }
-    graph_active_dirty = 0;
+    /* List the streams of each executable graph. One with a single stream
+     * always keeps that stream in use. */
+    int used = 0, combos = 1;
+    for (i = 0; i < n; i++) {
+        if (head[i] != i) continue;
+        start[i] = used;
+        count[i] = 0;
+        for (int j = i; j < n; j++) {
+            if (head[j] != i) continue;
+            int k;
+            for (k = start[i]; k < used && member[k] != group[j]; k++) {}
+            if (k == used) {
+                member[used++] = group[j];
+                count[i]++;
+            }
+        }
+        if (count[i] == 1) forced[member[start[i]]] = 1;
+        else if (combos <= GRAPH_LINEAGE_COMBOS) combos *= count[i];
+    }
+    size_t base[CUDA_DEVICE_MAX_COUNT] = {0};
+    for (int g = 0; g < groups; g++) {
+        if (!forced[g]) continue;
+        for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) base[dev] += peak[g][dev];
+    }
+    if (combos > GRAPH_LINEAGE_COMBOS) {
+        /* Too many choices to try. Counting every stream, and counting each
+         * executable graph by its largest stream beside the streams always
+         * in use, both bound every choice, so the smaller one is kept. */
+        size_t every[CUDA_DEVICE_MAX_COUNT] = {0};
+        size_t each[CUDA_DEVICE_MAX_COUNT];
+        memcpy(each, base, sizeof(each));
+        for (int g = 0; g < groups; g++) {
+            for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) every[dev] += peak[g][dev];
+        }
+        for (i = 0; i < n; i++) {
+            if (head[i] != i || count[i] < 2) continue;
+            for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
+                size_t largest = 0;
+                for (int k = start[i]; k < start[i] + count[i]; k++) {
+                    if (!forced[member[k]] && peak[member[k]][dev] > largest) largest = peak[member[k]][dev];
+                }
+                each[dev] += largest;
+            }
+        }
+        for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++)
+            graph_active_bytes[dev] = each[dev] < every[dev] ? each[dev] : every[dev];
+    } else {
+        for (int c = 0; c < combos; c++) {
+            size_t sum[CUDA_DEVICE_MAX_COUNT];
+            memcpy(sum, base, sizeof(sum));
+            int rest = c;
+            for (i = 0; i < n; i++) {
+                if (head[i] != i || count[i] < 2) continue;
+                int g = member[start[i] + rest % count[i]];
+                rest /= count[i];
+                if (forced[g] || mark[g] == c + 1) continue;
+                mark[g] = c + 1;
+                for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) sum[dev] += peak[g][dev];
+            }
+            for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
+                if (sum[dev] > graph_active_bytes[dev]) graph_active_bytes[dev] = sum[dev];
+            }
+        }
+    }
+    free(state); free(ints); free(peak);
 }
 
 /** Combine cached pending and active graph demand. */
@@ -1972,6 +2093,7 @@ void graph_exec_commit(graph_exec_state *s, CUgraphExec exec) {
     if (s == NULL) return;
     graph_lock();
     s->exec = exec;
+    if (s->lineage == 0) s->lineage = ++graph_lineage_serial;
     graph_last_exec = s;
     graph_unlock();
 }
@@ -2034,6 +2156,36 @@ static graph_exec_state *graph_exec_find(CUgraphExec exec) {
         }
     }
     return NULL;
+}
+
+/** Replace the accounting of an executable graph the driver updated to another graph. */
+void graph_exec_updated(graph_exec_state *s, CUgraphExec exec) {
+    graph_lock();
+    graph_exec_state *old = graph_exec_find(exec);
+    if (old != NULL) {
+        /* An upload only made the old allocations resident; the update
+         * releases them, and the old graph is no longer launched through
+         * this executable graph. */
+        for (graph_exec_link *l = old->updates; l != NULL; l = l->update_next) {
+            graph_charge_entry *e = l->entry;
+            if (l->is_free || !l->uploaded || !e->launched || e->launching ||
+                e->generation != l->upload_generation)
+                continue;
+            e->launched = 0;
+            graph_entry_update(e);
+        }
+        if (s != NULL) s->lineage = old->lineage;
+        graph_exec_retire(old);
+    }
+    if (s != NULL) {
+        s->exec = exec;
+        if (s->lineage == 0) s->lineage = ++graph_lineage_serial;
+        graph_last_exec = s;
+        graph_active_dirty = 1;
+    }
+    graph_refresh();
+    graph_rebalance(0);
+    graph_unlock();
 }
 
 /** Retire accounting state after native executable-graph destruction succeeds. */
@@ -2241,6 +2393,12 @@ void graph_exec_end(graph_exec_state *s, CUstream stream, CUresult result) {
             e->launching--;
             graph_submitted[e->dev] = 1;
             if (l->freed == e->freed) {
+                if (!s->upload) {
+                    l->uploaded = 0;
+                } else if (!e->launched) {
+                    l->uploaded = 1;
+                    l->upload_generation = e->generation;
+                }
                 e->launched = 1;
                 if (!s->upload) e->generation++;
             } else {

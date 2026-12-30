@@ -442,6 +442,13 @@ static void test_reap_keeps_live_slot_in_place(void) {
     expect_gone("in place, then trailing", live);
 }
 
+static void stop_child(pid_t child) {
+    if (child > 0) {
+        kill(child, SIGKILL);
+        reap(child);
+    }
+}
+
 /*
  * A new process registers while a live one is in the middle of a refund and
  * dead slots sit below it.  The refund must land in the live slot, or its
@@ -460,17 +467,19 @@ static void test_registration_keeps_live_slot_in_place(void) {
     live = spawn_charged_child(END_REFUND_IN_TWO_STEPS);
     if (dead < 0 || dead2 < 0 || live < 0) {
         failures++;
+        stop_child(dead);
+        stop_child(dead2);
+        stop_child(live);
         return;
     }
     freed = find_slot(dead);
     before = find_slot(live);
-    kill(dead, SIGKILL);
-    reap(dead);
-    kill(dead2, SIGKILL);
-    reap(dead2);
+    stop_child(dead);
+    stop_child(dead2);
     newcomer = spawn_charged_child(END_WAIT_FOR_KILL);
     if (newcomer < 0) {
         failures++;
+        stop_child(live);
         return;
     }
     after = find_slot(live);
@@ -492,10 +501,8 @@ static void test_registration_keeps_live_slot_in_place(void) {
     expect_u64("registration: live slot's usage after its refund",
                atomic_load_explicit(&after->used[DEV].total, memory_order_acquire), 0);
 
-    kill(newcomer, SIGKILL);
-    reap(newcomer);
-    kill(live, SIGKILL);
-    reap(live);
+    stop_child(newcomer);
+    stop_child(live);
     expect_gone("registration", live);
 }
 

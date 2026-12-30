@@ -72,6 +72,17 @@ int getextrapid(unsigned int prev, unsigned int current, nvmlProcessInfo_t1 *pre
     return 0;
 }
 
+/* Set once the map has been built from GPU UUIDs. */
+static int g_map_from_uuid = 0;
+
+/* nvmlDeviceGetIndex gives the v2 index. A legacy lookup skips GPUs
+ * without permission and can return a different device for that index. */
+static nvmlReturn_t mapped_nvml_device(int cudadev, nvmlDevice_t *device) {
+    if (__atomic_load_n(&g_map_from_uuid, __ATOMIC_ACQUIRE))
+        return nvmlDeviceGetHandleByIndex_v2(cuda_to_nvml_map(cudadev), device);
+    return nvmlDeviceGetHandleByIndex(cuda_to_nvml_map(cudadev), device);
+}
+
 static nvmlReturn_t get_used_gpu_memory_by_pid(pid_t hostpid, int cudadev,
                                               unsigned long long *used) {
     nvmlProcessInfo_v1_t *processes;
@@ -80,7 +91,7 @@ static nvmlReturn_t get_used_gpu_memory_by_pid(pid_t hostpid, int cudadev,
     unsigned int count = SHARED_REGION_MAX_PROCESS_NUM;
     unsigned int i;
 
-    res = nvmlDeviceGetHandleByIndex(cuda_to_nvml_map(cudadev), &device);
+    res = mapped_nvml_device(cudadev, &device);
     if (res != NVML_SUCCESS) {
         return res;
     }
@@ -334,7 +345,7 @@ nvmlReturn_t set_task_pid() {
 
     CHECK_NVML_API(nvmlInit());
     // nvml_probe retains the primary context of CUDA device 0, so probe that device's NVML entry.
-    CHECK_NVML_API(nvmlDeviceGetHandleByIndex(cuda_to_nvml_map(0), &device));
+    CHECK_NVML_API(mapped_nvml_device(0, &device));
 
     res = find_own_hostpid(nvml_probe, &device, HOSTPID_DETECT_MAX_ATTEMPTS, &hostpid, &used);
     if (res != NVML_SUCCESS)
@@ -345,6 +356,121 @@ nvmlReturn_t set_task_pid() {
         context_size = used;
     }
     return NVML_SUCCESS;
+}
+
+// NVML counts in 2 MiB steps, so a marker may read a little larger than it is.
+#define GROWTH_SLACK (4ULL << 20)
+static const uint64_t growth_markers[] = {64ULL << 20, 96ULL << 20};
+
+unsigned int pids_grown_by(const nvmlProcessInfo_t1 *before, unsigned int n_before,
+                           const nvmlProcessInfo_t1 *during, unsigned int n_during,
+                           uint64_t marker, unsigned int *out, unsigned int max_out) {
+    unsigned int i, j, n = 0;
+    for (i = 0; i < n_during; i++) {
+        for (j = 0; j < n_before && before[j].pid != during[i].pid; j++) {}
+        if (j == n_before)
+            continue;
+        if (before[j].usedGpuMemory == NVML_VALUE_NOT_AVAILABLE ||
+            during[i].usedGpuMemory == NVML_VALUE_NOT_AVAILABLE ||
+            during[i].usedGpuMemory < before[j].usedGpuMemory)
+            continue;
+        uint64_t grew = during[i].usedGpuMemory - before[j].usedGpuMemory;
+        if (grew >= marker && grew < marker + GROWTH_SLACK) {
+            if (n < max_out)
+                out[n] = during[i].pid;
+            n++;
+        }
+    }
+    return n;
+}
+
+// Accepted only when exactly one PID grew by every marker, so a neighbour that allocated at the same moment
+// once is dropped by the next marker.
+int find_own_hostpid_by_growth(growth_probe_fn probe, void *ctx, unsigned int *hostpid) {
+    hostpid_probe_t p;
+    unsigned int known[SHARED_REGION_MAX_PROCESS_NUM], found[SHARED_REGION_MAX_PROCESS_NUM];
+    unsigned int n_known = 0, i, n;
+    int res;
+
+    for (i = 0; i < sizeof(growth_markers) / sizeof(growth_markers[0]); i++) {
+        res = probe(ctx, growth_markers[i], &p);
+        if (res != NVML_SUCCESS)
+            return res;
+        n = pids_grown_by(p.before, p.n_before, p.during, p.n_during, growth_markers[i],
+                          found, SHARED_REGION_MAX_PROCESS_NUM);
+        if (n > SHARED_REGION_MAX_PROCESS_NUM)
+            n = SHARED_REGION_MAX_PROCESS_NUM;
+        if (i == 0) {
+            memcpy(known, found, n * sizeof(known[0]));
+            n_known = n;
+        } else {
+            unsigned int k, w = 0;
+            for (k = 0; k < n_known; k++) {
+                if (pid_in(found, n, known[k]))
+                    known[w++] = known[k];
+            }
+            n_known = w;
+        }
+        LOG_INFO("host pid by growth, marker %" PRIu64 ": %u grew, %u left", growth_markers[i], n, n_known);
+        if (n_known == 0)
+            return NVML_ERROR_NOT_FOUND;
+    }
+    if (n_known != 1) {
+        LOG_WARN("host pid by growth: %u PIDs grew by every marker, not choosing", n_known);
+        return NVML_ERROR_NOT_FOUND;
+    }
+    *hostpid = known[0];
+    return NVML_SUCCESS;
+}
+
+// Allocates through the driver itself, so the marker is not counted against the limit.
+static int nvml_growth_probe(void *ctx, uint64_t marker, hostpid_probe_t *p) {
+    nvmlDevice_t device = *(nvmlDevice_t *)ctx;
+    nvmlReturn_t res = NVML_SUCCESS;
+    CUcontext pctx, popped;
+    CUdeviceptr mem;
+    CUresult cu;
+
+    cu = cuDevicePrimaryCtxRetain(&pctx, 0);
+    CHECK_CU_RESULT(cu);
+    cu = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxPushCurrent_v2, pctx);
+    if (cu == CUDA_SUCCESS) {
+        // The baseline is taken with the context in place, so a process that had none on this device is in it.
+        res = list_compute_processes(device, p->before, &p->n_before);
+        if (res == NVML_SUCCESS)
+            cu = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemAlloc_v2, &mem, marker);
+        if (res == NVML_SUCCESS && cu == CUDA_SUCCESS) {
+            res = list_compute_processes(device, p->during, &p->n_during);
+            CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFree_v2, mem);
+        }
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxPopCurrent_v2, &popped);
+    }
+    CUresult released = cuDevicePrimaryCtxRelease(0);
+    CHECK_CU_RESULT(released);
+    if (cu != CUDA_SUCCESS) {
+        LOG_WARN("host pid by growth: marker allocation failed: %d", cu);
+        return NVML_ERROR_UNKNOWN;
+    }
+    return res;
+}
+
+nvmlReturn_t set_task_pid_by_growth(void) {
+    unsigned int hostpid;
+    nvmlDevice_t device;
+    nvmlReturn_t res;
+    int cancel_state;
+
+    CHECK_NVML_API(nvmlInit());
+    CHECK_NVML_API(mapped_nvml_device(0, &device));
+    /* A cancel inside the probe would skip the marker free, the context pop and the release. */
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    res = find_own_hostpid_by_growth(nvml_growth_probe, &device, &hostpid);
+    if (res == NVML_SUCCESS) {
+        LOG_INFO("hostPid=%u by growth", hostpid);
+        res = set_host_pid(hostpid) == 0 ? NVML_SUCCESS : NVML_ERROR_NOT_FOUND;
+    }
+    pthread_setcancelstate(cancel_state, NULL);
+    return res;
 }
 
 /* Set by nvml_preInit when it resets the CUDA->NVML map to identity, cleared
@@ -389,9 +515,6 @@ void reset_cuda_to_nvml_map_for_nvml(void) {
     }
     pthread_mutex_unlock(&g_map_write_lock);
 }
-
-/* Set once the map has been built from GPU UUIDs. */
-static int g_map_from_uuid = 0;
 
 /* Whether CUDA_VISIBLE_DEVICES selects a GPU by UUID. A MIG entry does not
  * count: it names a part of a GPU and keeps the identity map. */
@@ -467,10 +590,19 @@ int parse_cuda_visible_env() {
     }
     if (!from_uuid && need_cuda_virtualize()) {
         int numeric = 1;
+        int shown = 0;
+        if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetCount) == NULL ||
+            CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetCount, &shown) != CUDA_SUCCESS) {
+            shown = CUDA_DEVICE_MAX_COUNT;
+        }
         for (int i = 0; i < strlen(s); i++) {
             if ((s[i] == ',') || (i == 0)) {
                 if (count >= CUDA_DEVICE_MAX_COUNT) {
                     LOG_ERROR("CUDA_VISIBLE_DEVICES exceeds max count");
+                    break;
+                }
+                /* CUDA shows no device for this entry or any after it. */
+                if (count == shown) {
                     break;
                 }
                 const char *entry = (i == 0) ? s : s + i + 1;
@@ -551,7 +683,8 @@ int need_cuda_virtualize() {
         return 1;
     }
     LOG_DEBUG("count1=%d",count1);
-    if (fromenv ==count1) {
+    /* CUDA stops at an entry it cannot use, so it may show fewer GPUs than listed. */
+    if (fromenv >= count1) {
         return 1;
     }
     return 0;

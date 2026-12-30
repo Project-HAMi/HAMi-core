@@ -32,6 +32,7 @@ static int fake_set_host_pid_count;
 static int fake_set_host_pid_value;
 static int fake_set_host_pid_result;
 static int fake_retain_count;
+static int fake_retain_failures;
 static int fake_release_count;
 static unsigned int fake_handle_index;
 static unsigned int fake_process_call_count;
@@ -73,9 +74,11 @@ int set_host_pid(int hostpid) {
 }
 
 static unsigned int fake_mapped_cudadev;
+static int gpu0_denied;
 
 unsigned int cuda_to_nvml_map(unsigned int cudadev) {
     fake_mapped_cudadev = cudadev;
+    if (gpu0_denied) return cuda_to_nvml_map_array[cudadev];
     return 2 + cudadev;
 }
 
@@ -84,15 +87,23 @@ unsigned int nvml_to_cuda_map(unsigned int nvmldev) {
 }
 
 int nvml_index_for_cuda_device(int cudadev) {
-    return cudadev;
+    return gpu0_denied ? 1 : cudadev;
 }
 
 nvmlReturn_t nvmlInit(void) {
     return fake_nvml_init_result;
 }
 
+/* With GPU 0 denied, physical GPU 1 is legacy index 0 and v2 index 1. */
 nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int index,
                                        nvmlDevice_t *device) {
+    if (gpu0_denied) index++;
+    return nvmlDeviceGetHandleByIndex_v2(index, device);
+}
+
+nvmlReturn_t nvmlDeviceGetHandleByIndex_v2(unsigned int index, nvmlDevice_t *device) {
+    if (gpu0_denied && index == 0) return NVML_ERROR_NO_PERMISSION;
+    if (gpu0_denied && index > 1) return NVML_ERROR_INVALID_ARGUMENT;
     fake_handle_index = index;
     *device = (nvmlDevice_t)(uintptr_t)(HANDLE_BASE + index);
     return fake_handle_result;
@@ -102,6 +113,10 @@ nvmlReturn_t nvmlDeviceGetComputeRunningProcesses(
     nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_v1_t *infos) {
     (void)device;
     fake_process_call_count++;
+    if (gpu0_denied && fake_retain_count == fake_release_count) {
+        *infoCount = 0;
+        return NVML_SUCCESS;
+    }
     if (fake_process_result != NVML_SUCCESS) {
         return fake_process_result;
     }
@@ -126,6 +141,10 @@ nvmlReturn_t nvmlDeviceGetComputeRunningProcesses(
 CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     (void)dev;
     fake_retain_count++;
+    if (fake_retain_failures > 0) {
+        fake_retain_failures--;
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     *pctx = (CUcontext)(uintptr_t)0x1234U;
     return CUDA_SUCCESS;
 }
@@ -158,6 +177,7 @@ static void reset_fakes(void) {
     fake_set_host_pid_value = 0;
     fake_set_host_pid_result = 0;
     fake_retain_count = 0;
+    fake_retain_failures = 0;
     fake_release_count = 0;
     fake_handle_index = 0;
     fake_mapped_cudadev = 99;
@@ -285,6 +305,41 @@ static void test_fork_reset_disables_inherited_sizing(void) {
           "a child does not size with its parent's host PID");
 }
 
+/* The device is full for the first retain only. Calling it again would hide the
+ * failure, and the probe would be used without its process lists. */
+static void test_failed_retain_ends_the_probe(void) {
+    reset_fakes();
+    fake_retain_failures = 1;
+    check(set_task_pid() != NVML_SUCCESS, "a failed retain fails the lookup");
+    check(fake_retain_count == 1, "a failed retain is not called again");
+    check(fake_release_count == 0, "a failed retain is not released");
+    check(fake_set_host_pid_count == 0, "a failed retain sets no host PID");
+}
+
+static void test_denied_gpu_before_visible_device(void) {
+    gpu0_denied = 1;
+    const char *visible[] = {"0", "GPU-00000001-0000-0000-0000-000000000000"};
+    for (int i = 0; i < 2; i++) {
+        reset_fakes();
+        check(setenv("CUDA_VISIBLE_DEVICES", visible[i], 1) == 0, "select physical GPU 1");
+        map_cuda_visible_devices();
+        fake_required_count = 1;
+        check(cuda_to_nvml_map_array[0] == i, "numeric and UUID maps use different indices");
+        check(set_task_pid() == NVML_SUCCESS && fake_set_host_pid_value == TEST_HOSTPID &&
+              fake_handle_index == 1 && context_size == TEST_MEMORY,
+              "fallback discovers our PID and memory on physical GPU 1");
+
+        reset_fakes();
+        check(set_task_pid_from_broker() == NVML_SUCCESS, "broker lookup succeeds");
+        CUcontext ctx;
+        cuDevicePrimaryCtxRetain(&ctx, 0);
+        size_primary_context_lazily(0);
+        check(fake_handle_index == 1 && context_size == TEST_MEMORY,
+              "broker sizing reads physical GPU 1");
+        cuDevicePrimaryCtxRelease(0);
+    }
+}
+
 int main(void) {
     check(setenv("CUDA_VISIBLE_DEVICES", "2", 1) == 0,
           "set a nonidentity device mapping");
@@ -295,6 +350,8 @@ int main(void) {
     test_no_broker_pid_means_no_lazy_sizing();
     test_nvml_errors_keep_size_unknown();
     test_fork_reset_disables_inherited_sizing();
+    test_failed_retain_ends_the_probe();
+    test_denied_gpu_before_visible_device();
 
     if (failures != 0) {
         fprintf(stderr, "%d host PID broker lookup checks failed\n", failures);

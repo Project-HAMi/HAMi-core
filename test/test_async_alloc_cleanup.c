@@ -8,10 +8,11 @@
  *    or non-capture location attributes), and reject unknown pools.
  * 2. NULL output pointer arguments must forward directly to the driver without
  *    allocating GPU memory or dereferencing NULL.
- * 3. Driver, pool-query, and bookkeeping-allocation failures must return valid
+ * 3. Async driver, pool-query, and bookkeeping-allocation failures must return valid
  *    CUresult values without leaking host list entries or GPU allocations, and
  *    must leave *dptr untouched.
- * 4. Synchronous allocations must acquire bookkeeping before calling CUDA.
+ * 4. cuMemAlloc must acquire bookkeeping before calling CUDA.
+ * 5. Managed allocations must keep their charge if rollback fails.
  */
 #include <inttypes.h>
 #include <pthread.h>
@@ -905,8 +906,13 @@ static CUresult stub_cuMemAlloc(CUdeviceptr *dptr, size_t size) {
     return g_alloc_result;
 }
 
+static CUresult stub_cuMemAllocManaged(CUdeviceptr *dptr, size_t size, unsigned int flags) {
+    (void)flags;
+    return stub_cuMemAlloc(dptr, size);
+}
+
 static CUresult stub_cuMemFree(CUdeviceptr dptr) {
-    (void)dptr;
+    g_last_freed = dptr;
     g_free_calls++;
     return g_free_result;
 }
@@ -1019,6 +1025,38 @@ static void test_sync_metadata_failure(allocated_list *list) {
     check_u64("sync driver failure charged bytes", g_usage[0], 0);
 }
 
+static void test_managed_rollback(allocated_list *list) {
+    const struct {
+        int has_free;
+        CUresult free_result;
+        size_t expected_usage;
+    } cases[] = {
+        {1, CUDA_SUCCESS, 2 * MIB},
+        {1, CUDA_ERROR_UNKNOWN, 3 * MIB},
+        {0, CUDA_SUCCESS, 3 * MIB},
+    };
+    cuda_library_entry[OVERRIDE_cuMemAllocManaged].fn_ptr = stub_cuMemAllocManaged;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        reset_state(list);
+        g_usage[0] = 2 * MIB;
+        g_free_result = cases[i].free_result;
+        cuda_library_entry[OVERRIDE_cuMemFree_v2].fn_ptr = cases[i].has_free ? stub_cuMemFree : NULL;
+
+        /* Fail the host tracking entry after CUDA has allocated the memory. */
+        const CUdeviceptr allocated = g_next_ptr;
+        CUdeviceptr ptr = 0;
+        heap_track_begin(1);
+        CUresult res = cuMemAllocManaged(&ptr, MIB, CU_MEM_ATTACH_GLOBAL);
+        int leaked = heap_track_end();
+        check_eq("managed metadata OOM result", res, CUDA_ERROR_OUT_OF_MEMORY);
+        check_eq("managed driver allocations", g_alloc_calls, 1);
+        check_eq("managed rollback frees", g_free_calls, cases[i].has_free);
+        if (cases[i].has_free) check_u64("managed rollback pointer", g_last_freed, allocated);
+        check_eq("managed metadata leaks", leaked, 0);
+        check_u64("managed rollback usage", g_usage[0], cases[i].expected_usage);
+    }
+}
+
 int main(void) {
     allocated_list async_list = {0};
     int stream_tag = 0;
@@ -1085,6 +1123,7 @@ int main(void) {
     test_null_dptr_forwarded(&async_list);
     test_failure_paths_no_leaks(&async_list);
     test_sync_metadata_failure(&async_list);
+    test_managed_rollback(&async_list);
     test_mixed_frees(&async_list);
 
     reset_state(&async_list);

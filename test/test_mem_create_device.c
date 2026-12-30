@@ -47,6 +47,21 @@ static int g_driver_release_calls;
 static CUresult g_driver_create_result = CUDA_SUCCESS;
 static CUmemGenericAllocationHandle g_next_handle = 0x1000ULL;
 
+/* Fail one of the two host allocations used to track a new VMM handle. */
+static int fail_allocation;
+void *__real_calloc(size_t count, size_t size);
+void *__real_malloc(size_t size);
+
+void *__wrap_calloc(size_t count, size_t size) {
+    if (fail_allocation > 0 && --fail_allocation == 0) return NULL;
+    return __real_calloc(count, size);
+}
+
+void *__wrap_malloc(size_t size) {
+    if (fail_allocation > 0 && --fail_allocation == 0) return NULL;
+    return __real_malloc(size);
+}
+
 static void check_eq(const char *what, int64_t got, int64_t want) {
     if (got != want) {
         fprintf(stderr, "FAIL %s: got %" PRId64 ", expected %" PRId64 "\n",
@@ -253,6 +268,32 @@ static void test_cross_device_quota_enforced(void) {
     check_u64("cross-device oom dev1 usage", g_usage[1], 80 * MIB);
 }
 
+static void test_tracking_failure_precedes_create(void) {
+    CUmemAllocationProp prop = {0};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = 1;
+
+    for (int allocation = 1; allocation <= 2; allocation++) {
+        reset_state();
+        g_usage[1] = 10 * MIB;
+        g_limit[1] = 100 * MIB;
+        CUmemGenericAllocationHandle handle = 0x1234;
+        fail_allocation = allocation;
+        CUresult res = cuMemCreate(&handle, 50 * MIB, &prop, 0);
+        fail_allocation = 0;
+
+        check_eq("tracking failure status", res, CUDA_ERROR_OUT_OF_MEMORY);
+        check_u64("tracking failure preserves handle", handle, 0x1234);
+        check_eq("tracking failure creates", g_driver_create_calls, 0);
+        check_eq("tracking failure releases", g_driver_release_calls, 0);
+        check_eq("tracking failure reservations", g_add_calls, 1);
+        check_eq("tracking failure refunds", g_rm_calls, 1);
+        check_eq("tracking failure refund device", g_last_rm_dev, 1);
+        check_u64("tracking failure usage", g_usage[1], 10 * MIB);
+    }
+}
+
 static void test_driver_failure_refunds_location_device(void) {
     CUmemAllocationProp prop = {0};
     CUmemGenericAllocationHandle handle = 0;
@@ -264,15 +305,16 @@ static void test_driver_failure_refunds_location_device(void) {
     g_usage[0] = 20 * MIB;
     g_limit[1] = 100 * MIB;
     g_usage[1] = 10 * MIB;
-    g_driver_create_result = CUDA_ERROR_OUT_OF_MEMORY;
+    g_driver_create_result = CUDA_ERROR_INVALID_VALUE;
 
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     prop.location.id = 1;
 
     res = cuMemCreate(&handle, 50 * MIB, &prop, 0);
-    check_eq("driver-fail status", res, CUDA_ERROR_OUT_OF_MEMORY);
+    check_eq("driver-fail status", res, CUDA_ERROR_INVALID_VALUE);
     check_eq("driver-fail driver calls", g_driver_create_calls, 1);
+    check_eq("driver-fail release calls", g_driver_release_calls, 0);
     check_eq("driver-fail add calls", g_add_calls, 1);
     check_eq("driver-fail rm calls", g_rm_calls, 1);
     check_eq("driver-fail charged dev", g_last_add_dev, 1);
@@ -420,7 +462,13 @@ static void test_pending_imports(void) {
     if (fd < 0) return;
     reset_state();
     g_usage[1] = MIB;
-    check_eq("create pending source", vmm_handle_created(a, MIB, 1), 0);
+    vmm_handle_entry *source = vmm_create_begin(MIB, 1);
+    check_eq("create pending source", source != NULL, 1);
+    if (source == NULL) {
+        close(fd);
+        return;
+    }
+    vmm_create_end(source, &a);
     vmm_handle_exported(a, fd);
     check_eq("first import begins", vmm_import_begin(fd, &first), 0);
     vmm_handle_released(a);
@@ -502,6 +550,7 @@ int main(void) {
     test_pending_imports();
     test_cross_device_charge_and_release();
     test_cross_device_quota_enforced();
+    test_tracking_failure_precedes_create();
     test_driver_failure_refunds_location_device();
     test_no_current_context_uses_location_device();
     test_invalid_location_ordinals_forwarded();

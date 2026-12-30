@@ -48,6 +48,7 @@ static void add_child(CUgraph graph, CUgraph child) {
 static void reset_limits(void) {
     limited_threads = 0;
     limited_launches = 0;
+    recorded_launches = 0;
 }
 
 /** Kernel nodes of the graph and of its child graphs are summed and charged per launch. */
@@ -65,7 +66,7 @@ static void test_launch_charges_kernel_threads(void) {
     REQUIRE(cuGraphLaunch_ptsz(exec, NULL) == CUDA_SUCCESS);
     REQUIRE(limited_launches == 2 && limited_threads == 2 * (4 * 128 + 3 * 64 + 2 * 32));
     REQUIRE(cuGraphUpload(exec, NULL) == CUDA_SUCCESS);
-    REQUIRE(limited_launches == 2);
+    REQUIRE(limited_launches == 2 && recorded_launches == 2);
     destroy(graph, exec);
 }
 
@@ -334,24 +335,61 @@ static void test_exec_child_set_params(void) {
     REQUIRE(cuGraphDestroy(smaller) == CUDA_SUCCESS);
 }
 
+static int native_launches;
+
 static CUresult driver_launch_kernel(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
                                      unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared,
                                      CUstream stream, void **params, void **extra) {
     (void)f; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
     (void)shared; (void)stream; (void)params; (void)extra;
+    native_launches++;
     return CUDA_SUCCESS;
 }
 
-/** A kernel recorded into a capturing stream is not charged; the graph launch charges it. */
+static CUresult driver_launch_ex(const CUlaunchConfig *config, CUfunction f, void **params, void **extra) {
+    (void)config; (void)f; (void)params; (void)extra;
+    native_launches++;
+    return CUDA_SUCCESS;
+}
+
+static CUresult driver_launch_cooperative(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
+                                          unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared,
+                                          CUstream stream, void **params) {
+    return driver_launch_kernel(f, gx, gy, gz, bx, by, bz, shared, stream, params, NULL);
+}
+
+static void launch_three_kernels(void) {
+    CUstream stream = (CUstream)7;
+    CUfunction f = (CUfunction)1;
+    CUlaunchConfig cfg = {.gridDimX = 4, .gridDimY = 1, .gridDimZ = 1,
+                          .blockDimX = 32, .blockDimY = 1, .blockDimZ = 1, .hStream = stream};
+    reset_limits();
+    native_launches = 0;
+    REQUIRE(cuLaunchKernel(f, 4, 1, 1, 32, 1, 1, 0, stream, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(cuLaunchKernelEx(&cfg, f, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(cuLaunchCooperativeKernel(f, 4, 1, 1, 32, 1, 1, 0, stream, NULL) == CUDA_SUCCESS);
+    REQUIRE(native_launches == 3);
+}
+
+/** Capture must leave the idle timestamp alone, even before host PID discovery. */
 static void test_capture_not_charged(void) {
-    reset_limits();
-    REQUIRE(cuLaunchKernel((CUfunction)1, 4, 1, 1, 32, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
-    REQUIRE(limited_launches == 1 && limited_threads == 4 * 32);
+    launch_three_kernels();
+    REQUIRE(recorded_launches == 3 && limited_launches == 3 && limited_threads == 3 * 4 * 32);
     capturing = make_graph();
-    reset_limits();
-    REQUIRE(cuLaunchKernel((CUfunction)1, 4, 1, 1, 32, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
-    REQUIRE(limited_launches == 0);
+    launch_three_kernels();
+    REQUIRE(recorded_launches == 0 && limited_launches == 0);
+    pidfound = 0;
+    launch_three_kernels();
+    REQUIRE(recorded_launches == 0 && limited_launches == 0);
     capturing = NULL;
+    launch_three_kernels();
+    REQUIRE(recorded_launches == 3 && limited_launches == 0);
+    pidfound = 1;
+
+    capture_info_result = CUDA_ERROR_UNKNOWN;
+    launch_three_kernels();
+    REQUIRE(recorded_launches == 3 && limited_launches == 3);
+    capture_info_result = CUDA_SUCCESS;
 }
 
 /** A full cost table leaves new graphs uncharged, and destroying an exec still returns. */
@@ -395,6 +433,8 @@ int main(void) {
     DRIVER(cuGraphExecChildGraphNodeSetParams, driver_exec_child_params);
     DRIVER(cuStreamGetCaptureInfo_v3, driver_capture);
     DRIVER(cuLaunchKernel, driver_launch_kernel);
+    DRIVER(cuLaunchKernelEx, driver_launch_ex);
+    DRIVER(cuLaunchCooperativeKernel, driver_launch_cooperative);
     DRIVER(cuGraphAddNode_v2, driver_generic_node);
 #undef DRIVER
     pidfound = 1;

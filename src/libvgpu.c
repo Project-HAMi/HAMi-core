@@ -175,6 +175,7 @@ static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuGraphUpload_ptsz);
     DLSYM_HOOK_FUNC(cuGraphLaunch_ptsz);
     DLSYM_HOOK_FUNC(cuStreamBeginCapture_v2_ptsz);
+    DLSYM_HOOK_FUNC(cuStreamBeginCaptureToGraph_ptsz);
     DLSYM_HOOK_FUNC(cuStreamEndCapture_ptsz);
     for (size_t index = 0; index < CUDA_ENTRY_END; ++index) {
         const cuda_entry_t *driver = &cuda_library_entry[index];
@@ -367,6 +368,7 @@ static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuStreamBeginCapture);
     DLSYM_HOOK_FUNC(cuStreamBeginCapture_ptsz);
     DLSYM_HOOK_FUNC(cuStreamBeginCapture_v2);
+    DLSYM_HOOK_FUNC(cuStreamBeginCaptureToGraph);
     DLSYM_HOOK_FUNC(cuStreamEndCapture);
     DLSYM_HOOK_FUNC(cuMemUnmap);
     DLSYM_HOOK_FUNC(cuMemRetainAllocationHandle);

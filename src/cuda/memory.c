@@ -73,8 +73,8 @@ static CUresult checked_array_multiply(size_t *value, size_t multiplier) {
 /*
  * Sizes an array the way the driver lays it out. Leaves *bytes at 0 for a
  * descriptor that cannot be sized here (planar or packed video formats,
- * channel counts the driver rejects, or no width or descriptor), so the wrapper forwards
- * it to the driver without a charge, as before array accounting.
+ * channel counts the driver rejects, or no width or descriptor), which leaves
+ * the size to driver_array_bytes.
  */
 static CUresult array_alloc_bytes(CUarray_format format, unsigned int channels,
                                   size_t width, size_t height, size_t depth,
@@ -405,6 +405,9 @@ static size_t small_mipmap_tile_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc,
  * the driver's size. *bytes stays as computed when the twin cannot be made,
  * for example on a driver or device without deferred mapping.
  *
+ * It is the only size for a format array_alloc_bytes does not know, such as
+ * NV12, and leaves *bytes at 0 for a descriptor the driver rejects.
+ *
  * The size is given in whole alignment units (64 KiB), and an array larger
  * than one unit takes about that. An array the driver sizes at one unit is
  * packed with others into far less, so it is charged small_array_tile_bytes
@@ -419,7 +422,9 @@ static void driver_array_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc, int mipmappe
     CUdevice device;
     CUresult res;
 
-    if (desc == NULL || (desc->Flags & CUDA_ARRAY3D_DEFERRED_MAPPING) != 0) {
+    /* Neither kind gets memory of its own when it is created. */
+    if (desc == NULL ||
+        (desc->Flags & (CUDA_ARRAY3D_DEFERRED_MAPPING | CUDA_ARRAY3D_SPARSE)) != 0) {
         return;
     }
     if (mipmapped ? CUDA_FIND_ENTRY(cuda_library_entry, cuMipmappedArrayGetMemoryRequirements) == NULL
@@ -660,11 +665,13 @@ CUresult cuArray3DCreate_v2(CUarray *arr, const CUDA_ARRAY3D_DESCRIPTOR *desc) {
     if (res != CUDA_SUCCESS) {
         return res;
     }
+    ENSURE_RUNNING();
+    if (arr != NULL) {
+        driver_array_bytes(desc, 0, 0, &bytes);
+    }
     if (bytes == 0 || arr == NULL) {
         return CUDA_OVERRIDE_CALL(cuda_library_entry, cuArray3DCreate_v2, arr, desc);
     }
-    ENSURE_RUNNING();
-    driver_array_bytes(desc, 0, 0, &bytes);
     res = begin_array_allocation(bytes, &allocation);
     if (res != CUDA_SUCCESS) {
         return res;
@@ -685,12 +692,14 @@ CUresult cuArrayCreate_v2(CUarray *arr, const CUDA_ARRAY_DESCRIPTOR *desc) {
     if (res != CUDA_SUCCESS) {
         return res;
     }
+    ENSURE_RUNNING();
+    if (arr != NULL && desc != NULL) {
+        desc3d = array_3d_descriptor(desc);
+        driver_array_bytes(&desc3d, 0, 0, &bytes);
+    }
     if (bytes == 0 || arr == NULL) {
         return CUDA_OVERRIDE_CALL(cuda_library_entry, cuArrayCreate_v2, arr, desc);
     }
-    ENSURE_RUNNING();
-    desc3d = array_3d_descriptor(desc);
-    driver_array_bytes(&desc3d, 0, 0, &bytes);
     res = begin_array_allocation(bytes, &allocation);
     if (res != CUDA_SUCCESS) {
         return res;
@@ -736,6 +745,20 @@ CUresult cuMemAllocHost_v2(void** hptr, size_t bytesize) {
     return CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemAllocHost_v2, hptr, bytesize);
 }
 
+static void rollback_device_alloc(const char *operation, CUdevice dev, CUdeviceptr dptr, size_t bytes) {
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree_v2) == NULL) {
+        LOG_WARN("%s rollback: cuMemFree_v2 unavailable, keeping %zu bytes charged", operation, bytes);
+        return;
+    }
+    CUresult free_res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFree_v2, dptr);
+    if (free_res == CUDA_SUCCESS) {
+        release_device_memory(dev, bytes);
+    } else {
+        LOG_WARN("%s rollback: cuMemFree_v2 failed (res=%d), keeping %zu bytes charged",
+                 operation, free_res, bytes);
+    }
+}
+
 CUresult cuMemAllocManaged(CUdeviceptr* dptr, size_t bytesize, unsigned int flags) {
     LOG_DEBUG("cuMemAllocManaged dptr=%p bytesize=%ld",dptr,bytesize);
     ENSURE_RUNNING();
@@ -749,8 +772,7 @@ CUresult cuMemAllocManaged(CUdeviceptr* dptr, size_t bytesize, unsigned int flag
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuMemAllocManaged, dptr, bytesize, flags);
     if (res == CUDA_SUCCESS) {
         if (add_context_chunk_only(*dptr, bytesize, dev) != 0) {
-            CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFree_v2, *dptr);
-            release_device_memory(dev, bytesize);
+            rollback_device_alloc(__func__, dev, *dptr, bytesize);
             memory_op_leave();
             return CUDA_ERROR_OUT_OF_MEMORY;
         }
@@ -759,20 +781,6 @@ CUresult cuMemAllocManaged(CUdeviceptr* dptr, size_t bytesize, unsigned int flag
     }
     memory_op_leave();
     return res;
-}
-
-static void rollback_pitch_alloc(CUdevice dev, CUdeviceptr dptr, size_t bytes) {
-    if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree_v2) == NULL) {
-        LOG_WARN("cuMemAllocPitch_v2 rollback: cuMemFree_v2 unavailable, keeping %zu bytes charged", bytes);
-        return;
-    }
-    CUresult free_res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemFree_v2, dptr);
-    if (free_res == CUDA_SUCCESS) {
-        release_device_memory(dev, bytes);
-    } else {
-        LOG_WARN("cuMemAllocPitch_v2 rollback: cuMemFree_v2 failed (res=%d), keeping %zu bytes charged",
-                 free_res, bytes);
-    }
 }
 
 CUresult cuMemAllocPitch_v2(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInBytes,
@@ -815,14 +823,14 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInByt
     }
     /* Driver pitch may exceed guess_pitch due to alignment; account for real size. */
     if (Height != 0 && *pPitch > SIZE_MAX / Height) {
-        rollback_pitch_alloc(dev, *dptr, bytesize);
+        rollback_device_alloc(__func__, dev, *dptr, bytesize);
         memory_op_leave();
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     actual = device_alloc_charge(*pPitch * Height);
     if (actual > bytesize) {
         if (reserve_device_memory(dev, actual - bytesize) != 0) {
-            rollback_pitch_alloc(dev, *dptr, bytesize);
+            rollback_device_alloc(__func__, dev, *dptr, bytesize);
             memory_op_leave();
             return CUDA_ERROR_OUT_OF_MEMORY;
         }
@@ -830,7 +838,7 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInByt
         release_device_memory(dev, bytesize - actual);
     }
     if (add_context_chunk_only(*dptr, actual, dev) != 0) {
-        rollback_pitch_alloc(dev, *dptr, actual);
+        rollback_device_alloc(__func__, dev, *dptr, actual);
         memory_op_leave();
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
@@ -1157,6 +1165,10 @@ CUresult cuMipmappedArrayCreate(CUmipmappedArray* pHandle,
     if (res != CUDA_SUCCESS) {
         return res;
     }
+    ENSURE_RUNNING();
+    if (pHandle != NULL) {
+        driver_array_bytes(pMipmappedArrayDesc, 1, numMipmapLevels, &bytes);
+    }
     if (bytes == 0 || pHandle == NULL) {
         /* Cannot be sized here: keep the old after-the-fact check. */
         res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMipmappedArrayCreate, pHandle,
@@ -1167,8 +1179,6 @@ CUresult cuMipmappedArrayCreate(CUmipmappedArray* pHandle,
         }
         return res;
     }
-    ENSURE_RUNNING();
-    driver_array_bytes(pMipmappedArrayDesc, 1, numMipmapLevels, &bytes);
     res = begin_array_allocation(bytes, &allocation);
     if (res != CUDA_SUCCESS) {
         return res;
@@ -1189,17 +1199,21 @@ CUresult cuMipmappedArrayDestroy(CUmipmappedArray hMipmappedArray) {
     return res;
 }
 
-/* A kernel launched into a capturing stream is only recorded, not run. It is charged
- * every time the captured graph is launched instead (see submit_graph in graph.c). */
-static int kernel_charged(CUstream stream) {
-    if (pidfound != 1) return 0;
-    if (CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetCaptureInfo_v3) == NULL &&
-        CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetCaptureInfo_v2) == NULL)
-        return 1;
-    CUstreamCaptureStatus cap;
-    cuuint64_t id;
-    CUgraph graph;
-    return graph_capture_info(stream, &cap, &id, &graph) != CUDA_SUCCESS || cap == CU_STREAM_CAPTURE_STATUS_NONE;
+/* Capture records work for submit_graph() to account for on replay.
+ * Only the limiter needs a known host PID, not the last kernel timestamp. */
+static int prepare_kernel_launch(CUstream stream) {
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetCaptureInfo_v3) != NULL ||
+        CUDA_FIND_ENTRY(cuda_library_entry, cuStreamGetCaptureInfo_v2) != NULL) {
+        CUstreamCaptureStatus cap;
+        cuuint64_t id;
+        CUgraph graph;
+        if (graph_capture_info(stream, &cap, &id, &graph) == CUDA_SUCCESS &&
+            cap != CU_STREAM_CAPTURE_STATUS_NONE) {
+            return 0;
+        }
+    }
+    pre_launch_kernel();
+    return pidfound == 1;
 }
 
 /* A CUDA 12+ runtime launches a library kernel by passing its CUkernel as the
@@ -1241,8 +1255,7 @@ static CUresult launch_kernel_ex_native(void *arg) {
 
 CUresult cuLaunchKernel ( CUfunction f, unsigned int  gridDimX, unsigned int  gridDimY, unsigned int  gridDimZ, unsigned int  blockDimX, unsigned int  blockDimY, unsigned int  blockDimZ, unsigned int  sharedMemBytes, CUstream hStream, void** kernelParams, void** extra ){
     ENSURE_RUNNING();
-    pre_launch_kernel();
-    if (kernel_charged(hStream)){
+    if (prepare_kernel_launch(hStream)) {
         rate_limiter((int64_t)gridDimX * gridDimY * gridDimZ,
                    (int64_t)blockDimX * blockDimY * blockDimZ, hStream);
     }
@@ -1267,8 +1280,7 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **ker
         }
         return CUDA_OVERRIDE_CALL(cuda_library_entry, cuLaunchKernelEx, config, f, kernelParams, extra);
     }
-    pre_launch_kernel();
-    if (kernel_charged(config->hStream)){
+    if (prepare_kernel_launch(config->hStream)) {
         rate_limiter((int64_t)config->gridDimX * config->gridDimY * config->gridDimZ,
                    (int64_t)config->blockDimX * config->blockDimY * config->blockDimZ, config->hStream);
     }
@@ -1287,8 +1299,7 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **ker
 
 CUresult cuLaunchCooperativeKernel ( CUfunction f, unsigned int  gridDimX, unsigned int  gridDimY, unsigned int  gridDimZ, unsigned int  blockDimX, unsigned int  blockDimY, unsigned int  blockDimZ, unsigned int  sharedMemBytes, CUstream hStream, void** kernelParams ){
     ENSURE_RUNNING();
-    pre_launch_kernel();
-    if (kernel_charged(hStream)){
+    if (prepare_kernel_launch(hStream)) {
         rate_limiter((int64_t)gridDimX * gridDimY * gridDimZ,
                    (int64_t)blockDimX * blockDimY * blockDimZ, hStream);
     }
@@ -1382,26 +1393,25 @@ CUresult cuMemCreate ( CUmemGenericAllocationHandle* handle, size_t size, const 
         }
     }
 #endif
+    vmm_handle_entry *pending = NULL;
     if (do_oom_check) {
         memory_op_enter();
-    }
-    if (do_oom_check && reserve_device_memory(dev, size) != 0) {
-        memory_op_leave();
-        return CUDA_ERROR_OUT_OF_MEMORY;
+        if (reserve_device_memory(dev, size) != 0) {
+            memory_op_leave();
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        /* Once CUDA creates the handle, publishing it must not need memory. */
+        pending = vmm_create_begin(size, dev);
+        if (pending == NULL) {
+            release_device_memory(dev, size);
+            memory_op_leave();
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
     }
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,
         cuMemCreate, handle, size, prop, flags);
-    if (do_oom_check) {
-        if (res == CUDA_SUCCESS) {
-            if (vmm_handle_created(*handle, size, dev) != 0) {
-                CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemRelease, *handle);
-                release_device_memory(dev, size);
-                memory_op_leave();
-                return CUDA_ERROR_OUT_OF_MEMORY;
-            }
-        } else {
-            release_device_memory(dev, size);
-        }
+    if (pending != NULL) {
+        vmm_create_end(pending, res == CUDA_SUCCESS ? handle : NULL);
         memory_op_leave();
     }
     return res;

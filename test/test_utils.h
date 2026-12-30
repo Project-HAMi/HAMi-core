@@ -50,25 +50,22 @@
 	fprintf(stderr,"Test %s succeed\n",#f);	 \
 }
 
-pthread_once_t __status_initialize_nvml = PTHREAD_ONCE_INIT;                            
-nvmlDevice_t __current_nvml_device;
+static pthread_once_t nvml_setup_once = PTHREAD_ONCE_INIT;
+static nvmlDevice_t test_nvml_device;
+static nvmlReturn_t nvml_setup_status;
 
-
-int nvml_init() {
-	CHECK_NVML_API(nvmlInit());
-	CHECK_NVML_API(nvmlDeviceGetHandleByIndex(TEST_DEVICE_ID, &__current_nvml_device));
-	return 0;
-}
-
-nvmlDevice_t get_nvml_device() {
-	(void) pthread_once(&__status_initialize_nvml, (void (*)(void)) nvml_init);
-	return __current_nvml_device;
+static void init_test_nvml_device(void) {
+    nvml_setup_status = nvmlInit();
+    if (nvml_setup_status == NVML_SUCCESS) {
+        nvml_setup_status = nvmlDeviceGetHandleByIndex(TEST_DEVICE_ID, &test_nvml_device);
+    }
 }
 
 nvmlReturn_t get_current_memory_usage(size_t* usage) {
-	nvmlDevice_t dev = get_nvml_device();
-	nvmlMemory_t memory;
-	CHECK_NVML_API(nvmlDeviceGetMemoryInfo(dev, &memory));
+    pthread_once(&nvml_setup_once, init_test_nvml_device);
+    CHECK_NVML_API(nvml_setup_status);
+    nvmlMemory_t memory;
+    CHECK_NVML_API(nvmlDeviceGetMemoryInfo(test_nvml_device, &memory));
 	int64_t diff = memory.used > (*usage) ? \
         memory.used - (*usage) :
         -((int64_t)((*usage) - memory.used));

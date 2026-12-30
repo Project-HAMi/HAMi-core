@@ -130,6 +130,7 @@ typedef struct {
 
 
 void ensure_initialized();
+int reattach_proc_slot(void);
 
 int is_gpu_core_limit_enabled(void);
 int get_current_device_sm_limit(int dev);

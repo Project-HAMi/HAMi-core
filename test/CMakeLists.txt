@@ -62,9 +62,11 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
             OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
             OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
+            OR TEST_TARGET_NAME STREQUAL "test_restored_slot_reattach"
             OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
             OR TEST_TARGET_NAME STREQUAL "test_device_id_guard"
             OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
+            OR TEST_TARGET_NAME STREQUAL "test_app_signal_handlers"
             OR TEST_TARGET_NAME STREQUAL "test_shrreg_debug"
             OR TEST_TARGET_NAME STREQUAL "test_limit_env_parsing"
             OR TEST_TARGET_NAME STREQUAL "test_override_env"
@@ -143,8 +145,10 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         elseif (TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
                 OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
                 OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
+                OR TEST_TARGET_NAME STREQUAL "test_restored_slot_reattach"
                 OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
                 OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
+                OR TEST_TARGET_NAME STREQUAL "test_app_signal_handlers"
                 OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry"
                 OR TEST_TARGET_NAME STREQUAL "test_slurm_job_cache"
                 OR TEST_TARGET_NAME STREQUAL "test_core_nocuda")
@@ -479,10 +483,12 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
             OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
             OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
+            OR TEST_TARGET_NAME STREQUAL "test_restored_slot_reattach"
             OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_fallback_lock"
             OR TEST_TARGET_NAME STREQUAL "test_device_id_guard"
             OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
+            OR TEST_TARGET_NAME STREQUAL "test_app_signal_handlers"
             OR TEST_TARGET_NAME STREQUAL "test_shrreg_debug"
             OR TEST_TARGET_NAME STREQUAL "test_limit_env_parsing"
             OR TEST_TARGET_NAME STREQUAL "test_override_env"
@@ -498,7 +504,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
     elseif (TEST_TARGET_NAME STREQUAL "test_dlsym_rtld_next")
         target_link_libraries(${TEST_TARGET_NAME}
             -ldl dlsym_rtld_next_caller)
-    elseif (TEST_TARGET_NAME STREQUAL "test_nvml_v2_signatures"
+    elseif (TEST_TARGET_NAME STREQUAL "test_nvml_usage_helper"
+            OR TEST_TARGET_NAME STREQUAL "test_nvml_v2_signatures"
             OR TEST_TARGET_NAME STREQUAL "test_nvml_meminfo_null"
             OR TEST_TARGET_NAME STREQUAL "test_allocator_lock"
             OR TEST_TARGET_NAME STREQUAL "test_allocator_index"
@@ -545,7 +552,8 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_legacy_context_api"
             OR TEST_TARGET_NAME STREQUAL "test_wsl_loader_init")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -ldl -lcuda)
-    elseif (TEST_TARGET_NAME STREQUAL "test_lazy_hostpid")
+    elseif (TEST_TARGET_NAME STREQUAL "test_lazy_hostpid"
+            OR TEST_TARGET_NAME STREQUAL "test_restore_hook_threads")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -lpthread -ldl
             -lnvidia-ml -lcuda -lcudart -L${CUDA_HOME}/lib64)
     else()
@@ -574,6 +582,10 @@ target_compile_options(test_exited_slot_usage_procfs PRIVATE
 set_target_properties(test_exited_slot_usage_procfs PROPERTIES
     LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections")
 target_link_libraries(test_exited_slot_usage_procfs -lrt -lpthread)
+
+foreach(scenario init lookup success)
+    add_test(NAME nvml_usage_helper_${scenario} COMMAND test_nvml_usage_helper ${scenario})
+endforeach()
 
 add_test(NAME build_path_spaces
     COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_build_path_spaces.sh" "${CMAKE_SOURCE_DIR}/build.sh")
@@ -674,11 +686,19 @@ add_test(NAME exited_slot_usage_procfs
 set_tests_properties(exited_slot_usage exited_slot_usage_procfs
     PROPERTIES TIMEOUT 20)
 
+# A process restored by CRIU finds its slot gone and registers again (issue #474).
+add_test(NAME restored_slot_reattach
+    COMMAND test_restored_slot_reattach)
+set_tests_properties(restored_slot_reattach PROPERTIES TIMEOUT 20)
+
 # Only region creation and kernel launches move the last kernel time, which
 # vGPUmonitor reports; a process attaching to the region does not.
 add_test(NAME last_kernel_time
     COMMAND test_last_kernel_time)
 set_tests_properties(last_kernel_time PROPERTIES TIMEOUT 20)
+
+add_test(NAME app_signal_handlers COMMAND test_app_signal_handlers)
+set_tests_properties(app_signal_handlers PROPERTIES TIMEOUT 20)
 
 add_test(NAME dlsym_rtld_next
     COMMAND test_dlsym_rtld_next)
@@ -856,6 +876,12 @@ if (TARGET vgpu)
             SKIP_RETURN_CODE 77
             TIMEOUT 30)
     endforeach()
+    # Needs a GPU: skips (77) when cuInit fails.
+    add_test(NAME restore_hook_threads COMMAND test_restore_hook_threads)
+    set_tests_properties(restore_hook_threads PROPERTIES
+        ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>;CUDA_DEVICE_MEMORY_LIMIT=4g;LIBCUDA_LOG_LEVEL=4;CUDA_DEVICE_MEMORY_SHARED_CACHE=${CMAKE_CURRENT_BINARY_DIR}/restore_hook_threads.cache"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 120)
 endif()
 
 # GPU + LD_PRELOAD regression for cross-process cuMemAlloc TOCTOU (#273).
@@ -898,6 +924,14 @@ set_tests_properties(vmm_locality_domain PROPERTIES
 
 add_test(NAME array_memory_accounting COMMAND test_array_memory_accounting)
 set_tests_properties(array_memory_accounting PROPERTIES TIMEOUT 10)
+if (TARGET vgpu)
+    # Needs a GPU: skips (77) when cuInit or a video format fails.
+    add_test(NAME video_array_limit COMMAND test_video_array_limit)
+    set_tests_properties(video_array_limit PROPERTIES
+        ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>;CUDA_DEVICE_MEMORY_LIMIT=1g;CUDA_DEVICE_MEMORY_SHARED_CACHE=${CMAKE_CURRENT_BINARY_DIR}/video_array_limit.cache"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 60)
+endif()
 
 # The SM limiter refill step must be the same fraction of the bucket on every
 # device (issue #348).
@@ -946,7 +980,7 @@ add_test(NAME cuda_null_args COMMAND test_cuda_null_args)
 set_tests_properties(cuda_null_args PROPERTIES TIMEOUT 10
     FAIL_REGULAR_EXPRESSION "cuMemAddressReserve:1000 12345678|cuMemPoolGetAttribute .*9876543210")
 
-target_link_options(test_mem_create_device PRIVATE "-Wl,--wrap=epoll_create1")
+target_link_options(test_mem_create_device PRIVATE "-Wl,--wrap=epoll_create1,--wrap=calloc,--wrap=malloc")
 add_test(NAME mem_create_device COMMAND test_mem_create_device)
 set_tests_properties(mem_create_device PROPERTIES TIMEOUT 10)
 

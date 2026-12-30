@@ -804,6 +804,21 @@ CUresult cuStreamBeginCapture_v2(CUstream stream, CUstreamCaptureMode mode) {
     return begin_capture((cuda_sym_t)CUDA_FIND_ENTRY(cuda_library_entry, cuStreamBeginCapture_v2), stream, mode, 0);
 }
 
+/** Track a capture into an existing graph like any other capture, so its end settles the charges. */
+CUresult cuStreamBeginCaptureToGraph(CUstream stream, CUgraph graph, const CUgraphNode *deps,
+                                     const CUgraphEdgeData *data, size_t count, CUstreamCaptureMode mode) {
+    pthread_mutex_lock(&mutex);
+    uint64_t token;
+    CUresult res = graph_capture_prepare(stream, mode, &token);
+    if (res == CUDA_SUCCESS) {
+        res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuStreamBeginCaptureToGraph, stream, graph, deps, data,
+                                 count, mode);
+        graph_capture_started(token, res);
+    }
+    pthread_mutex_unlock(&mutex);
+    return res;
+}
+
 
 /** Release capture protection and finalize charges once native capture terminates. */
 static CUresult end_capture(cuda_sym_t end, CUstream stream, CUgraph *graph, int per_thread) {
@@ -852,24 +867,49 @@ CUresult cuGraphExecDestroy(CUgraphExec hGraphExec) {
     return res;
 }
 
+/** Prepare allocation accounting for the graph an executable graph is updated from. */
+static CUresult exec_update_begin(CUgraph graph, graph_exec_state **state) {
+    module_graph_enter();
+    CUresult res = graph_exec_prepare(graph, state);
+    if (res != CUDA_SUCCESS) module_graph_leave();
+    return res;
+}
+
+/* After an update the executable graph runs the memory nodes of the new graph,
+ * so its accounting moves to them; launches still pending keep their charge. */
+static CUresult exec_update_end(CUresult res, CUgraphExec exec, CUgraph graph, graph_exec_state *state) {
+    if (res == CUDA_SUCCESS) {
+        graph_exec_updated(state, exec);
+        launch_cost_record(exec, graph, 1);
+    } else {
+        graph_exec_discard(state);
+    }
+    module_graph_leave();
+    return res;
+}
+
 /** Recharge an executable graph after its topology or parameters were replaced. */
 CUresult cuGraphExecUpdate_v2(CUgraphExec hGraphExec, CUgraph hGraph, CUgraphExecUpdateResultInfo *resultInfo) {
     LOG_DEBUG("cuGraphExecUpdate_v2");
     /* Drivers before 12.0 only export the legacy signature, which takes different arguments. */
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuGraphExecUpdate_v2) == NULL) return CUDA_ERROR_NOT_SUPPORTED;
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphExecUpdate_v2, hGraphExec, hGraph, resultInfo);
-    if (res == CUDA_SUCCESS) launch_cost_record(hGraphExec, hGraph, 1);
-    return res;
+    graph_exec_state *state;
+    CUresult res = exec_update_begin(hGraph, &state);
+    if (res != CUDA_SUCCESS) return res;
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphExecUpdate_v2, hGraphExec, hGraph, resultInfo);
+    return exec_update_end(res, hGraphExec, hGraph, state);
 }
 
 /** Recharge an executable graph updated through the pre-12.0 signature. */
 CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph, CUgraphNode *hErrorNode_out,
                            CUgraphExecUpdateResult *updateResult_out) {
     LOG_DEBUG("cuGraphExecUpdate");
-    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphExecUpdate, hGraphExec, hGraph, hErrorNode_out,
-                                      updateResult_out);
-    if (res == CUDA_SUCCESS) launch_cost_record(hGraphExec, hGraph, 1);
-    return res;
+    graph_exec_state *state;
+    CUresult res = exec_update_begin(hGraph, &state);
+    if (res != CUDA_SUCCESS) return res;
+    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphExecUpdate, hGraphExec, hGraph, hErrorNode_out,
+                             updateResult_out);
+    return exec_update_end(res, hGraphExec, hGraph, state);
 }
 
 /** Recharge one kernel node of an executable graph after its launch size changed. */
@@ -960,6 +1000,13 @@ CUresult cuGraphUpload_ptsz(CUgraphExec exec, CUstream stream) {
 /** Begin capture with per-thread NULL-stream semantics. */
 CUresult cuStreamBeginCapture_v2_ptsz(CUstream stream, CUstreamCaptureMode mode) {
     return cuStreamBeginCapture_v2(stream == NULL ? CU_STREAM_PER_THREAD : stream, mode);
+}
+
+/** Begin a capture into an existing graph with per-thread NULL-stream semantics. */
+CUresult cuStreamBeginCaptureToGraph_ptsz(CUstream stream, CUgraph graph, const CUgraphNode *deps,
+                                          const CUgraphEdgeData *data, size_t count, CUstreamCaptureMode mode) {
+    return cuStreamBeginCaptureToGraph(stream == NULL ? CU_STREAM_PER_THREAD : stream, graph, deps, data,
+                                       count, mode);
 }
 
 
