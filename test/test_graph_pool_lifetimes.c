@@ -1,5 +1,6 @@
 // Copyright 2026 The HAMi Authors.
 #include <stdio.h>
+#include <unistd.h>
 
 #include "test/graph_accounting_fixture.h"
 
@@ -267,6 +268,208 @@ static void test_capture_queries(void) {
     clean();
 }
 
+/** End a simulated capture when its stream is destroyed, as the driver does. */
+static CUresult driver_destroy_stream(CUstream stream) {
+    (void)stream;
+    if (capturing != NULL && capturing_mode == CU_STREAM_CAPTURE_MODE_GLOBAL) atomic_fetch_sub(&global_captures, 1);
+    capturing = NULL;
+    return CUDA_SUCCESS;
+}
+
+/** Refund captured allocations when the capturing stream or its context is destroyed. */
+static void test_capture_teardown(void) {
+    CUdeviceptr ptr;
+    REQUIRE(cuStreamBeginCapture_v2((CUstream)10, CU_STREAM_CAPTURE_MODE_RELAXED) == CUDA_SUCCESS);
+    REQUIRE(add(capturing, 300, 0, &ptr) == CUDA_SUCCESS);
+    REQUIRE(used == 556 * MIB);
+    REQUIRE(graph_stream_destroy((CUstream)10) == CUDA_SUCCESS);
+    REQUIRE(used == 256 * MIB);
+    clean();
+    REQUIRE(cuStreamBeginCapture_v2((CUstream)30, CU_STREAM_CAPTURE_MODE_RELAXED) == CUDA_SUCCESS);
+    REQUIRE(add(capturing, 300, 1, NULL) == CUDA_SUCCESS);
+    REQUIRE(used == 556 * MIB);
+    capturing = NULL;
+    graph_context_destroyed((CUcontext)2, context_ids[2]);
+    REQUIRE(used == 256 * MIB);
+    clean();
+}
+
+/** A launch of the partial graph made the allocation: destroying the stream
+ * leaves it charged until its pointer is freed, and destroying the context
+ * frees it. */
+static void test_capture_teardown_launched(int context) {
+    CUdeviceptr ptr;
+    /* Stream 30 belongs to context 2. */
+    CUstream stream = context ? (CUstream)30 : (CUstream)10;
+    REQUIRE(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_RELAXED) == CUDA_SUCCESS);
+    REQUIRE(add(capturing, 300, 0, &ptr) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(capturing);
+    REQUIRE(cuGraphLaunch(exec, (CUstream)20) == CUDA_SUCCESS);
+    REQUIRE(used == 556 * MIB);
+    REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+    if (context) {
+        capturing = NULL;
+        graph_context_destroyed((CUcontext)2, context_ids[2]);
+        REQUIRE(used == 256 * MIB);
+        clean();
+        return;
+    }
+    REQUIRE(graph_stream_destroy(stream) == CUDA_SUCCESS);
+    REQUIRE(used == 556 * MIB);
+    REQUIRE(reserve_device_memory(0, 500 * MIB) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(cuMemFree_v2(ptr) == CUDA_SUCCESS);
+    gpu_done = 1;
+    REQUIRE(cuDeviceGraphMemTrim(0) == CUDA_SUCCESS);
+    REQUIRE(used == 256 * MIB);
+    clean();
+}
+
+/** Refund a launched output freed while its capture is still open. */
+static void test_capture_launched_free_first(void) {
+    CUdeviceptr ptr;
+    CUstream stream = (CUstream)10;
+    REQUIRE(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_RELAXED) == CUDA_SUCCESS);
+    REQUIRE(add(capturing, 300, 0, &ptr) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(capturing);
+    REQUIRE(cuGraphLaunch(exec, (CUstream)20) == CUDA_SUCCESS);
+    REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+    REQUIRE(cuMemFree_v2(ptr) == CUDA_SUCCESS);
+    REQUIRE(graph_stream_destroy(stream) == CUDA_SUCCESS);
+    gpu_done = 1;
+    REQUIRE(cuDeviceGraphMemTrim(0) == CUDA_SUCCESS);
+    REQUIRE(used == 256 * MIB);
+    clean();
+}
+
+/** End a capture without a graph after a launch of its partial graph. The
+ * memory outlives the stream, and only destroying its context frees it. */
+static void test_capture_aborted_context(int destroy_stream) {
+    CUdeviceptr ptr;
+    CUgraph graph;
+    CUstream stream = (CUstream)30;  /* belongs to context 2 */
+    REQUIRE(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_RELAXED) == CUDA_SUCCESS);
+    REQUIRE(add(capturing, 300, 0, &ptr) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(capturing);
+    REQUIRE(cuGraphLaunch(exec, (CUstream)20) == CUDA_SUCCESS);
+    REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+    if (destroy_stream) {
+        REQUIRE(graph_stream_destroy(stream) == CUDA_SUCCESS);
+    } else {
+        capture_end_result = CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+        REQUIRE(cuStreamEndCapture(stream, &graph) == capture_end_result);
+        capture_end_result = CUDA_SUCCESS;
+    }
+    REQUIRE(used == 556 * MIB);
+    graph_context_destroyed((CUcontext)1, context_ids[1]);
+    REQUIRE(used == 556 * MIB);
+    graph_context_destroyed((CUcontext)2, context_ids[2]);
+    REQUIRE(used == 256 * MIB);
+    clean();
+}
+
+static void *launch_partial(void *exec) {
+    REQUIRE(cuGraphLaunch(exec, (CUstream)20) == submit_result);
+    return NULL;
+}
+
+/** End a capture without a graph while a launch of its partial graph is in the
+ * driver: the charge stays during the call and afterwards only if it succeeds. */
+static void test_capture_aborted_submission(int fail) {
+    CUdeviceptr ptr;
+    CUgraph graph;
+    pthread_t thread;
+    REQUIRE(cuStreamBeginCapture_v2((CUstream)10, CU_STREAM_CAPTURE_MODE_RELAXED) == CUDA_SUCCESS);
+    REQUIRE(add(capturing, 300, 0, &ptr) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(capturing);
+    submit_result = fail ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
+    block_submit = 1; submit_entered = 0;
+    REQUIRE(pthread_create(&thread, NULL, launch_partial, exec) == 0);
+    pthread_mutex_lock(&submit_gate);
+    while (!submit_entered) pthread_cond_wait(&submit_cond, &submit_gate);
+    pthread_mutex_unlock(&submit_gate);
+    capture_end_result = CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    REQUIRE(cuStreamEndCapture((CUstream)10, &graph) == capture_end_result);
+    capture_end_result = CUDA_SUCCESS;
+    REQUIRE(used == 556 * MIB);
+    pthread_mutex_lock(&submit_gate);
+    block_submit = 0; pthread_cond_broadcast(&submit_cond);
+    pthread_mutex_unlock(&submit_gate);
+    REQUIRE(pthread_join(thread, NULL) == 0);
+    submit_result = CUDA_SUCCESS;
+    REQUIRE(used == (fail ? 256 : 556) * MIB);
+    REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+    if (!fail) REQUIRE(cuMemFree_v2(ptr) == CUDA_SUCCESS);
+    clean();
+}
+
+static atomic_int destroy_started, destroy_done;
+static pthread_t destroyer;
+
+static void *destroy_stream_thread(void *arg) {
+    atomic_store(&destroy_started, 1);
+    REQUIRE(graph_stream_destroy((CUstream)arg) == CUDA_SUCCESS);
+    atomic_store(&destroy_done, 1);
+    return NULL;
+}
+
+/** Start destroying the stream on another thread and check that it waits for
+ * the call in progress instead of finishing inside it. */
+static void destroy_stream_meanwhile(CUstream stream) {
+    atomic_store(&destroy_started, 0);
+    atomic_store(&destroy_done, 0);
+    REQUIRE(pthread_create(&destroyer, NULL, destroy_stream_thread, (void *)stream) == 0);
+    while (!atomic_load(&destroy_started)) usleep(100);
+    for (int i = 0; i < 200 && !atomic_load(&destroy_done); i++) usleep(1000);
+    REQUIRE(!atomic_load(&destroy_done));
+}
+
+static CUresult driver_alloc_destroying(CUdeviceptr *ptr, size_t bytes, CUstream stream) {
+    CUresult res = driver_alloc_async(ptr, bytes, stream);
+    destroy_stream_meanwhile(stream);
+    return res;
+}
+
+static CUresult driver_end_destroying(CUstream stream, CUgraph *graph) {
+    CUresult res = driver_end_capture(stream, graph);
+    destroy_stream_meanwhile(stream);
+    return res;
+}
+
+/** Keep a captured allocation whole when its stream is destroyed during the
+ * allocation or right after the native capture ends. */
+static void test_capture_teardown_races(void) {
+    CUdeviceptr ptr;
+    void *alloc = cuda_library_entry[OVERRIDE_cuMemAllocAsync].fn_ptr;
+    cuda_library_entry[OVERRIDE_cuMemAllocAsync].fn_ptr = driver_alloc_destroying;
+    for (int fail = 0; fail < 2; fail++) {
+        REQUIRE(cuStreamBeginCapture_v2((CUstream)10, CU_STREAM_CAPTURE_MODE_RELAXED) == CUDA_SUCCESS);
+        add_result = fail ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
+        REQUIRE(cuMemAllocAsync(&ptr, 300 * MIB, (CUstream)10) == add_result);
+        add_result = CUDA_SUCCESS;
+        REQUIRE(pthread_join(destroyer, NULL) == 0);
+        capturing = NULL;  /* the fixture keeps capture state per thread */
+        REQUIRE(used == 256 * MIB);
+        clean();
+    }
+    cuda_library_entry[OVERRIDE_cuMemAllocAsync].fn_ptr = alloc;
+
+    CUgraph graph = NULL;
+    void *end = cuda_library_entry[OVERRIDE_cuStreamEndCapture].fn_ptr;
+    cuda_library_entry[OVERRIDE_cuStreamEndCapture].fn_ptr = driver_end_destroying;
+    REQUIRE(cuStreamBeginCapture_v2((CUstream)10, CU_STREAM_CAPTURE_MODE_RELAXED) == CUDA_SUCCESS);
+    REQUIRE(add(capturing, 300, 0, &ptr) == CUDA_SUCCESS);
+    REQUIRE(used == 556 * MIB);
+    REQUIRE(cuStreamEndCapture((CUstream)10, &graph) == CUDA_SUCCESS);
+    cuda_library_entry[OVERRIDE_cuStreamEndCapture].fn_ptr = end;
+    REQUIRE(pthread_join(destroyer, NULL) == 0);
+    REQUIRE(graph != NULL);
+    /* The graph owns the allocation, so it stays charged until the graph goes. */
+    REQUIRE(used == 556 * MIB);
+    REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
+    REQUIRE(used == 256 * MIB);
+    clean();
+}
+
 /** Reserve overlapping output and temporary demand before native submission. */
 static void test_persistent_and_pending(void) {
     CUgraph a = make_graph(), b = make_graph(); CUdeviceptr ptr;
@@ -481,6 +684,7 @@ int main(void) {
     DRIVER(cuCtxPopCurrent_v2, driver_pop);
     DRIVER(cuGraphExecUpdate_v2, driver_exec_update);
     DRIVER(cuGraphExecUpdate, driver_exec_update_legacy);
+    DRIVER(cuStreamDestroy_v2, driver_destroy_stream);
     test_persistent_and_pending(); test_trim_pressure(); test_futile_trim();
     for (int mode = 0; mode < 3; mode++) test_output_admission(mode);
     for (int mode = 0; mode < 2; mode++) test_upload_only_output(mode);
@@ -488,7 +692,12 @@ int main(void) {
     for (int mode = 0; mode < 2; mode++) test_upload_after_launch_output(mode);
     test_output_submission_failure(); test_output_host_lifetime();
     test_serial_pool(); test_output_replay(); test_peak_removal();
-    test_query_failure(); test_graph_handle_reuse(); test_capture_queries();
+    test_query_failure(); test_graph_handle_reuse(); test_capture_queries(); test_capture_teardown();
+    test_capture_teardown_races();
+    test_capture_teardown_launched(0); test_capture_teardown_launched(1);
+    test_capture_launched_free_first();
+    test_capture_aborted_context(0); test_capture_aborted_context(1);
+    test_capture_aborted_submission(0); test_capture_aborted_submission(1);
     for (int legacy = 0; legacy < 2; legacy++) test_exec_update_output(legacy);
     test_exec_update_failure();
     test_exec_update_after_upload();
