@@ -33,6 +33,7 @@ static nvmlReturn_t sample_result[MAX_FAKE_DEVICES];
 static nvml_ull fake_used_mem[MAX_FAKE_DEVICES];
 static unsigned int handle_requests[MAX_FAKE_DEVICES + 1];
 static unsigned int handle_request_count;
+static unsigned int legacy_handle_requests;
 static shrreg_proc_slot_t test_slot;
 
 static unsigned int index_of(nvmlDevice_t device) {
@@ -52,8 +53,18 @@ nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *deviceCount) {
     return NVML_SUCCESS;
 }
 
+/* The legacy lookup skips devices without permission, so its index space
+ * differs from the UUID table's.  The watcher must not use it. */
 nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int index,
                                         nvmlDevice_t *device) {
+    (void)index;
+    (void)device;
+    legacy_handle_requests++;
+    return NVML_ERROR_NO_PERMISSION;
+}
+
+nvmlReturn_t nvmlDeviceGetHandleByIndex_v2(unsigned int index,
+                                           nvmlDevice_t *device) {
     handle_request_count++;
     if (index >= fake_device_count) {
         handle_requests[MAX_FAKE_DEVICES]++;
@@ -151,6 +162,7 @@ static void reset_fakes(unsigned int device_count) {
     }
     memset(handle_requests, 0, sizeof(handle_requests));
     handle_request_count = 0;
+    legacy_handle_requests = 0;
     memset(&test_slot, 0, sizeof(test_slot));
     test_slot.hostpid = TEST_HOSTPID;
 }
@@ -175,6 +187,7 @@ static void run_case(const char *name, unsigned int device_count,
     }
     snprintf(what, sizeof(what), "asked NVML for %u handles, one per mapped device", expected_requests);
     check(handle_request_count == expected_requests, what);
+    check(legacy_handle_requests == 0, "never asked the legacy handle lookup");
 
     for (unsigned int nvml = 0; nvml < device_count; nvml++) {
         int is_visible = 0;

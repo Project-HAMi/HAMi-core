@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "include/libvgpu.h"
@@ -316,27 +317,42 @@ static void test_failed_retain_ends_the_probe(void) {
     check(fake_set_host_pid_count == 0, "a failed retain sets no host PID");
 }
 
+/* One selector per process: the map is built once per process and kept,
+ * so a second selector in the same process would only see the first's map. */
+static void check_denied_gpu_selector(const char *visible) {
+    reset_fakes();
+    check(setenv("CUDA_VISIBLE_DEVICES", visible, 1) == 0, "select physical GPU 1");
+    map_cuda_visible_devices();
+    fake_required_count = 1;
+    check(cuda_to_nvml_map_array[0] == 1, "numeric and UUID lists map GPU 1 to its v2 index");
+    check(set_task_pid() == NVML_SUCCESS && fake_set_host_pid_value == TEST_HOSTPID &&
+          fake_handle_index == 1 && context_size == TEST_MEMORY,
+          "fallback discovers our PID and memory on physical GPU 1");
+
+    reset_fakes();
+    check(set_task_pid_from_broker() == NVML_SUCCESS, "broker lookup succeeds");
+    CUcontext ctx;
+    cuDevicePrimaryCtxRetain(&ctx, 0);
+    size_primary_context_lazily(0);
+    check(fake_handle_index == 1 && context_size == TEST_MEMORY,
+          "broker sizing reads physical GPU 1");
+    cuDevicePrimaryCtxRelease(0);
+}
+
 static void test_denied_gpu_before_visible_device(void) {
     gpu0_denied = 1;
     const char *visible[] = {"0", "GPU-00000001-0000-0000-0000-000000000000"};
     for (int i = 0; i < 2; i++) {
-        reset_fakes();
-        check(setenv("CUDA_VISIBLE_DEVICES", visible[i], 1) == 0, "select physical GPU 1");
-        map_cuda_visible_devices();
-        fake_required_count = 1;
-        check(cuda_to_nvml_map_array[0] == i, "numeric and UUID maps use different indices");
-        check(set_task_pid() == NVML_SUCCESS && fake_set_host_pid_value == TEST_HOSTPID &&
-              fake_handle_index == 1 && context_size == TEST_MEMORY,
-              "fallback discovers our PID and memory on physical GPU 1");
-
-        reset_fakes();
-        check(set_task_pid_from_broker() == NVML_SUCCESS, "broker lookup succeeds");
-        CUcontext ctx;
-        cuDevicePrimaryCtxRetain(&ctx, 0);
-        size_primary_context_lazily(0);
-        check(fake_handle_index == 1 && context_size == TEST_MEMORY,
-              "broker sizing reads physical GPU 1");
-        cuDevicePrimaryCtxRelease(0);
+        int status = 0;
+        pid_t pid = fork();
+        if (pid == 0) {
+            failures = 0;
+            check_denied_gpu_selector(visible[i]);
+            fflush(NULL);
+            _exit(failures == 0 ? 0 : 1);
+        }
+        check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0, "each selector passes in its own process");
     }
 }
 

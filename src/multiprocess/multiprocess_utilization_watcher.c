@@ -435,7 +435,10 @@ int get_used_gpu_utilization(int *userutil,int *sysprocnum) {
 
     unsigned int nvmlCounts;
     for (i = 0; i < CUDA_DEVICE_MAX_COUNT; i++) userutil[i] = UTIL_UNAVAILABLE;
-    CHECK_NVML_API(nvmlDeviceGetCount(&nvmlCounts));
+    /* The v2 count and handles: the same NVML index space as the UUID
+     * table and nvml_to_cuda_map.  The legacy calls skip devices without
+     * permission, so they would number later GPUs differently. */
+    CHECK_NVML_API(nvmlDeviceGetCount_v2(&nvmlCounts));
 
     int devi,cudadev;
     for (devi=0;devi<nvmlCounts;devi++){
@@ -446,7 +449,7 @@ int get_used_gpu_utilization(int *userutil,int *sysprocnum) {
       if (cudadev<0)
         continue;
       nvmlDevice_t device;
-      nvmlReturn_t status = nvmlDeviceGetHandleByIndex(devi, &device);
+      nvmlReturn_t status = nvmlDeviceGetHandleByIndex_v2(devi, &device);
       if (status != NVML_SUCCESS) {
         LOG_WARN("Cannot get NVML handle for device %d: %d", devi, status);
         continue;

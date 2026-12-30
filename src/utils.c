@@ -516,14 +516,14 @@ void reset_cuda_to_nvml_map_for_nvml(void) {
     pthread_mutex_unlock(&g_map_write_lock);
 }
 
-/* Whether CUDA_VISIBLE_DEVICES selects a GPU by UUID. A MIG entry does not
- * count: it names a part of a GPU and keeps the identity map. */
-static int visible_devices_have_gpu_uuid(void) {
+/* Whether CUDA_VISIBLE_DEVICES names a MIG device. It is a part of a GPU,
+ * not a GPU NVML can find by UUID, so such a list keeps the old map. */
+static int visible_devices_have_mig(void) {
     const char *s = getenv("CUDA_VISIBLE_DEVICES");
 
     while (s != NULL) {
         s += strspn(s, " ");
-        if (strncmp(s, "GPU-", 4) == 0) {
+        if (strncmp(s, "MIG-", 4) == 0) {
             return 1;
         }
         s = strchr(s, ',');
@@ -546,9 +546,11 @@ static int map_devices_by_uuid(int map[CUDA_DEVICE_MAX_COUNT]) {
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetCount) == NULL) {
         return -1;
     }
-    /* CUDA can start first, so NVML may not be up yet. */
-    if (nvmlInit() != NVML_SUCCESS ||
-        CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetCount, &count) != CUDA_SUCCESS ||
+    /* CUDA can start first, so NVML may not be up yet. If it does not
+     * start, the lookups below still find each CUDA UUID in the shared
+     * table another process filled, so both charge the GPU to one slot. */
+    nvmlInit();
+    if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetCount, &count) != CUDA_SUCCESS ||
         count > CUDA_DEVICE_MAX_COUNT) {
         return -1;
     }
@@ -576,7 +578,14 @@ int parse_cuda_visible_env() {
     }
 
     int from_uuid = 0;
-    if (visible_devices_have_gpu_uuid()) {
+    /* CUDA lists the GPUs fastest first unless CUDA_DEVICE_ORDER is
+     * PCI_BUS_ID, while NVML lists them in PCI order, so neither an unset
+     * list nor its indexes give the NVML index: with two GPU models CUDA
+     * device 0 can be NVML device 1. Processes sharing a region must charge
+     * a GPU to the same slot however they select it, so every list is
+     * matched by UUID. If the lookup fails, the map is built as before. */
+    int unset = s == NULL || s[0] == '\0';
+    if (!visible_devices_have_mig()) {
         /* The numbering of a process never changes, so keep a map that is
          * already built rather than risk losing it to a failed lookup. */
         if (__atomic_load_n(&g_map_from_uuid, __ATOMIC_ACQUIRE)) {
@@ -584,7 +593,7 @@ int parse_cuda_visible_env() {
         }
         /* Try twice: the map is not built again once memory can be charged. */
         from_uuid = map_devices_by_uuid(map) == 0 || map_devices_by_uuid(map) == 0;
-        if (!from_uuid) {
+        if (!from_uuid && !unset) {
             LOG_WARN("Cannot find the GPUs CUDA_VISIBLE_DEVICES names by UUID");
         }
     }
