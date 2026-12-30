@@ -3176,12 +3176,13 @@ static size_t async_pool_limit_release(CUdevice dev, CUmemoryPool pool, size_t s
 }
 
 /*
- * Refunds what a pool no longer retains after a trim, a lower release
+ * Settles the charge to what a pool retains after a trim, a lower release
  * threshold, or its destruction (destroyed: it retains nothing). Entries with
  * no live chunk and no charge left are dropped.
  */
 static void async_pool_limit_refresh(CUmemoryPool pool, int destroyed) {
     size_t refund[CUDA_DEVICE_MAX_COUNT] = {0};
+    size_t charge[CUDA_DEVICE_MAX_COUNT] = {0};
     size_t retained;
 
     if (pool == NULL || __atomic_load_n(&async_pool_limits, __ATOMIC_RELAXED) == NULL) {
@@ -3196,8 +3197,17 @@ static void async_pool_limit_refresh(CUmemoryPool pool, int destroyed) {
         async_pool_limit_entry *cur = *pp;
         if (cur->pool == pool) {
             size_t amount = async_pool_limit_settle(cur, retained);
+            /* A trim leaves what the pool cannot release, such as freed
+             * blocks between live ones, whatever its release threshold. */
+            size_t grow = retained != SIZE_MAX && retained > cur->charged ?
+                          retained - cur->charged : 0;
 
             cur->destroyed |= destroyed;
+            if (grow > 0 && cur->dev >= 0 && cur->dev < CUDA_DEVICE_MAX_COUNT) {
+                cur->charged += grow;
+                device_allocasync->limit += grow;
+                charge[cur->dev] += grow;
+            }
 
             if (amount > 0) {
                 device_allocasync->limit -= amount;
@@ -3217,6 +3227,11 @@ static void async_pool_limit_refresh(CUmemoryPool pool, int destroyed) {
     for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
         if (refund[dev] > 0) {
             release_device_memory(dev, refund[dev]);
+        }
+        if (charge[dev] > 0) {
+            lock_shrreg();
+            add_gpu_device_memory_usage(getpid(), dev, charge[dev], 2);
+            unlock_shrreg();
         }
     }
     no_cancel_leave();

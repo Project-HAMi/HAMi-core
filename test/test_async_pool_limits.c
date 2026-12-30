@@ -811,6 +811,32 @@ static void test_retained_threshold_and_destroy(allocated_list *list) {
     check_eq("destroy heap leaks", leaked, 0);
 }
 
+/* The threshold is no cap: freed memory between live blocks stays in the
+ * pool after a trim, and the trim charges it again. */
+static void test_trim_keeps_fragmented_memory(allocated_list *list) {
+    CUdeviceptr p1 = 0, p2 = 0;
+
+    reset_state(list);
+    g_limit[0] = 100 * MIB;
+    g_pool_threshold[0] = 10 * MIB;
+    g_pool_high[0] = g_pool_reserved[0] = g_pool_live[0] = 30 * MIB;
+    check_eq("fragment alloc 1", cuMemAllocAsync(&p1, 30 * MIB, g_stream0), CUDA_SUCCESS);
+    g_pool_high[0] = g_pool_reserved[0] = g_pool_live[0] = 60 * MIB;
+    check_eq("fragment alloc 2", cuMemAllocAsync(&p2, 30 * MIB, g_stream0), CUDA_SUCCESS);
+    g_pool_live[0] = 30 * MIB;
+    check_eq("fragment free 1", cuMemFreeAsync(p1, g_stream0), CUDA_SUCCESS);
+    check_u64("free refunds past the threshold", g_usage[0], 30 * MIB);
+    g_trim_releases = 0;
+    check_eq("fragment trim", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
+    check_u64("trim charges what the pool kept", g_usage[0], 60 * MIB);
+    check_u64("trim charge in aggregate limit", list->limit, 60 * MIB);
+    g_trim_releases = 1;
+    g_pool_live[0] = 0;
+    check_eq("fragment free 2", cuMemFreeAsync(p2, g_stream0), CUDA_SUCCESS);
+    check_eq("fragment final trim", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
+    check_u64("final trim refunds all", g_usage[0], 0);
+}
+
 /* A failed attribute query keeps the charge: the pool may still hold it. */
 static void test_retained_unknown(allocated_list *list) {
     CUdeviceptr p = 0;
@@ -1192,6 +1218,7 @@ int main(void) {
     test_retained_memory_stays_charged(&async_list);
     test_retained_threshold_and_destroy(&async_list);
     test_retained_unknown(&async_list);
+    test_trim_keeps_fragmented_memory(&async_list);
     test_partial_reuse(&async_list);
     test_free_after_pool_destroy(&async_list);
     test_retained_trimmed_for_graph(&async_list);
