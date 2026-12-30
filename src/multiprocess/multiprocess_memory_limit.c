@@ -1758,6 +1758,7 @@ void child_reinit_flag() {
     region_info.pid = getpid();
     postinit_lock_held = 0;
     atomic_flag_clear_explicit(&postinit_local_lock, memory_order_release);
+    memset(ctx_activate, 0, sizeof(ctx_activate));
     /* The child may have inherited g_uuid_table_lock held by a thread that does
      * not exist in it; re-initialize rather than unlock (it is not the owner).
      * NVML must be re-initialized per process, so clear the readiness flag. */

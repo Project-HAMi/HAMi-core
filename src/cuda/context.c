@@ -302,8 +302,10 @@ int created_context_on(int dev) {
 static int primary_context_retains[CUDA_DEVICE_MAX_COUNT];
 
 void reset_primary_context_retains(void) {
-    for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++)
+    for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
         __atomic_store_n(&primary_context_retains[dev], 0, __ATOMIC_RELAXED);
+        ctx_activate[dev] = 0;
+    }
 }
 
 static int primary_context_active(CUdevice dev) {

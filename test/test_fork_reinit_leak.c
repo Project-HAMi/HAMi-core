@@ -91,6 +91,7 @@ int main(void) {
             status = 1;
             break;
         }
+        ctx_activate[0] = 1;
         pid_t child = fork();
         if (child > 0) {
             waitpid(child, &status, 0);
@@ -100,6 +101,11 @@ int main(void) {
         if (child < 0) {
             status = 1;
             break;
+        }
+        if (ctx_activate[0] != 0) {
+            fprintf(stderr, "depth %d: ctx_activate[0] = %d after fork, want 0\n",
+                    depth, ctx_activate[0]);
+            return 1;
         }
         ensure_initialized();
     }

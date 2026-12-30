@@ -476,6 +476,20 @@ int main(void) {
 #endif
     test_old_exports();
 
+    /* Fork child reset clears ctx_activate so the child charges its own
+     * slot on retain and releases cleanly to 0 without underflow. */
+    retain();
+    EXPECT(charged == 4096);
+    EXPECT(ctx_activate[0] == 1);
+    reset_primary_context_retains();
+    EXPECT(ctx_activate[0] == 0);
+    charged = 0;
+    references = 0;
+    retain();
+    EXPECT(charged == 4096);
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
     if (failures) return 1;
     puts("primary context charge tests passed");
     return 0;
