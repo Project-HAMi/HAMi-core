@@ -10,6 +10,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <string.h>
+#include <signal.h>
+#include <time.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
@@ -88,6 +90,32 @@ static uint32_t g_next_id = 0;
 /* Set once kcmp fails for a reason other than a closed fd (EPERM under the
  * default Docker or Kubernetes RuntimeDefault seccomp profile, ENOSYS). */
 static int g_kcmp_broken = 0;
+
+#ifdef HAMI_VK_ALLOC_TESTING
+typedef int (*thread_create_fn)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+static thread_create_fn g_thread_create = pthread_create;
+static int g_reclaim_period_ms = 1000;
+static void (*g_locked_hook)(void) = NULL;
+
+void hami_vk_alloc_test_set_reclaim_thread(thread_create_fn create, int period_ms) {
+    g_thread_create = create;
+    g_reclaim_period_ms = period_ms;
+}
+
+/* Called by prune_closed_fds while it holds g_mem_lock. */
+void hami_vk_alloc_test_set_locked_hook(void (*hook)(void)) {
+    g_locked_hook = hook;
+}
+
+static void locked_hook(void) {
+    if (g_locked_hook) g_locked_hook();
+}
+#else
+#define g_thread_create pthread_create
+#define g_reclaim_period_ms 1000
+
+static inline void locked_hook(void) {}
+#endif
 
 #ifndef F_DUPFD_QUERY
 #define F_DUPFD_QUERY (1024 + 3)  /* Linux 6.10: are two fds the same open file? */
@@ -311,6 +339,7 @@ static void put_payload(payload_t *p) {
 static void prune_closed_fds(void) {
     fd_entry_t *gone = NULL;
     pthread_mutex_lock(&g_mem_lock);
+    locked_hook();
     reg_t *regs = NULL;
     ssize_t n = -1;
     int ep = g_fd_head ? acquire_ep_locked(0, &regs, &n) : -1;
@@ -341,7 +370,8 @@ static void prune_closed_fds(void) {
 
 /* Registered with HAMi-core: a CUDA or Vulkan reservation that fails its
  * limit check first releases exports the application has closed, so it does
- * not need another Vulkan call in this process to get the quota back. */
+ * not need another Vulkan call in this process to get the quota back. The
+ * reclaim thread runs it too. */
 static void reclaim_closed_exports(void) {
     hami_budget_op_enter();
     prune_closed_fds();
@@ -363,6 +393,58 @@ static int ensure_reclaim_hook(void) {
     pthread_mutex_unlock(&g_reclaim_lock);
     return ok;
 }
+
+static int g_thread_started = 0;
+
+/* Releases closed exports about once a second while any is tracked, so
+ * another process of the pod gets the quota back even when this process
+ * makes no further memory call. */
+static void *reclaim_thread(void *arg) {
+    (void)arg;
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, NULL);  /* signals go to the application's threads */
+    const struct timespec period = { g_reclaim_period_ms / 1000, (g_reclaim_period_ms % 1000) * 1000000L };
+    for (;;) {
+        nanosleep(&period, NULL);
+        pthread_mutex_lock(&g_mem_lock);
+        int any = g_fd_head != NULL;
+        pthread_mutex_unlock(&g_mem_lock);
+        if (any) reclaim_closed_exports();
+    }
+    return NULL;
+}
+
+/* Started by the first tracked export; a failed start is retried by the
+ * next one. */
+static void start_reclaim_thread(void) {
+    if (__atomic_exchange_n(&g_thread_started, 1, __ATOMIC_ACQ_REL)) return;
+    pthread_t th;
+    int err = g_thread_create(&th, NULL, reclaim_thread, NULL);
+    if (err != 0) {
+        __atomic_store_n(&g_thread_started, 0, __ATOMIC_RELEASE);
+        HAMI_TRACE("start_reclaim_thread: cannot start (%d), retried on the next export", err);
+        return;
+    }
+    pthread_detach(th);
+}
+
+/* A forked child has no reclaim thread and does not own the parent's
+ * Vulkan objects. It gets fresh locks and no records; their charges belong
+ * to the parent and are not released here. */
+static void alloc_after_fork_child(void) {
+    pthread_mutex_init(&g_mem_lock, NULL);
+    pthread_mutex_init(&g_reclaim_lock, NULL);
+    g_mem_head = NULL;
+    g_fd_head = NULL;
+    __atomic_store_n(&g_thread_started, 0, __ATOMIC_RELAXED);
+}
+
+static void alloc_register_atfork(void) {
+    pthread_atfork(NULL, NULL, alloc_after_fork_child);
+}
+
+static pthread_once_t g_atfork_once = PTHREAD_ONCE_INIT;
 
 /* g_mem_lock held. The record of `mem` on `device`, or NULL. Non-dispatchable
  * handles are only unique per device, so the device is matched too. */
@@ -468,6 +550,8 @@ hami_vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pInfo,
         HAMI_TRACE("hami_vkAllocateMemory: device dispatch missing -> VK_ERROR_INITIALIZATION_FAILED");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+
+    pthread_once(&g_atfork_once, alloc_register_atfork);
 
     /* Allocate the tracking records first: once the driver has handed out
      * memory, every allocation must be tracked so vkFreeMemory releases it. */
@@ -597,6 +681,7 @@ hami_vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo, i
     }
     fd_entry_t *f = calloc(1, sizeof(*f));
     int err = f ? 0 : ENOMEM;
+    int tracked = 0;
     pthread_mutex_lock(&g_mem_lock);
     m = find_mem_locked(device, pGetFdInfo->memory);  /* it may have been freed meanwhile */
     if (f && m) {
@@ -620,6 +705,7 @@ hami_vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo, i
             f->next = g_fd_head;
             g_fd_head = f;
             f = NULL;
+            tracked = 1;
         }
     }
     pthread_mutex_unlock(&g_mem_lock);
@@ -631,7 +717,8 @@ hami_vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo, i
         return err == EMFILE || err == ENFILE || err == ENOSPC ? VK_ERROR_TOO_MANY_OBJECTS
                                                                 : VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    HAMI_TRACE("hami_vkGetMemoryFdKHR: memory exported as fd %d (tracked=%d)", *pFd, m != NULL);
+    if (tracked) start_reclaim_thread();
+    HAMI_TRACE("hami_vkGetMemoryFdKHR: memory exported as fd %d (tracked=%d)", *pFd, tracked);
     return r;
 }
 

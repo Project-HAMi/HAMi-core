@@ -12,6 +12,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <linux/kcmp.h>
 #include <vulkan/vulkan.h>
 
@@ -108,6 +109,34 @@ extern VKAPI_ATTR VkResult VKAPI_CALL
 hami_vkGetMemoryFdKHR(VkDevice, const VkMemoryGetFdInfoKHR*, int*);
 void hami_vk_release_device_memory(VkDevice device);
 void hami_vk_prune_closed_exports(void);
+
+typedef int (*thread_create_fn)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+void hami_vk_alloc_test_set_reclaim_thread(thread_create_fn create, int period_ms);
+void hami_vk_alloc_test_set_locked_hook(void (*hook)(void));
+
+/* Most checks need a charge to stay until an explicit call, so no reclaim
+ * thread starts unless a test asks for one. */
+static int no_thread(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) {
+    (void)t;
+    (void)a;
+    (void)fn;
+    (void)arg;
+    return EAGAIN;
+}
+
+/* Fails the first start, then starts the thread. */
+static int g_create_calls = 0;
+static int create_after_one_failure(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) {
+    if (g_create_calls++ == 0) return EAGAIN;
+    return pthread_create(t, a, fn, arg);
+}
+
+static size_t used_now(void) { return __atomic_load_n(&g_used, __ATOMIC_ACQUIRE); }
+
+static void check_child(pid_t pid, const char *msg) {
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, msg);
+}
 
 /* Every export is a new open file that supports poll, like the driver's
  * (/dev/nvidiactl for OPAQUE_FD, a dma-buf file for DMA_BUF). */
@@ -466,7 +495,108 @@ static void run_fd_cases(VkDevice dev, hami_device_dispatch_t *d,
     printf("ok (%s): a concurrent dup2 never drops the charge of an open export\n", mode);
 }
 
+/* The application frees A while its exported fd is open, closes the fd and
+ * makes no further Vulkan call. The reclaim thread releases the charge. Run
+ * in a child so the thread does not run during the other tests. The first
+ * export cannot start the thread; the second export starts it. */
+static void run_reclaim_thread_case(VkDevice dev, const VkMemoryAllocateInfo *info) {
+    fflush(stdout);
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (pid == 0) {
+        hami_vk_alloc_test_set_reclaim_thread(create_after_one_failure, 20);
+        size_t base = used_now();
+        VkMemoryGetFdInfoKHR gi = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+        };
+        VkDeviceMemory a;
+        int fd1 = -1, fd2 = -1;
+        CHECK(hami_vkAllocateMemory(dev, info, NULL, &a) == VK_SUCCESS, "A: 512 MiB");
+        gi.memory = a;
+        CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &fd1) == VK_SUCCESS, "the export succeeds when the thread cannot start");
+        CHECK(g_create_calls == 1, "the first export tried to start the thread");
+        CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &fd2) == VK_SUCCESS, "second export of A");
+        CHECK(g_create_calls == 2, "the second export started the thread");
+        hami_vkFreeMemory(dev, a, NULL);
+        CHECK(used_now() == base + (512ull << 20), "the open fds keep A charged");
+        close(fd1);
+        close(fd2);
+        for (int i = 0; i < 200 && used_now() != base; i++) usleep(10000);
+        CHECK(used_now() == base, "the reclaim thread released the closed exports");
+        _exit(0);
+    }
+    check_child(pid, "reclaim thread case");
+    printf("ok: the reclaim thread releases a closed export, and a failed start is retried\n");
+}
+
+static int g_locked_pipe[2];
+static int g_release_pipe[2];
+
+static void block_while_locked(void) {
+    char c = 1;
+    CHECK(write(g_locked_pipe[1], &c, 1) == 1, "report the lock is held");
+    CHECK(read(g_release_pipe[0], &c, 1) == 1, "wait for the release");
+}
+
+static void *prune_in_thread(void *arg) {
+    (void)arg;
+    hami_vk_prune_closed_exports();
+    return NULL;
+}
+
+/* fork() while another thread holds the layer's lock, as the reclaim thread
+ * can: the child must not deadlock, and must not release the parent's
+ * charges. */
+static void run_fork_case(VkDevice dev, const VkMemoryAllocateInfo *info) {
+    size_t base = used_now();
+    VkMemoryGetFdInfoKHR gi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+    };
+    VkDeviceMemory a;
+    int fd = -1;
+    CHECK(hami_vkAllocateMemory(dev, info, NULL, &a) == VK_SUCCESS, "A: 512 MiB");
+    gi.memory = a;
+    CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &fd) == VK_SUCCESS, "export A");
+    hami_vkFreeMemory(dev, a, NULL);
+    close(fd);
+    CHECK(used_now() == base + (512ull << 20), "the closed export is not released yet");
+
+    CHECK(pipe(g_locked_pipe) == 0 && pipe(g_release_pipe) == 0, "pipes");
+    hami_vk_alloc_test_set_locked_hook(block_while_locked);
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, prune_in_thread, NULL) == 0, "start the pruning thread");
+    char c;
+    CHECK(read(g_locked_pipe[0], &c, 1) == 1, "the other thread holds the lock");
+    fflush(stdout);
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (pid == 0) {
+        alarm(5);  /* a deadlock ends the child with SIGALRM */
+        hami_vk_alloc_test_set_locked_hook(NULL);
+        hami_vk_prune_closed_exports();
+        CHECK(used_now() == base + (512ull << 20), "the child does not release the parent's charge");
+        VkDeviceMemory b;
+        CHECK(hami_vkAllocateMemory(dev, info, NULL, &b) == VK_SUCCESS, "the child allocates");
+        hami_vkFreeMemory(dev, b, NULL);
+        CHECK(used_now() == base + (512ull << 20), "the child's own allocation is released");
+        _exit(0);
+    }
+    CHECK(write(g_release_pipe[1], &c, 1) == 1, "release the other thread");
+    CHECK(pthread_join(t, NULL) == 0, "join the pruning thread");
+    hami_vk_alloc_test_set_locked_hook(NULL);
+    check_child(pid, "the child did not deadlock and kept the parent's charge");
+    CHECK(used_now() == base, "the parent's own pass released the closed export");
+    close(g_locked_pipe[0]);
+    close(g_locked_pipe[1]);
+    close(g_release_pipe[0]);
+    close(g_release_pipe[1]);
+    printf("ok: a child forked while the lock is held does not deadlock or release the parent's charges\n");
+}
+
 int main(void) {
+    hami_vk_alloc_test_set_reclaim_thread(no_thread, 1000);
     /* A dispatchable handle points at its dispatch key, read on registration. */
     static void *dev_obj[1] = {(void *)0x1};
     VkDevice dev = (VkDevice)dev_obj;
@@ -619,6 +749,9 @@ int main(void) {
     hami_vk_prune_closed_exports();
     CHECK(g_used == 0, "nothing left charged");
     printf("ok: a charged export fails until the reclaim hook is registered, then registers it\n");
+
+    run_reclaim_thread_case(dev, &info);
+    run_fork_case(dev, &info);
 
     run_fd_cases(dev, d, &info, "epoll");
 
