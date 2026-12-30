@@ -879,7 +879,10 @@ if (TARGET vgpu)
     # GPU-free: cuInit through a WSL2-style loader must not re-enter itself.
     add_test(NAME wsl_loader_init COMMAND test_wsl_loader_init)
     add_test(NAME wsl_loader_version_first COMMAND test_wsl_loader_init version)
-    set_tests_properties(wsl_loader_init wsl_loader_version_first PROPERTIES
+    add_test(NAME wsl_loader_export_table_first COMMAND test_wsl_loader_init export_table)
+    add_test(NAME wsl_loader_export_table_dlsym_first COMMAND test_wsl_loader_init export_table_dlsym)
+    set_tests_properties(wsl_loader_init wsl_loader_version_first wsl_loader_export_table_first
+        wsl_loader_export_table_dlsym_first PROPERTIES
         ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:wsl_loader_fixture>;WSL_FIXTURE_DRIVER=$<TARGET_FILE:wsl_driver_fixture>"
         TIMEOUT 10)
     add_dependencies(test_wsl_loader_init vgpu wsl_loader_fixture wsl_driver_fixture)

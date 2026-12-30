@@ -23,6 +23,19 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    if (argc > 1 && strncmp(argv[1], "export_table", strlen("export_table")) == 0) {
+        CUresult (*get_table)(const void **, const CUuuid *) = cuGetExportTable;
+        const void *driver_init = NULL;
+        Dl_info found;
+        /* The first CUDA lookup of the process, so the driver is not loaded yet. */
+        if (strcmp(argv[1], "export_table_dlsym") == 0)
+            get_table = dlsym(dlopen("libcuda.so.1", RTLD_NOW), "cuGetExportTable");
+        if (get_table == NULL || get_table(&driver_init, NULL) != CUDA_SUCCESS || dladdr(driver_init, &found) == 0 ||
+            strstr(found.dli_fname, "wsl_driver_fixture") == NULL) {
+            fprintf(stderr, "FAIL the loader got HAMi's cuInit in cuGetExportTable\n");
+            return 1;
+        }
+    }
     CUresult res = cuInit(0);
 
     if (res != CUDA_SUCCESS) {
