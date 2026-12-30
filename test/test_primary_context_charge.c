@@ -97,19 +97,26 @@ void graph_synchronized(CUcontext ctx, CUstream stream, int whole_context,
                         uint64_t submitted) {
     (void)ctx; (void)stream; (void)whole_context; (void)submitted;
 }
+/* While set, the shared region refuses to add or remove usage. */
+static int add_fails, rm_fails;
 int add_gpu_device_memory_usage(int32_t pid, int dev, size_t usage, int type) {
     (void)pid; (void)dev; (void)type;
+    if (add_fails) return -1;
     charged += (long)usage;
     return 0;
 }
 int rm_gpu_device_memory_usage(int32_t pid, int dev, size_t usage, int type) {
     (void)pid; (void)dev; (void)type;
+    if (rm_fails) return -1;
     charged -= (long)usage;
     return 0;
 }
 
 static CUresult retain_result = CUDA_SUCCESS;
 static int driver_retains;
+/* Set by a reset: like the real driver, the context is destroyed but its
+ * references stay, and it is inactive until the next retain. */
+static int reset_destroyed;
 /* Whether cancellation was enabled when the driver last released. */
 static int release_cancel_state = -1;
 
@@ -119,6 +126,7 @@ static CUresult driver_retain(CUcontext *ctx, CUdevice dev) {
     if (retain_result != CUDA_SUCCESS) return retain_result;
     *ctx = (CUcontext)1;
     references++;
+    reset_destroyed = 0;
     return CUDA_SUCCESS;
 }
 static CUresult driver_release(CUdevice dev) {
@@ -129,10 +137,15 @@ static CUresult driver_release(CUdevice dev) {
     references--;
     return CUDA_SUCCESS;
 }
+static CUresult driver_reset(CUdevice dev) {
+    (void)dev;
+    reset_destroyed = references > 0;
+    return CUDA_SUCCESS;
+}
 static CUresult driver_get_state(CUdevice dev, unsigned int *flags, int *active) {
     (void)dev;
     *flags = 0;
-    *active = references > 0;
+    *active = references > 0 && !reset_destroyed;
     return CUDA_SUCCESS;
 }
 
@@ -304,6 +317,7 @@ int main(void) {
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxRetain)].fn_ptr = driver_retain;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxRelease_v2)].fn_ptr = driver_release;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxGetState)].fn_ptr = driver_get_state;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDevicePrimaryCtxReset_v2)].fn_ptr = driver_reset;
 
     /* The driver may support more devices than HAMi tracks. Run with
      * -fsanitize=bounds to catch even a zero-valued out-of-range access. */
@@ -342,6 +356,67 @@ int main(void) {
     retain_result = CUDA_SUCCESS;
     retain();
     EXPECT(charged == 4096);   /* and the next retain that creates it is */
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+
+    /* cudaDeviceReset destroys the primary context, not only its memory,
+     * but keeps its references. Until a retain brings it back the context
+     * holds no memory, so it is not charged. */
+    retain();
+    EXPECT(cuDevicePrimaryCtxReset_v2(0) == CUDA_SUCCESS);
+    EXPECT(references == 1);
+    EXPECT(charged == 0);      /* the destroyed context is refunded */
+    retain();
+    EXPECT(charged == 4096);   /* the retain that brings it back charges it */
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(charged == 4096);
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+    retain();
+    EXPECT(cuDevicePrimaryCtxReset_v2(0) == CUDA_SUCCESS);
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(references == 0);
+    EXPECT(charged == 0);      /* a release after the reset refunds nothing twice */
+    EXPECT(cuDevicePrimaryCtxReset_v2(0) == CUDA_SUCCESS);
+    EXPECT(charged == 0);      /* resetting an inactive context refunds nothing */
+
+    /* A reset whose refund fails keeps the charge, so the next retain does
+     * not charge the context a second time. */
+    retain();
+    rm_fails = 1;
+    EXPECT(cuDevicePrimaryCtxReset_v2(0) == CUDA_SUCCESS);
+    rm_fails = 0;
+    EXPECT(charged == 4096);
+    retain();
+    EXPECT(charged == 4096);
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(references == 0);
+    EXPECT(charged == 0);
+
+    /* A retain after a reset that cannot charge leaves nothing for the final
+     * release to refund. */
+    retain();
+    EXPECT(cuDevicePrimaryCtxReset_v2(0) == CUDA_SUCCESS);
+    EXPECT(charged == 0);
+    add_fails = 1;
+    retain();
+    add_fails = 0;
+    EXPECT(charged == 0);
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(references == 0);
+    EXPECT(charged == 0);      /* no refund of a charge that never went in */
+
+    /* A final release whose refund fails keeps the context marked charged,
+     * so a later release cannot refund it twice. */
+    retain();
+    rm_fails = 1;
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    rm_fails = 0;
+    EXPECT(charged == 4096);
+    retain();
+    EXPECT(charged == 4096);   /* still marked charged: not charged again */
     EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
     EXPECT(charged == 0);
 
