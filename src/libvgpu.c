@@ -490,6 +490,7 @@ static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuGraphExecDestroy);
     DLSYM_HOOK_FUNC(cuGraphExecUpdate_v2);
     DLSYM_HOOK_FUNC(cuGraphExecUpdate);
+    DLSYM_HOOK_FUNC(cuGraphNodeSetEnabled);
     DLSYM_HOOK_FUNC(cuGraphExecKernelNodeSetParams_v2);
     DLSYM_HOOK_FUNC(cuGraphExecKernelNodeSetParams);
     DLSYM_HOOK_FUNC(cuGraphExecNodeSetParams);

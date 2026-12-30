@@ -746,6 +746,8 @@ int main(void) {
                             prefetch_on12, 5);
     failures += check_cases("cuMemPrefetchAsync", prefetch13, "cuda13 build",
                             prefetch_on13, 3);
+    const char *enabled[] = {"cuGraphNodeSetEnabled", NULL, NULL};
+    failures += check("graph node toggle", "cuGraphNodeSetEnabled", enabled, 12000, "cuGraphNodeSetEnabled");
     failures += check_symbol_status();
     failures += check_proc_address_abi();
     failures += check_graph_stream_flags();

@@ -26,7 +26,9 @@ OPTIONAL_DLSYM_SYMBOLS.add("cuGraphMemFreeNodeGetParams")
 OPTIONAL_WRAPPER_SYMBOLS.add("cuGraphMemFreeNodeGetParams")
 # Only called internally to read conditional bodies (driver 13.2+).
 OPTIONAL_DLSYM_SYMBOLS.add("cuGraphNodeGetParams")
+OPTIONAL_DLSYM_SYMBOLS.add("cuGraphKernelNodeGetAttribute")
 OPTIONAL_WRAPPER_SYMBOLS.add("cuGraphNodeGetParams")
+OPTIONAL_WRAPPER_SYMBOLS.add("cuGraphKernelNodeGetAttribute")
 # Only called internally to read a launched CUkernel's local memory size.
 OPTIONAL_DLSYM_SYMBOLS.add("cuKernelGetAttribute")
 OPTIONAL_WRAPPER_SYMBOLS.add("cuKernelGetAttribute")
