@@ -580,7 +580,6 @@ static void run_exit_case(VkDevice dev, const VkMemoryAllocateInfo *info) {
     if (pid == 0) {
         hami_vk_alloc_test_set_reclaim_thread(real_create, 20);
         hami_vk_alloc_test_set_locked_hook(slow_pass);  /* before the thread starts */
-        g_exit_case = 1;
         VkMemoryGetFdInfoKHR gi = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
             .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
@@ -596,6 +595,7 @@ static void run_exit_case(VkDevice dev, const VkMemoryAllocateInfo *info) {
         __atomic_store_n(&g_armed, 1, __ATOMIC_SEQ_CST);  /* this thread makes no further call */
         for (int i = 0; i < 200 && !__atomic_load_n(&g_in_pass, __ATOMIC_SEQ_CST); i++) usleep(10000);
         CHECK(__atomic_load_n(&g_in_pass, __ATOMIC_SEQ_CST), "the reclaim thread is in a pass");
+        g_exit_case = 1;  /* only now: a failed check above must keep its status */
         exit(0);
     }
     int status = 0;
