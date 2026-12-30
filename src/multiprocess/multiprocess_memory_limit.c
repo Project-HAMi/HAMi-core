@@ -133,20 +133,17 @@ void sig_restore_stub(int signo){
 }
 
 void sig_swap_stub(int signo){
+    struct sigaction resume;
+    /* If the program handles SIGUSR1 itself, nothing would end this suspend. */
+    if (sigaction(SIGUSR1, NULL, &resume) != 0 || resume.sa_handler != sig_restore_stub) return;
     swap_current_gpu_status(1, 2);
 }
 
-/* Leave both signals alone if the program uses one: a suspend without its
- * resume would block the program's CUDA calls for good. */
-static void install_status_handlers(void) {
-    struct sigaction resume, suspend;
-    sigaction(SIGUSR1, NULL, &resume);
-    sigaction(SIGUSR2, NULL, &suspend);
-    /* A forked child inherits our handlers. */
-    int resume_free = resume.sa_handler == SIG_DFL || resume.sa_handler == sig_restore_stub;
-    int suspend_free = suspend.sa_handler == SIG_DFL || suspend.sa_handler == sig_swap_stub;
-    if (suspend_free) signal(SIGUSR2, resume_free ? sig_swap_stub : SIG_DFL);
-    if (resume_free) signal(SIGUSR1, suspend_free ? sig_restore_stub : SIG_DFL);
+static void install_status_handler(int signo, void (*handler)(int)) {
+    struct sigaction current;
+    /* Keep a handler of the program. An unused signal must get ours, or it ends the process. */
+    if (sigaction(signo, NULL, &current) == 0 && current.sa_handler == SIG_DFL)
+        signal(signo, handler);
 }
 
 
@@ -1548,7 +1545,8 @@ void init_proc_slot_withlock() {
     if (proc_num >= SHARED_REGION_MAX_PROCESS_NUM) {
         exit_withlock(-1);
     }
-    install_status_handlers();
+    install_status_handler(SIGUSR1, sig_restore_stub);
+    install_status_handler(SIGUSR2, sig_swap_stub);
 
     // If, by any means a pid of itself is found in region->process, then it is probably caused by crashloop
     // we need to reset it.
