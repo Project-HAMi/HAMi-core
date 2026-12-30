@@ -72,6 +72,17 @@ int getextrapid(unsigned int prev, unsigned int current, nvmlProcessInfo_t1 *pre
     return 0;
 }
 
+/* Set once the map has been built from GPU UUIDs. */
+static int g_map_from_uuid = 0;
+
+/* nvmlDeviceGetIndex gives the v2 index. A legacy lookup skips GPUs
+ * without permission and can return a different device for that index. */
+static nvmlReturn_t mapped_nvml_device(int cudadev, nvmlDevice_t *device) {
+    if (__atomic_load_n(&g_map_from_uuid, __ATOMIC_ACQUIRE))
+        return nvmlDeviceGetHandleByIndex_v2(cuda_to_nvml_map(cudadev), device);
+    return nvmlDeviceGetHandleByIndex(cuda_to_nvml_map(cudadev), device);
+}
+
 static nvmlReturn_t get_used_gpu_memory_by_pid(pid_t hostpid, int cudadev,
                                               unsigned long long *used) {
     nvmlProcessInfo_v1_t *processes;
@@ -80,7 +91,7 @@ static nvmlReturn_t get_used_gpu_memory_by_pid(pid_t hostpid, int cudadev,
     unsigned int count = SHARED_REGION_MAX_PROCESS_NUM;
     unsigned int i;
 
-    res = nvmlDeviceGetHandleByIndex(cuda_to_nvml_map(cudadev), &device);
+    res = mapped_nvml_device(cudadev, &device);
     if (res != NVML_SUCCESS) {
         return res;
     }
@@ -334,7 +345,7 @@ nvmlReturn_t set_task_pid() {
 
     CHECK_NVML_API(nvmlInit());
     // nvml_probe retains the primary context of CUDA device 0, so probe that device's NVML entry.
-    CHECK_NVML_API(nvmlDeviceGetHandleByIndex(cuda_to_nvml_map(0), &device));
+    CHECK_NVML_API(mapped_nvml_device(0, &device));
 
     res = find_own_hostpid(nvml_probe, &device, HOSTPID_DETECT_MAX_ATTEMPTS, &hostpid, &used);
     if (res != NVML_SUCCESS)
@@ -450,7 +461,7 @@ nvmlReturn_t set_task_pid_by_growth(void) {
     int cancel_state;
 
     CHECK_NVML_API(nvmlInit());
-    CHECK_NVML_API(nvmlDeviceGetHandleByIndex(cuda_to_nvml_map(0), &device));
+    CHECK_NVML_API(mapped_nvml_device(0, &device));
     /* A cancel inside the probe would skip the marker free, the context pop and the release. */
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
     res = find_own_hostpid_by_growth(nvml_growth_probe, &device, &hostpid);
@@ -504,9 +515,6 @@ void reset_cuda_to_nvml_map_for_nvml(void) {
     }
     pthread_mutex_unlock(&g_map_write_lock);
 }
-
-/* Set once the map has been built from GPU UUIDs. */
-static int g_map_from_uuid = 0;
 
 /* Whether CUDA_VISIBLE_DEVICES selects a GPU by UUID. A MIG entry does not
  * count: it names a part of a GPU and keeps the identity map. */
