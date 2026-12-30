@@ -104,7 +104,6 @@ int rm_gpu_device_memory_usage(int32_t pid, int dev, size_t bytes, int type) {
 static CUresult driver_device_count(int *count) { *count = 1; return CUDA_SUCCESS; }
 static CUresult driver_device(CUdevice *dev) { *dev = 0; return CUDA_SUCCESS; }
 
-static CUdeviceptr next_address;
 /** Simulate graph allocation node creation or an injected native failure. */
 static CUresult driver_add(CUgraphNode *node, CUgraph graph, const CUgraphNode *deps,
                             size_t ndeps, CUDA_MEM_ALLOC_NODE_PARAMS *params) {
@@ -112,9 +111,7 @@ static CUresult driver_add(CUgraphNode *node, CUgraph graph, const CUgraphNode *
     if (add_result != CUDA_SUCCESS) return add_result;
     nodes++;
     *node = (CUgraphNode)++serial;
-    /* Live allocations never overlap; next_address models reuse of freed memory. */
-    params->dptr = next_address != 0 ? next_address : ++serial * 1024 * MIB;
-    next_address = 0;
+    params->dptr = ++serial * 1024 * MIB;
     graph_nodes[(uintptr_t)*node].graph = graph;
     graph_nodes[(uintptr_t)*node].type = CU_GRAPH_NODE_TYPE_MEM_ALLOC;
     return CUDA_SUCCESS;

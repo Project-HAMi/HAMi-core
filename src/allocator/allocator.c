@@ -1042,14 +1042,6 @@ int free_raw_async(CUdeviceptr dptr, CUstream hStream) {
     return res;
 }
 
-/* The driver backs a graph's memory in blocks of this size. */
-#define GRAPH_BLOCK_SIZE ((size_t)32 << 20)
-
-typedef struct graph_range {
-    CUdeviceptr start, end;
-    struct graph_range *next;
-} graph_range;
-
 typedef struct graph_group {
     CUgraph graph;
     CUgraph owner;
@@ -1058,9 +1050,6 @@ typedef struct graph_group {
     size_t total[CUDA_DEVICE_MAX_COUNT];
     size_t temporary[CUDA_DEVICE_MAX_COUNT];
     size_t pending[CUDA_DEVICE_MAX_COUNT];
-    size_t backing[CUDA_DEVICE_MAX_COUNT];  /* blocks its allocations took */
-    size_t spare[CUDA_DEVICE_MAX_COUNT];    /* unused bytes in those blocks */
-    graph_range *ranges;                    /* addresses of all its allocations */
     struct graph_group *next;
 } graph_group;
 
@@ -1069,6 +1058,7 @@ struct graph_charge_entry {
     CUdevice dev;
     size_t size;
     CUdeviceptr ptr;
+    CUdeviceptr start, end;  /* charged part, shrinks when a later allocation reuses it */
     cuuint64_t capid;    /* stream capture it was recorded in, 0 for explicit nodes */
     int capturing;       /* that capture has not ended yet */
     int has_free;
@@ -1077,7 +1067,6 @@ struct graph_charge_entry {
     int launching;       /* admitted submissions not yet returned by the driver */
     int resident;
     int held;
-    size_t backing;      /* its part of the group's backing */
     uint64_t freed;
     uint64_t generation;
     pthread_mutex_t lifetime_mutex;
@@ -1195,58 +1184,7 @@ static void graph_group_put(graph_group *group) {
     graph_group **pp = &graph_groups;
     while (*pp != group) pp = &(*pp)->next;
     *pp = group->next;
-    while (group->ranges != NULL) {
-        graph_range *range = group->ranges;
-        group->ranges = range->next;
-        free(range);
-    }
     free(group);
-}
-
-/** Add an allocation's addresses to its graph's and return how many bytes are new. */
-static size_t graph_range_add(graph_range **list, CUdeviceptr start, size_t size) {
-    CUdeviceptr end = start + size;
-    while (*list != NULL && (*list)->end < start) list = &(*list)->next;
-    graph_range *range = *list;
-    if (range == NULL || range->start > end) {
-        range = malloc(sizeof(*range));
-        if (range == NULL) return size;
-        *range = (graph_range){start, end, *list};
-        *list = range;
-        return size;
-    }
-    size_t known = range->end - range->start;
-    if (start < range->start) range->start = start;
-    if (end > range->end) range->end = end;
-    while (range->next != NULL && range->next->start <= range->end) {
-        graph_range *next = range->next;
-        known += next->end - next->start;
-        if (next->end > range->end) range->end = next->end;
-        range->next = next->next;
-        free(next);
-    }
-    return range->end - range->start - known;
-}
-
-/**
- * Take a new graph allocation's memory the way the driver does and return the
- * blocks it needs. The driver gives an allocation the addresses of one that the
- * graph has freed before it, and backs those addresses once. The other bytes
- * come from space left in the graph's blocks, or all from new blocks.
- */
-static size_t graph_back(graph_group *group, int dev, CUdeviceptr ptr, size_t size) {
-    size_t bytes = graph_range_add(&group->ranges, ptr, size), blocks = 0;
-    if (bytes > group->spare[dev]) {
-        blocks = (bytes + GRAPH_BLOCK_SIZE - 1) / GRAPH_BLOCK_SIZE * GRAPH_BLOCK_SIZE;
-        group->spare[dev] += blocks;
-    }
-    group->spare[dev] -= bytes;
-    return blocks;
-}
-
-/** Bytes that a graph's allocations need less than their sizes add up to. */
-static size_t graph_reused(const graph_group *group, int dev) {
-    return group->total[dev] > group->backing[dev] ? group->total[dev] - group->backing[dev] : 0;
 }
 
 /** Resolve a live root without reusing a retired graph handle's identity. */
@@ -1262,21 +1200,22 @@ static uint64_t graph_root_id(CUgraph owner) {
 static size_t graph_pending_total(uint64_t root, int dev) {
     size_t total = 0;
     for (graph_group *g = graph_groups; g != NULL; g = g->next) {
-        size_t reused = graph_reused(g, dev);
-        if (g->root == root && g->pending[dev] > reused) total += g->pending[dev] - reused;
+        if (g->root == root) total += g->pending[dev];
     }
     return total;
 }
 
-/** Change a graph's sums and update its owning root's cached demand. */
-static void graph_group_change(graph_group *group, int dev, ssize_t total, ssize_t backing, ssize_t pending) {
-    size_t before = graph_pending_total(group->root, dev);
-    group->total[dev] += total;
-    group->backing[dev] += backing;
-    group->pending[dev] += pending;
-    size_t after = graph_pending_total(group->root, dev);
-    if (after > graph_pending_peak[dev]) graph_pending_peak[dev] = after;
-    else if (after < before && before == graph_pending_peak[dev]) graph_pending_dirty |= 1u << dev;
+/** Add a pending allocation and update its owning root's cached demand. */
+static void graph_pending_add(graph_group *group, int dev, size_t bytes) {
+    group->pending[dev] += bytes;
+    size_t total = graph_pending_total(group->root, dev);
+    if (total > graph_pending_peak[dev]) graph_pending_peak[dev] = total;
+}
+
+/** Remove a pending allocation and invalidate its cached peak when needed. */
+static void graph_pending_remove(graph_group *group, int dev, size_t bytes) {
+    if (graph_pending_total(group->root, dev) == graph_pending_peak[dev]) graph_pending_dirty |= 1u << dev;
+    group->pending[dev] -= bytes;
 }
 
 /** Move an allocation's charge between pending and persistent demand. */
@@ -1286,11 +1225,11 @@ static void graph_entry_update(graph_charge_entry *e) {
     if (resident == e->resident && held == e->held) return;
     if (e->held) {
         if (e->resident) graph_persistent[e->dev] -= e->size;
-        else graph_group_change(e->group, e->dev, 0, 0, -(ssize_t)e->size);
+        else graph_pending_remove(e->group, e->dev, e->size);
     }
     if (held) {
         if (resident) graph_persistent[e->dev] += e->size;
-        else graph_group_change(e->group, e->dev, 0, 0, e->size);
+        else graph_pending_add(e->group, e->dev, e->size);
     }
     e->resident = resident;
     e->held = held;
@@ -1518,9 +1457,7 @@ static unsigned int graph_trim_mask(int dev, size_t addon) {
     return mask;
 }
 
-/** Apply cached graph demand changes under the shared quota lock. With check,
- *  refuse those past the limit; GRAPH_TRY does so without counting a refusal. */
-#define GRAPH_TRY 2
+/** Apply cached graph demand changes under the shared quota lock. */
 static int graph_rebalance(int check) {
     graph_update_cache();
     int ret = 0;
@@ -1530,7 +1467,7 @@ static int graph_rebalance(int check) {
         if (want > have) {
             if (check) {
                 if (reserve_device_memory_impl(dev, want - have) != 0) {
-                    if (check != GRAPH_TRY) count_memory_refusal(dev);
+                    count_memory_refusal(dev);
                     ret = CUDA_ERROR_OUT_OF_MEMORY;
                     continue;
                 }
@@ -1583,22 +1520,19 @@ static void graph_drop_entry(graph_charge_entry *e) {
     while (*pp != e) pp = &(*pp)->next;
     *pp = e->next;
     graph_group *group = e->group;
-    int pending = e->held && !e->resident;
-    graph_group_change(group, e->dev, -(ssize_t)e->size, -(ssize_t)e->backing, pending ? -(ssize_t)e->size : 0);
+    group->total[e->dev] -= e->size;
     graph_total[e->dev] -= e->size;
     if (e->has_free) group->temporary[e->dev] -= e->size;
-    if (e->held && e->resident) graph_persistent[e->dev] -= e->size;
+    if (e->held) {
+        if (e->resident) graph_persistent[e->dev] -= e->size;
+        else graph_pending_remove(group, e->dev, e->size);
+    }
     pthread_mutex_destroy(&e->lifetime_mutex);
     free(e);
     graph_group_put(group);
 }
 
-/**
- * Reserve quota and bookkeeping before adding a graph allocation. One that
- * memory the graph has freed can hold is admitted without a reservation: only
- * its address tells whether the driver reused that memory, and the driver
- * takes no memory for a graph before it is launched or uploaded.
- */
+/** Reserve quota and bookkeeping before adding a graph allocation. */
 int graph_alloc_begin(CUgraph graph, CUdevice dev, size_t size, cuuint64_t capid, int capturing,
                       graph_charge_entry **out) {
     *out = NULL;
@@ -1616,7 +1550,6 @@ int graph_alloc_begin(CUgraph graph, CUdevice dev, size_t size, cuuint64_t capid
     g->graph = graph;
     g->dev = dev;
     g->size = size;
-    g->held = 1;
     g->capid = capid;
     g->capturing = capturing;
     graph_lock();
@@ -1641,12 +1574,11 @@ int graph_alloc_begin(CUgraph graph, CUdevice dev, size_t size, cuuint64_t capid
     }
     g->group = group;
     group->refs++;
-    size_t needed = group->total[dev] - graph_reused(group, dev);
-    size_t live = group->total[dev] - group->temporary[dev];
-    int reuse = needed >= live && needed - live >= size;
-    g->backing = reuse ? 0 : size;
-    graph_group_change(group, dev, size, g->backing, size);
+    group->total[dev] += size;
     graph_total[dev] += size;
+    /* It may reuse memory the graph has freed; graph_alloc_end() tells by the address. */
+    g->held = group->temporary[dev] < size;
+    if (g->held) graph_pending_add(group, dev, size);
     g->next = graph_charges;
     graph_charges = g;
     if (!capturing) graph_refresh();
@@ -1662,25 +1594,32 @@ int graph_alloc_begin(CUgraph graph, CUdevice dev, size_t size, cuuint64_t capid
     return ret;
 }
 
-/**
- * Commit a graph allocation or roll back its reservation after native failure.
- * Its address settles the charge. If the driver did not reuse memory for an
- * allocation admitted on that assumption and the rest does not fit, the
- * allocation stays uncharged and the launch check refuses the graph, which is
- * also where the driver itself runs out of memory.
- */
+/** Commit a graph allocation or roll back its reservation after native failure. */
 void graph_alloc_end(graph_charge_entry *entry, CUdeviceptr ptr, CUresult result) {
     if (entry == NULL) return;
     graph_lock();
     if (result == CUDA_SUCCESS) {
         entry->ptr = ptr;
-        size_t backing = graph_back(entry->group, entry->dev, ptr, entry->size);
-        graph_group_change(entry->group, entry->dev, 0, (ssize_t)backing - (ssize_t)entry->backing, 0);
-        entry->backing = backing;
-        if (graph_rebalance(GRAPH_TRY) != 0) {
+        entry->start = ptr;
+        entry->end = ptr + entry->size;
+        /* The graph reuses freed memory at its old address. Charge it to the newest allocation only. */
+        for (graph_charge_entry *g = entry->next; g != NULL; g = g->next) {
+            if (g->group != entry->group || !g->has_free || g->resident ||
+                g->start >= entry->end || g->end <= entry->start) continue;
+            if (entry->start <= g->start) g->start = entry->end < g->end ? entry->end : g->end;
+            else if (entry->end >= g->end) g->end = entry->start;
+            size_t bytes = g->size - (g->end - g->start);
+            if (g->held) graph_pending_remove(g->group, g->dev, bytes);
+            g->group->total[g->dev] -= bytes;
+            g->group->temporary[g->dev] -= bytes;
+            graph_total[g->dev] -= bytes;
+            g->size -= bytes;
+        }
+        graph_entry_update(entry);
+        if (graph_rebalance(1) != 0) {
+            /* Not reused and over the limit: the launch check refuses the graph. */
             entry->freed = 1;
             graph_entry_update(entry);
-            graph_rebalance(0);
         }
     } else {
         int capturing = entry->capturing;
@@ -2028,12 +1967,6 @@ int graph_exec_prepare(CUgraph graph, graph_exec_state **out) {
             if (l->is_free) s->has_frees = 1;
         } else {
             s->temporary[l->entry->dev] += l->entry->size;
-        }
-    }
-    for (graph_group *g = graph_groups; g != NULL; g = g->next) {
-        for (int dev = 0; g->owner == graph && dev < CUDA_DEVICE_MAX_COUNT; dev++) {
-            size_t reused = graph_reused(g, dev);
-            s->temporary[dev] -= reused < s->temporary[dev] ? reused : s->temporary[dev];
         }
     }
     s->next = graph_states;
