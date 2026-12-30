@@ -23,6 +23,15 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    if (argc > 1 && strcmp(argv[1], "export_table") == 0) {
+        const void *driver_init = NULL;
+        Dl_info found;
+        if (cuGetExportTable(&driver_init, NULL) != CUDA_SUCCESS || dladdr(driver_init, &found) == 0 ||
+            strstr(found.dli_fname, "wsl_driver_fixture") == NULL) {
+            fprintf(stderr, "FAIL the loader got HAMi's cuInit in cuGetExportTable\n");
+            return 1;
+        }
+    }
     CUresult res = cuInit(0);
 
     if (res != CUDA_SUCCESS) {

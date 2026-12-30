@@ -123,6 +123,16 @@ CUresult cuDriverGetVersion(int *driverVersion) {
     return res;
 }
 
+/* CUPTI calls this before cuInit, so on WSL it can be the first call too. */
+CUresult cuGetExportTable(const void **ppExportTable, const CUuuid *pExportTableId) {
+    if (!cuda_driver_loaded() || !CUDA_FIND_ENTRY(cuda_library_entry, cuGetExportTable))
+        return CUDA_ERROR_NOT_INITIALIZED;
+    driver_init_enter();
+    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetExportTable, ppExportTable, pExportTableId);
+    driver_init_leave();
+    return res;
+}
+
 CUresult cuDeviceGetTexture1DLinearMaxWidth(size_t *maxWidthInElements, CUarray_format format, unsigned numChannels, CUdevice dev){
     LOG_DEBUG("cuDeviceGetTexture1DLinearMaxWidth");
     return CUDA_OVERRIDE_CALL(cuda_library_entry,cuDeviceGetTexture1DLinearMaxWidth,maxWidthInElements,format,numChannels,dev);

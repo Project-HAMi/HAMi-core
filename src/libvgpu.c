@@ -218,6 +218,7 @@ static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuDevicePrimaryCtxRelease_v2);
     DLSYM_HOOK_FUNC(cuDevicePrimaryCtxReset_v2);
     DLSYM_HOOK_FUNC(cuDriverGetVersion);
+    DLSYM_HOOK_FUNC(cuGetExportTable);
     DLSYM_HOOK_FUNC(cuDeviceGetTexture1DLinearMaxWidth);
     DLSYM_HOOK_FUNC(cuDeviceSetMemPool);
     DLSYM_HOOK_FUNC(cuFlushGPUDirectRDMAWrites);

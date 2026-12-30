@@ -52,6 +52,15 @@ CUresult cuDriverGetVersion(int *version) {
     return res;
 }
 
+/* Returns the cuInit the loader found, so the test can check whose it is. */
+CUresult cuGetExportTable(const void **table, const CUuuid *id) {
+    const char *path = getenv("WSL_FIXTURE_DRIVER");
+    void *driver = path ? dlopen(path, RTLD_NOW | RTLD_LOCAL) : NULL;
+    (void)id;
+    *table = driver ? dlsym(driver, "cuInit") : NULL;
+    return *table ? CUDA_SUCCESS : CUDA_ERROR_NO_DEVICE;
+}
+
 CUresult cuDeviceGetCount(int *count) {
     *count = 0;
     return CUDA_SUCCESS;
