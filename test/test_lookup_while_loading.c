@@ -9,6 +9,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#undef cuGetProcAddress
+extern CUresult cuGetProcAddress(const char *, void **, int, cuuint64_t);
+
 static sem_t opening;
 static pthread_t worker;
 static __thread int is_worker;
@@ -23,10 +26,12 @@ void *dlopen(const char *path, int flags) {
 }
 
 static void *look_up(void *in_worker) {
-    void *entry = NULL;
+    void *resolver = NULL, *entry = NULL;
     CUdriverProcAddressQueryResult status;
     is_worker = in_worker != NULL;
-    if (cuGetProcAddress_v2("cuInit", &entry, 2000, 0, &status) != CUDA_SUCCESS || entry != (void *)cuInit) {
+    if (cuGetProcAddress_v2("cuGetProcAddress_v2", &resolver, 2000, 0, &status) != CUDA_SUCCESS ||
+        ((__typeof__(&cuGetProcAddress_v2))resolver)("cuInit", &entry, 2000, 0, &status) != CUDA_SUCCESS ||
+        entry != (void *)cuInit) {
         fprintf(stderr, "FAIL lookup in the %s\n", is_worker ? "other thread" : "constructor");
         __atomic_add_fetch(&failures, 1, __ATOMIC_RELAXED);
     }
@@ -44,5 +49,8 @@ int main(int argc, char **argv) {
     real_dlopen = dlsym(RTLD_NEXT, "dlopen");
     if (argc < 2 || dlopen(argv[1], RTLD_NOW) == NULL) return 1;
     pthread_join(worker, NULL);
+    void *entry;
+    /* This driver only has the versioned resolver. */
+    if (cuGetProcAddress("cuInit", &entry, 2000, 0) != CUDA_ERROR_NOT_SUPPORTED) return 1;
     return failures != 0 || cuInit(0) != CUDA_SUCCESS;
 }

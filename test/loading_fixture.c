@@ -10,12 +10,14 @@ extern void plugin_loading(void);
 __attribute__((constructor)) static void load_plugin(void) { plugin_loading(); }
 #else
 /* A libcuda.so.1 that looks symbols up while it is loaded. */
+static void *driver;
 static CUresult (*real_init)(unsigned int);
 
 __attribute__((constructor)) static void load_driver(void) {
     CUresult (*init)(unsigned int) = dlsym(RTLD_DEFAULT, "cuInit");
     if (init == NULL || init(0) != CUDA_ERROR_NOT_INITIALIZED) abort();
-    real_init = dlsym(dlopen(getenv("WSL_FIXTURE_DRIVER"), RTLD_NOW), "cuInit");
+    driver = dlopen(getenv("WSL_FIXTURE_DRIVER"), RTLD_NOW);
+    real_init = dlsym(driver, "cuInit");
 }
 
 CUresult cuInit(unsigned int flags) { return real_init(flags); }
@@ -28,8 +30,8 @@ CUresult cuDeviceGetCount(int *count) {
 CUresult cuGetProcAddress_v2(const char *name, void **entry, int version, cuuint64_t flags,
                              CUdriverProcAddressQueryResult *status) {
     (void)name; (void)version; (void)flags;
-    *entry = (void *)real_init;
+    *entry = dlsym(driver, "cuInit");
     *status = CU_GET_PROC_ADDRESS_SUCCESS;
-    return real_init(0);
+    return *entry == (void *)real_init ? CUDA_SUCCESS : CUDA_ERROR_UNKNOWN;
 }
 #endif

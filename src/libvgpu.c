@@ -92,11 +92,12 @@ fp_dlsym libvgpu_get_real_dlsym(void) {
 /* dlopen() must not run inside the once: a library constructor in another thread
  * can hold the loader lock and need the driver too. Both threads load it then. */
 static void load_driver(void) {
+    static pthread_once_t logging = PTHREAD_ONCE_INIT;
     static int loaded;
     static __thread int loading;
     if (loading || __atomic_load_n(&loaded, __ATOMIC_ACQUIRE)) return;
     loading = 1;
-    log_utils_init();
+    pthread_once(&logging, log_utils_init);
     initialize_dlsym();
     load_cuda_libraries();
     pthread_once(&pre_cuinit_flag, (void (*)(void))preInit);
@@ -519,7 +520,7 @@ static const struct cuda_hook *lookup_cuda_hook(const char *symbol) {
 void* __dlsym_hook_section(void* handle, const char* symbol) {
     (void)handle;
     const struct cuda_hook *hook = lookup_cuda_hook(symbol);
-    if (hook->driver && !hook->driver->fn_ptr) {
+    if (hook->driver && !__atomic_load_n(&hook->driver->fn_ptr, __ATOMIC_ACQUIRE)) {
         LOG_WARN("CUDA driver does not provide %s", symbol);
         return NULL;
     }
@@ -529,7 +530,7 @@ void* __dlsym_hook_section(void* handle, const char* symbol) {
 /* Match exported names; used by the dlsym hook. */
 void* __dlsym_hook_section_exported(const char* symbol) {
     const struct cuda_hook *hook = lookup_cuda_hook(symbol);
-    if (hook->driver && !hook->driver->fn_ptr)
+    if (hook->driver && !__atomic_load_n(&hook->driver->fn_ptr, __ATOMIC_ACQUIRE))
         return NULL;
     return matched_hook(symbol, hook->exported_function);
 }
@@ -1187,6 +1188,10 @@ FUNC_ATTR_VISIBLE int vgpu_hostpid_found(void) {
 // Set after the first successful cuInit; later calls return at once.
 static int cuinit_succeeded;
 
+int cuda_driver_initialized(void) {
+    return __atomic_load_n(&cuinit_succeeded, __ATOMIC_ACQUIRE);
+}
+
 void childReinitPostInit() {
     hostpid_broker_admission_fork_child();
     hostpid_fallback_lock_after_fork();
@@ -1203,7 +1208,7 @@ void childReinitPostInit() {
 
 int cuda_driver_loaded(void) {
     load_driver();
-    return __atomic_load_n(&cuda_library_entry[CUDA_OVERRIDE_ENUM(cuInit)].fn_ptr, __ATOMIC_ACQUIRE) != NULL;
+    return CUDA_FIND_ENTRY(cuda_library_entry, cuInit) != NULL;
 }
 
 void ensure_post_init() {

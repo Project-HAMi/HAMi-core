@@ -31,7 +31,8 @@ typedef CUresult (*cuda_sym_t)();
 
 #define CUDA_OVERRIDE_ENUM(x) OVERRIDE_##x
 
-#define CUDA_FIND_ENTRY(table, sym) ({ (table)[CUDA_OVERRIDE_ENUM(sym)].fn_ptr; })
+/* Atomic, because another thread can still be loading the table. */
+#define CUDA_FIND_ENTRY(table, sym) __atomic_load_n(&(table)[CUDA_OVERRIDE_ENUM(sym)].fn_ptr, __ATOMIC_ACQUIRE)
 
 #define CUDA_OVERRIDE_CALL(table, sym, ...)                                    \
   ({    \
