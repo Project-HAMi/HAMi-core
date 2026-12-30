@@ -503,9 +503,11 @@ static CUresult reset_primary_context(CUdevice dev, primary_teardown_fn legacy) 
         res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuDevicePrimaryCtxReset_v2, dev);
     }
     driver_admission_release(&lease_fd);
-    // The driver keeps its retain count across a reset, so the count here
-    // stays as it is and releases after the reset count down as before.
+    // The _v2 reset keeps the driver's retain count, so releases after it
+    // count down as before. The legacy reset clears it.
     if (res == CUDA_SUCCESS) {
+        if (legacy != NULL && dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT)
+            __atomic_store_n(&primary_context_retains[dev], 0, __ATOMIC_RELAXED);
         // The reset destroys the context itself, which then holds no memory
         // until a retain brings it back; that retain charges it again. A
         // refund that fails keeps the charge, so the retain adds nothing.

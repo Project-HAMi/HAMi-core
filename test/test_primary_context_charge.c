@@ -59,7 +59,8 @@ void graph_primary_context_prepare_release(CUdevice dev) { (void)dev; }
 void graph_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)reset; }
 void module_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; }
 void module_primary_context_released(CUdevice dev, int reset) { (void)dev; (void)reset; }
-void module_teardown_begin(void) {}
+static int teardown_begins;
+void module_teardown_begin(void) { teardown_begins++; }
 void module_teardown_end(void) {}
 void module_context_destroyed(CUcontext ctx, cuuint64_t id) { (void)ctx; (void)id; }
 void array_primary_context(CUdevice dev, CUcontext ctx) { (void)dev; (void)ctx; }
@@ -326,9 +327,11 @@ static CUresult driver_old_release(CUdevice dev) {
     if (references > 0) references--;
     return CUDA_SUCCESS;
 }
+/* Unlike _v2, the old reset also clears the retain count. */
 static CUresult driver_old_reset(CUdevice dev) {
     (void)dev;
     old_resets++;
+    references = 0;
     return CUDA_SUCCESS;
 }
 
@@ -349,6 +352,15 @@ static void test_old_exports(void) {
     EXPECT(cuDevicePrimaryCtxRelease(0) == CUDA_SUCCESS);
     EXPECT(charged == 0);      /* an extra release refunds nothing twice */
     EXPECT(old_releases == 3 && old_resets == 1);
+
+    /* A retain after the old reset starts a new count: its release is final. */
+    retain();
+    EXPECT(cuDevicePrimaryCtxReset(0) == CUDA_SUCCESS);
+    retain();
+    teardown_begins = 0;
+    EXPECT(cuDevicePrimaryCtxRelease_v2(0) == CUDA_SUCCESS);
+    EXPECT(teardown_begins == 1);
+    EXPECT(charged == 0);
 }
 
 int main(void) {
