@@ -1081,7 +1081,7 @@ add_executable(test_vulkan_alloc
 target_include_directories(test_vulkan_alloc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(test_vulkan_alloc vulkan_headers -lpthread -ldl)
 add_test(NAME vulkan_alloc COMMAND test_vulkan_alloc)
-set_tests_properties(vulkan_alloc PROPERTIES TIMEOUT 10)
+set_tests_properties(vulkan_alloc PROPERTIES TIMEOUT 30)
 
 add_executable(test_vulkan_submit
     ${TEST_CPP_SOURCE_DIR}/vulkan/test_submit.c

@@ -376,7 +376,8 @@ static __thread int t_reclaimer = 0;
 
 /* Releases closed exports about once a second while any is tracked, so
  * another process of the pod gets the quota back even when this process
- * makes no further memory call. */
+ * makes no further memory call. Ends once none is tracked, so it does not
+ * keep the process alive after the application's threads have ended. */
 static void *reclaim_thread(void *arg) {
     (void)arg;
     t_reclaimer = 1;
@@ -388,8 +389,9 @@ static void *reclaim_thread(void *arg) {
         nanosleep(&period, NULL);
         pthread_mutex_lock(&g_mem_lock);
         int any = g_fd_head != NULL;
+        if (!any) g_thread_started = 0;  /* the next tracked export starts a new one */
         pthread_mutex_unlock(&g_mem_lock);
-        if (!any) continue;
+        if (!any) return NULL;
         /* The gate before g_stop_lock: the gate can wait for a sampler that
          * calls exit, and exit then waits for g_stop_lock. */
         hami_budget_op_enter();
@@ -413,9 +415,8 @@ static void stop_reclaim_thread(void) {
     pthread_mutex_unlock(&g_stop_lock);
 }
 
-/* Started once, by the first tracked export. */
+/* Called by the tracked export that set g_thread_started. */
 static void start_reclaim_thread(void) {
-    if (__atomic_exchange_n(&g_thread_started, 1, __ATOMIC_ACQ_REL)) return;
     /* A charged export has initialized HAMi-core, so its exit handler is
      * already registered and runs after this one. */
     if (!g_stop_registered) g_stop_registered = atexit(stop_reclaim_thread) == 0;
@@ -685,7 +686,7 @@ hami_vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo, i
     }
     fd_entry_t *f = calloc(1, sizeof(*f));
     int err = f ? 0 : ENOMEM;
-    int tracked = 0;
+    int tracked = 0, start = 0;
     pthread_mutex_lock(&g_mem_lock);
     m = find_mem_locked(device, pGetFdInfo->memory);  /* it may have been freed meanwhile */
     if (f && m) {
@@ -710,6 +711,8 @@ hami_vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo, i
             g_fd_head = f;
             f = NULL;
             tracked = 1;
+            start = !g_thread_started;  /* under g_mem_lock, like the thread's exit */
+            g_thread_started = 1;
         }
     }
     pthread_mutex_unlock(&g_mem_lock);
@@ -721,7 +724,7 @@ hami_vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo, i
         return err == EMFILE || err == ENFILE || err == ENOSPC ? VK_ERROR_TOO_MANY_OBJECTS
                                                                 : VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    if (tracked) start_reclaim_thread();
+    if (start) start_reclaim_thread();
     HAMI_TRACE("hami_vkGetMemoryFdKHR: memory exported as fd %d (tracked=%d)", *pFd, tracked);
     return r;
 }

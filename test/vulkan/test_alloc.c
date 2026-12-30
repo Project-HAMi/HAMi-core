@@ -126,17 +126,38 @@ void hami_vk_prune_closed_exports(void);
 
 /* The layer starts its reclaim thread with pthread_create. Most checks need
  * a closed export to stay charged until an explicit call, so the thread is
- * refused unless a test allows it (in a child). The test's own threads use
+ * refused unless a test allows it (in a child), and g_workers_done counts
+ * the reclaim threads that have ended. The test's own threads use
  * start_thread. */
 static int g_allow_reclaim_thread = 0;
+static int g_workers_started = 0;
+static int g_workers_done = 0;
 typedef int (*create_fn)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 static int start_thread(pthread_t *t, void *(*fn)(void *), void *arg) {
     create_fn real = (create_fn)dlsym(RTLD_NEXT, "pthread_create");
     return real ? real(t, NULL, fn, arg) : EAGAIN;
 }
+struct worker {
+    void *(*fn)(void *);
+    void *arg;
+};
+static void *run_worker(void *p) {
+    struct worker w = *(struct worker *)p;
+    free(p);
+    void *r = w.fn(w.arg);
+    __atomic_add_fetch(&g_workers_done, 1, __ATOMIC_SEQ_CST);
+    return r;
+}
 int pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) {
     (void)a;
-    return g_allow_reclaim_thread ? start_thread(t, fn, arg) : EAGAIN;
+    struct worker *w = g_allow_reclaim_thread ? malloc(sizeof(*w)) : NULL;
+    if (!w) return EAGAIN;
+    w->fn = fn;
+    w->arg = arg;
+    int err = start_thread(t, run_worker, w);
+    if (err) free(w);
+    else __atomic_add_fetch(&g_workers_started, 1, __ATOMIC_SEQ_CST);
+    return err;
 }
 
 static size_t used_now(void) { return __atomic_load_n(&g_used, __ATOMIC_ACQUIRE); }
@@ -514,8 +535,9 @@ static void run_fd_cases(VkDevice dev, hami_device_dispatch_t *d,
 }
 
 /* The application frees A while its exported fd is open, closes the fd and
- * makes no further Vulkan call. The reclaim thread releases the charge. Run
- * in a child so the thread does not run during the other tests. */
+ * makes no further Vulkan call. The reclaim thread releases the charge and
+ * ends; the next export starts a new one. Run in a child so the thread does
+ * not run during the other tests. */
 static void run_reclaim_thread_case(VkDevice dev, const VkMemoryAllocateInfo *info) {
     fflush(stdout);
     pid_t pid = fork();
@@ -529,18 +551,22 @@ static void run_reclaim_thread_case(VkDevice dev, const VkMemoryAllocateInfo *in
         };
         VkDeviceMemory a;
         int fd = -1;
-        CHECK(hami_vkAllocateMemory(dev, info, NULL, &a) == VK_SUCCESS, "A: 512 MiB");
-        gi.memory = a;
-        CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &fd) == VK_SUCCESS, "export A");
-        hami_vkFreeMemory(dev, a, NULL);
-        CHECK(used_now() == base + (512ull << 20), "the open fd keeps A charged");
-        close(fd);
-        for (int i = 0; i < 300 && used_now() != base; i++) usleep(10000);
-        CHECK(used_now() == base, "the reclaim thread released the closed export");
+        for (int round = 1; round <= 2; round++) {
+            CHECK(hami_vkAllocateMemory(dev, info, NULL, &a) == VK_SUCCESS, "A: 512 MiB");
+            gi.memory = a;
+            CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &fd) == VK_SUCCESS, "export A");
+            hami_vkFreeMemory(dev, a, NULL);
+            CHECK(used_now() == base + (512ull << 20), "the open fd keeps A charged");
+            close(fd);
+            for (int i = 0; i < 300 && used_now() != base; i++) usleep(10000);
+            CHECK(used_now() == base, "the reclaim thread released the closed export");
+            for (int i = 0; i < 300 && __atomic_load_n(&g_workers_done, __ATOMIC_SEQ_CST) < round; i++) usleep(10000);
+            CHECK(__atomic_load_n(&g_workers_done, __ATOMIC_SEQ_CST) == round, "the idle reclaim thread ends");
+        }
         _exit(0);
     }
     check_child(pid, "reclaim thread case");
-    printf("ok: the reclaim thread releases a closed export\n");
+    printf("ok: the reclaim thread releases a closed export, ends when idle and starts again\n");
 }
 
 static int g_last_fd = -1;
@@ -578,6 +604,7 @@ static void run_exit_case(VkDevice dev, const VkMemoryAllocateInfo *info) {
         CHECK(hami_vkAllocateMemory(dev, info, NULL, &b) == VK_SUCCESS, "B: 512 MiB");
         gi.memory = b;
         CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &g_last_fd) == VK_SUCCESS, "export B, kept open");
+        CHECK(__atomic_load_n(&g_workers_started, __ATOMIC_SEQ_CST) == 1, "two exports start one reclaim thread");
         hami_vkFreeMemory(dev, b, NULL);
         __atomic_store_n(&g_armed, 1, __ATOMIC_SEQ_CST);  /* this thread makes no further call */
         close(fd);
