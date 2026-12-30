@@ -334,6 +334,43 @@ static void test_output_admission(int mode) {
     clean();
 }
 
+/** Refund an output that was only uploaded once its graph and executable are gone:
+ * without a launch the allocation never existed, only pool backing that a trim frees. */
+static void test_upload_only_output(int mode) {
+    CUgraph graph = make_graph(); CUdeviceptr ptr;
+    REQUIRE(add(graph, 512, 0, &ptr) == CUDA_SUCCESS);
+    CUgraphExec exec;
+    if (mode) {
+        CUDA_GRAPH_INSTANTIATE_PARAMS params = {0};
+        params.flags = CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD;
+        REQUIRE(cuGraphInstantiateWithParams(&exec, graph, &params) == CUDA_SUCCESS);
+    } else {
+        exec = instantiate(graph);
+        REQUIRE(cuGraphUpload(exec, NULL) == CUDA_SUCCESS);
+    }
+    reserved = 512 * MIB;
+    REQUIRE(used == 768 * MIB);
+    destroy(graph, exec);
+    REQUIRE(used == 768 * MIB);
+    clean();
+}
+
+/** Keep an uploaded output charged once a later launch makes it a live allocation. */
+static void test_upload_then_launch_output(void) {
+    CUgraph graph = make_graph(); CUdeviceptr ptr;
+    REQUIRE(add(graph, 512, 0, &ptr) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(graph);
+    REQUIRE(cuGraphUpload(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    reserved = 512 * MIB;
+    destroy(graph, exec);
+    gpu_done = 1;
+    REQUIRE(cuDeviceGraphMemTrim(0) == CUDA_SUCCESS);
+    REQUIRE(used == 768 * MIB);
+    REQUIRE(cuMemFree_v2(ptr) == CUDA_SUCCESS);
+    clean();
+}
+
 /** Restore the prospective charge when the native submission fails. */
 static void test_output_submission_failure(void) {
     CUgraph a = make_graph(), b = make_graph(); CUdeviceptr p, q;
@@ -429,6 +466,8 @@ int main(void) {
     DRIVER(cuGraphExecUpdate, driver_exec_update_legacy);
     test_persistent_and_pending(); test_trim_pressure(); test_futile_trim();
     for (int mode = 0; mode < 3; mode++) test_output_admission(mode);
+    for (int mode = 0; mode < 2; mode++) test_upload_only_output(mode);
+    test_upload_then_launch_output();
     test_output_submission_failure(); test_output_host_lifetime();
     test_serial_pool(); test_output_replay(); test_peak_removal();
     test_query_failure(); test_graph_handle_reuse(); test_capture_queries();

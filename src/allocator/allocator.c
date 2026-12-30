@@ -1070,7 +1070,8 @@ struct graph_charge_entry {
     int capturing;       /* that capture has not ended yet */
     int has_free;
     int refs;            /* Executable graphs and external frees holding this entry. */
-    int launched;        /* an exec of the graph was launched or uploaded */
+    int launched;        /* an exec of the graph was launched */
+    int uploaded;        /* live execs that uploaded it; the driver allocates it only at launch */
     int launching;       /* admitted submissions not yet returned by the driver */
     int resident;
     int held;
@@ -1086,9 +1087,7 @@ typedef struct graph_exec_link {
     uint64_t generation;
     uint64_t saved_freed, saved_generation;
     int has_free, is_free, free_done, saved_free_done;
-    /* Only an upload of this executable graph made the entry resident. */
-    int uploaded;
-    uint64_t upload_generation;
+    int uploaded;        /* this exec holds the entry's backing through an upload */
     struct graph_exec_link *update_next;
     struct graph_exec_link *next;
 } graph_exec_link;
@@ -1233,7 +1232,7 @@ static void graph_pending_remove(graph_group *group, int dev, size_t bytes) {
 
 /** Move an allocation's charge between pending and persistent demand. */
 static void graph_entry_update(graph_charge_entry *e) {
-    int resident = e->launched || e->launching;
+    int resident = e->launched || e->launching || e->uploaded;
     int held = resident || e->freed == 0;
     if (resident == e->resident && held == e->held) return;
     if (e->held) {
@@ -1765,7 +1764,8 @@ static graph_charge_entry *graph_free_begin(CUdeviceptr ptr) {
 
 /** Retire a detached allocation when no output, submission or free still needs it. */
 static void graph_entry_put(graph_charge_entry *entry) {
-    if (--entry->refs == 0 && entry->graph == NULL && !entry->launching && !entry->launched)
+    if (--entry->refs == 0 && entry->graph == NULL && !entry->launching && !entry->launched &&
+        !entry->uploaded)
         graph_drop_entry(entry);
 }
 
@@ -2108,6 +2108,10 @@ static void graph_exec_maybe_free(graph_exec_state *s) {
             graph_exec_link *l = s->entries;
             graph_charge_entry *e = l->entry;
             s->entries = l->next;
+            if (l->uploaded) {
+                e->uploaded--;
+                graph_entry_update(e);
+            }
             free(l);
             graph_entry_put(e);
         }
@@ -2168,10 +2172,9 @@ void graph_exec_updated(graph_exec_state *s, CUgraphExec exec) {
          * this executable graph. */
         for (graph_exec_link *l = old->updates; l != NULL; l = l->update_next) {
             graph_charge_entry *e = l->entry;
-            if (l->is_free || !l->uploaded || !e->launched || e->launching ||
-                e->generation != l->upload_generation)
-                continue;
-            e->launched = 0;
+            if (!l->uploaded) continue;
+            l->uploaded = 0;
+            e->uploaded--;
             graph_entry_update(e);
         }
         if (s != NULL) s->lineage = old->lineage;
@@ -2394,13 +2397,19 @@ void graph_exec_end(graph_exec_state *s, CUstream stream, CUresult result) {
             graph_submitted[e->dev] = 1;
             if (l->freed == e->freed) {
                 if (!s->upload) {
-                    l->uploaded = 0;
-                } else if (!e->launched) {
+                    e->launched = 1;
+                    e->generation++;
+                    /* From here the output lives until it is freed. */
+                    if (l->uploaded) {
+                        l->uploaded = 0;
+                        e->uploaded--;
+                    }
+                } else if (!l->uploaded) {
+                    /* Uploaded backing is pool memory, not a live output:
+                     * it goes with the executable unless a launch runs. */
                     l->uploaded = 1;
-                    l->upload_generation = e->generation;
+                    e->uploaded++;
                 }
-                e->launched = 1;
-                if (!s->upload) e->generation++;
             } else {
                 s->launched = 0;
             }
