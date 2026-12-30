@@ -158,16 +158,16 @@ static int reattach_proc_slot_nolock(void) {
         return 0;
     }
     LOG_WARN("No slot for pid %d in the shared region, registering again", getpid());
+    if (!init_proc_slot_nolock()) {
+        LOG_WARN("The shared region is full of live slots, not registering again");
+        return 0;
+    }
     uint64_t local_limits[CUDA_DEVICE_MAX_COUNT];
     do_init_device_memory_limits(local_limits, CUDA_DEVICE_MAX_COUNT);
     for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
         if (region->limit[dev] == 0 && local_limits[dev] != 0) {
             region->limit[dev] = local_limits[dev];
         }
-    }
-    if (!init_proc_slot_nolock()) {
-        LOG_WARN("The shared region is full of live slots, not registering again");
-        return 0;
     }
     return 1;
 }
@@ -2383,16 +2383,20 @@ int get_utilization_switch() {
 void suspend_all(){
     int i;
     for (i=0;i<region_info.shared_region->proc_num;i++){
-        LOG_INFO("Sending USR2 to %d",region_info.shared_region->procs[i].pid);
-        kill(region_info.shared_region->procs[i].pid,SIGUSR2);
+        int32_t pid = atomic_load(&region_info.shared_region->procs[i].pid);
+        if (pid <= 0) continue;
+        LOG_INFO("Sending USR2 to %d", pid);
+        kill(pid, SIGUSR2);
     }
 }
 
 void resume_all(){
     int i;
     for (i=0;i<region_info.shared_region->proc_num;i++){
-        LOG_INFO("Sending USR1 to %d",region_info.shared_region->procs[i].pid);
-        kill(region_info.shared_region->procs[i].pid,SIGUSR1);
+        int32_t pid = atomic_load(&region_info.shared_region->procs[i].pid);
+        if (pid <= 0) continue;
+        LOG_INFO("Sending USR1 to %d", pid);
+        kill(pid, SIGUSR1);
     }
 }
 
@@ -2410,8 +2414,10 @@ int wait_status_all(int status){
     int i;
     int released = 1;
     for (i=0;i<region_info.shared_region->proc_num;i++) {
-        LOG_INFO("i=%d pid=%d status=%d",i,region_info.shared_region->procs[i].pid,region_info.shared_region->procs[i].status);
-        if ((region_info.shared_region->procs[i].status!=status) && (region_info.shared_region->procs[i].pid!=getpid()))
+        int32_t pid = atomic_load(&region_info.shared_region->procs[i].pid);
+        if (pid <= 0) continue;
+        LOG_INFO("i=%d pid=%d status=%d", i, pid, region_info.shared_region->procs[i].status);
+        if ((region_info.shared_region->procs[i].status != status) && (pid != getpid()))
             released = 0; 
     }
     LOG_INFO("Return released=%d",released);

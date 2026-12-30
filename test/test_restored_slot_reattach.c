@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -172,6 +173,7 @@ static void test_full_table_reuses_a_lower_slot(void) {
 static void test_full_table_of_live_slots_does_not_exit(void) {
     fill_table(1, 0);
     expect_u64("nothing registers in a table full of live slots", (uint64_t)reattach_proc_slot(), 0);
+    expect_u64("a failed registration leaves the shared limit alone", region->limit[DEV], 0);
     recreate_file();
 }
 
@@ -380,6 +382,39 @@ static void test_hook_on_uninitialized_region(void) {
     }
 }
 
+static _Atomic int signals;
+
+static void count_signal(int signo) {
+    (void)signo;
+    atomic_fetch_add(&signals, 1);
+}
+
+/* An empty slot has PID 0, and kill(0, ...) signals the whole process group, so use a group of its own. */
+static void test_empty_slot_is_skipped(void) {
+    int status = 0;
+    pid_t child;
+
+    recreate_file();
+    child = fork();
+    if (child == 0) {
+        failures = 0;
+        atomic_store(&region->procs[1].pid, getpid());
+        atomic_store(&region->proc_num, 2);
+        setpgid(0, 0);
+        signal(SIGUSR1, count_signal);
+        signal(SIGUSR2, count_signal);
+        suspend_all();
+        expect_u64("suspend_all signals the live slot only", atomic_load(&signals), 1);
+        resume_all();
+        expect_u64("resume_all signals the live slot only", atomic_load(&signals), 2);
+        expect_u64("wait_status_all ignores the empty slot", (uint64_t)wait_status_all(1), 1);
+        _exit(failures);
+    }
+    if (child < 0 || waitpid(child, &status, 0) != child || status != 0) {
+        failures++;
+    }
+}
+
 int main(void) {
     char cache_path[] = "/tmp/hami-restored-slot.XXXXXX";
     int cache_fd = mkstemp(cache_path);
@@ -424,6 +459,7 @@ int main(void) {
     test_transient_miss_changes_nothing();
     test_calls_during_compaction_reach_private_charges();
     test_host_pid_set_during_compaction_is_kept();
+    test_empty_slot_is_skipped();
     test_hook_on_uninitialized_region();
 
     unlink(cache_path);
