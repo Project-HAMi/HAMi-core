@@ -3187,6 +3187,34 @@ static int test_l19_eager_library_in_later_context(void) {
     return 0;
 }
 
+/* An eager load in a green context belongs to its primary context, so a
+ * context created after it is charged a part of its own, not half of one. */
+static int test_green_eager_library_in_later_context(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 1024 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext primary = NULL, b = NULL;
+    CUcontext green = (CUcontext)(uintptr_t)0x3c0;
+    cuuint64_t green_id = (cuuint64_t)(uintptr_t)green;
+    REQUIRE(cuDevicePrimaryCtxRetain(&primary, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(chunk_green_context(green, green_id, TEST_DEV) == 0);
+    current_ctx = green;
+    CUlibrary lib = NULL;
+    lib_load_size = 96 * MIB;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 96 * MIB);
+    REQUIRE(cuCtxCreate_v2(&b, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 192 * MIB);
+    REQUIRE(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    current_ctx = primary;
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    chunk_green_context_destroyed(green, green_id);
+    REQUIRE(cuDevicePrimaryCtxRelease_v2(TEST_DEV) == CUDA_SUCCESS);
+    return 0;
+}
+
 /* L20: if the sample after a first launch fails, the use keeps its baseline
  * and the next launch charges what the first one placed.  A failed sample
  * before the launch leaves nothing to measure from, so it is not retried. */
@@ -5250,6 +5278,8 @@ static int run_tests(void) {
                                      "l18_eager_load_without_current_context");
     extra_fails += run_isolated_case(test_l19_eager_library_in_later_context,
                                      "l19_eager_library_in_later_context");
+    extra_fails += run_isolated_case(test_green_eager_library_in_later_context,
+                                     "green_eager_library_in_later_context");
     extra_fails += run_isolated_case(test_l20_failed_sample_after_first_use,
                                      "l20_failed_sample_after_first_use");
     extra_fails += sweep_alloc_failures(first_use_alloc_case, 8, "l21_first_use_alloc");

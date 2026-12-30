@@ -3700,9 +3700,11 @@ static CUresult split_library_charge(CUmodule handle, CUcontext ctx, cuuint64_t 
         return ret;
     }
     own->handle = handle;
+    /* A green context's memory belongs to its primary context: resolve it
+     * first, so the walk below does not count the primary context twice. */
+    memory_owner_context(&ctx, &ctx_id);
     own->ctx = ctx;
     own->ctx_id = ctx_id;
-    memory_owner_context(&own->ctx, &own->ctx_id);
     own->dev = dev;
     own->size = size;
 
