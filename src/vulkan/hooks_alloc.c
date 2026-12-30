@@ -413,16 +413,19 @@ static void *reclaim_thread(void *arg) {
     const struct timespec period = { g_reclaim_period_ms / 1000, (g_reclaim_period_ms % 1000) * 1000000L };
     for (;;) {
         nanosleep(&period, NULL);
-        pthread_mutex_lock(&g_stop_lock);
-        if (g_stopped) {
-            pthread_mutex_unlock(&g_stop_lock);
-            return NULL;
-        }
         pthread_mutex_lock(&g_mem_lock);
         int any = g_fd_head != NULL;
         pthread_mutex_unlock(&g_mem_lock);
-        if (any) reclaim_closed_exports();
+        if (!any) continue;
+        /* The gate before g_stop_lock: the gate can wait for a sampler that
+         * calls exit, and exit then waits for g_stop_lock. */
+        hami_budget_op_enter();
+        pthread_mutex_lock(&g_stop_lock);
+        int stopped = g_stopped;
+        if (!stopped) prune_closed_fds();
         pthread_mutex_unlock(&g_stop_lock);
+        hami_budget_op_leave();
+        if (stopped) return NULL;
     }
     return NULL;
 }

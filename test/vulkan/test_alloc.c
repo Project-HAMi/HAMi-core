@@ -36,7 +36,17 @@ size_t hami_budget_of(int dev) { (void)dev; return BUDGET; }
 /* Memory-op gate stubs: reserve and release must run inside the gate, and
  * every enter must be matched by one leave. */
 static __thread int g_gate_depth = 0;  /* per thread, like the real gate */
-void hami_budget_op_enter(void) { g_gate_depth++; }
+/* While set, entering the gate waits, as it does while a sampler holds it. */
+static int g_sampling = 0;
+static int g_gate_waiters = 0;
+void hami_budget_op_enter(void) {
+    if (g_gate_depth == 0 && __atomic_load_n(&g_sampling, __ATOMIC_SEQ_CST)) {
+        __atomic_add_fetch(&g_gate_waiters, 1, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&g_sampling, __ATOMIC_SEQ_CST)) usleep(1000);
+        __atomic_sub_fetch(&g_gate_waiters, 1, __ATOMIC_SEQ_CST);
+    }
+    g_gate_depth++;
+}
 void hami_budget_op_leave(void) { g_gate_depth--; }
 
 /* Each GPU has its own 1 GiB limit; g_used is the sum over GPUs. */
@@ -596,6 +606,35 @@ static void run_exit_case(VkDevice dev, const VkMemoryAllocateInfo *info) {
     printf("ok: exit waits for a reclaim pass in progress and stops the thread\n");
 }
 
+/* exit() from a sampler while the reclaim thread waits for the gate: exit
+ * must not wait for that thread. */
+static void run_exit_gate_case(VkDevice dev, const VkMemoryAllocateInfo *info) {
+    fflush(stdout);
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (pid == 0) {
+        hami_vk_alloc_test_set_reclaim_thread(real_create, 20);
+        VkMemoryGetFdInfoKHR gi = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+        };
+        VkDeviceMemory a;
+        CHECK(hami_vkAllocateMemory(dev, info, NULL, &a) == VK_SUCCESS, "A: 512 MiB");
+        gi.memory = a;
+        CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &g_last_fd) == VK_SUCCESS, "export A");
+        __atomic_store_n(&g_sampling, 1, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < 200 && !__atomic_load_n(&g_gate_waiters, __ATOMIC_SEQ_CST); i++) usleep(10000);
+        CHECK(__atomic_load_n(&g_gate_waiters, __ATOMIC_SEQ_CST) == 1, "the reclaim thread waits for the gate");
+        alarm(5);  /* a deadlock in exit ends the child with SIGALRM */
+        g_exit_case = 1;
+        exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid, "exit gate case child");
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "exit does not wait for a reclaim thread blocked at the gate");
+    printf("ok: exit does not wait for a reclaim thread blocked at the gate\n");
+}
+
 static int g_locked_pipe[2];
 static int g_release_pipe[2];
 
@@ -819,6 +858,7 @@ int main(void) {
 
     run_reclaim_thread_case(dev, &info);
     run_exit_case(dev, &info);
+    run_exit_gate_case(dev, &info);
     run_fork_case(dev, &info);
 
     run_fd_cases(dev, d, &info, "epoll");
