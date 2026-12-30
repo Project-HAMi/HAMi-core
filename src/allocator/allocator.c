@@ -1457,7 +1457,9 @@ static unsigned int graph_trim_mask(int dev, size_t addon) {
     return mask;
 }
 
-/** Apply cached graph demand changes under the shared quota lock. */
+/** Apply cached graph demand changes under the shared quota lock. GRAPH_TRY checks
+ *  the limit without counting a refusal. */
+#define GRAPH_TRY 2
 static int graph_rebalance(int check) {
     graph_update_cache();
     int ret = 0;
@@ -1467,7 +1469,7 @@ static int graph_rebalance(int check) {
         if (want > have) {
             if (check) {
                 if (reserve_device_memory_impl(dev, want - have) != 0) {
-                    count_memory_refusal(dev);
+                    if (check != GRAPH_TRY) count_memory_refusal(dev);
                     ret = CUDA_ERROR_OUT_OF_MEMORY;
                     continue;
                 }
@@ -1604,7 +1606,7 @@ void graph_alloc_end(graph_charge_entry *entry, CUdeviceptr ptr, CUresult result
         entry->end = ptr + entry->size;
         /* The graph reuses freed memory at its old address. Charge it to the newest allocation only. */
         for (graph_charge_entry *g = entry->next; g != NULL; g = g->next) {
-            if (g->group != entry->group || !g->has_free || g->resident ||
+            if (g->group != entry->group || g->dev != entry->dev || !g->has_free || g->resident ||
                 g->start >= entry->end || g->end <= entry->start) continue;
             if (entry->start <= g->start) g->start = entry->end < g->end ? entry->end : g->end;
             else if (entry->end >= g->end) g->end = entry->start;
@@ -1616,10 +1618,11 @@ void graph_alloc_end(graph_charge_entry *entry, CUdeviceptr ptr, CUresult result
             g->size -= bytes;
         }
         graph_entry_update(entry);
-        if (graph_rebalance(1) != 0) {
+        if (graph_rebalance(GRAPH_TRY) != 0) {
             /* Not reused and over the limit: the launch check refuses the graph. */
             entry->freed = 1;
             graph_entry_update(entry);
+            graph_rebalance(0);
         }
     } else {
         int capturing = entry->capturing;

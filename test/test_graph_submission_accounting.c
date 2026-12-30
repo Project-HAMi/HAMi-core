@@ -823,25 +823,57 @@ static void test_failed_capture_free_query(void) {
     clean();
 }
 
-/** Temporaries that take turns at one address are charged once, others are not (issue #622). */
-static void test_sequential_temporaries(void) {
+/** Temporaries that take turns at one address are charged once (issue #622). If the driver places
+ * the last allocation elsewhere and it does not fit, the launch is refused. */
+static void test_sequential_temporaries(int elsewhere, int output) {
     CUstream stream = (CUstream)10;
-    for (int elsewhere = 0; elsewhere < 2; elsewhere++) {
-        CUgraph graph;
-        REQUIRE(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
-        for (int i = 0; i < 4; i++) {
-            CUdeviceptr ptr = (elsewhere && i == 3 ? 1024 : 256) * MIB;
-            REQUIRE(graph_record(capturing, 0, 400 * MIB, ptr, capture_id) == CUDA_SUCCESS);
-            REQUIRE(cuMemFreeAsync(ptr, stream) == CUDA_SUCCESS);
-            REQUIRE(used == 656 * MIB);
-        }
-        REQUIRE(cuStreamEndCapture(stream, &graph) == CUDA_SUCCESS);
-        CUgraphExec exec = instantiate(graph);
-        REQUIRE(cuGraphLaunch(exec, stream) == (elsewhere ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
-        REQUIRE(used == 656 * MIB);
-        destroy(graph, exec);
-        clean();
+    CUgraph graph;
+    int before = refusals;
+    REQUIRE(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
+    for (int i = 0; i < 4; i++) {
+        CUdeviceptr ptr = (elsewhere && i == 3 ? 256 + 390 : 256) * MIB;
+        REQUIRE(graph_record(capturing, 0, 400 * MIB, ptr, capture_id) == CUDA_SUCCESS);
+        if (!output || i < 3) REQUIRE(cuMemFreeAsync(ptr, stream) == CUDA_SUCCESS);
+        if (i < 3) REQUIRE(used == 656 * MIB);
     }
+    /* 10 MiB of the last allocation overlap the freed memory; all 400 are uncharged. */
+    size_t charged = (elsewhere ? 646 : 656) * MIB;
+    REQUIRE(used == charged && refusals == before);
+    REQUIRE(cuStreamEndCapture(stream, &graph) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(graph);
+    REQUIRE(cuGraphLaunch(exec, stream) == (elsewhere ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
+    REQUIRE(used == charged && refusals == before + elsewhere);
+    REQUIRE(cuStreamSynchronize(stream) == CUDA_SUCCESS);
+    if (output && !elsewhere) REQUIRE(cuMemFree(256 * MIB) == CUDA_SUCCESS);
+    destroy(graph, exec);
+    clean();
+}
+
+/** Allocations that overlap freed memory only partly add just their new bytes. */
+static void test_partial_reuse(void) {
+    static const struct { size_t at, mib, charged; } steps[] = {
+        {0, 300, 300}, {300, 100, 400}, {200, 150, 400}, {350, 200, 550}, {0, 550, 550}, {50, 550, 600},
+    };
+    CUstream stream = (CUstream)10;
+    CUgraph graph;
+    REQUIRE(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        CUdeviceptr ptr = (4096 + steps[i].at) * MIB;
+        REQUIRE(graph_record(capturing, 0, steps[i].mib * MIB, ptr, capture_id) == CUDA_SUCCESS);
+        REQUIRE(cuMemFreeAsync(ptr, stream) == CUDA_SUCCESS);
+        REQUIRE(used == (256 + steps[i].charged) * MIB);
+    }
+    REQUIRE(cuStreamEndCapture(stream, &graph) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(graph);
+    REQUIRE(cuGraphLaunch(exec, stream) == CUDA_SUCCESS);
+    REQUIRE(used == 856 * MIB);
+    /* An allocation the driver rejects leaves the charge alone. */
+    add_result = CUDA_ERROR_INVALID_VALUE;
+    REQUIRE(add(graph, 400, 1, NULL) == add_result);
+    add_result = CUDA_SUCCESS;
+    REQUIRE(used == 856 * MIB);
+    destroy(graph, exec);
+    clean();
 }
 
 /** Exercise external free ordering through both public free entry points. */
@@ -855,7 +887,8 @@ static void test_output_frees(void) {
     }
     test_output_address_reuse();
     test_failed_capture_free_query();
-    test_sequential_temporaries();
+    for (int i = 0; i < 4; i++) test_sequential_temporaries(i & 1, i >> 1);
+    test_partial_reuse();
 }
 
 /** Perform one stream or context synchronization in a test thread. */
