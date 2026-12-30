@@ -51,7 +51,7 @@ int main() {
     }
 
     for (k=0;k<84;++k) {
-        cuMemFree(dptr[k]);
+        CHECK_DRV_API(cuMemFree(dptr[k]));
     }
 
     CHECK_NVML_API(nvmlShutdown());
