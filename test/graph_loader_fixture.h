@@ -40,6 +40,7 @@ static void *graph_loader_symbol(void *handle, const char *name) {
 /** Keep an unavailable six-argument ABI null rather than borrowing its incompatible predecessor. */
 static int check_graph_loader_abi(void) {
     real_dlsym = graph_loader_symbol;
+    for (int i = 0; i < CUDA_ENTRY_END; i++) cuda_library_entry[i].fn_ptr = NULL;
     load_cuda_libraries();
     if (cuda_library_entry[OVERRIDE_cuCtxGetDevice_v2].fn_ptr ||
         cuda_library_entry[OVERRIDE_cuCtxSynchronize_v2].fn_ptr) {

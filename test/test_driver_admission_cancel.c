@@ -43,7 +43,7 @@ int env_utilization_switch;
 extern pthread_once_t pre_cuinit_flag;
 void childReinitPostInit(void);
 
-void resolve_cuda_libraries(void **entries) { (void)entries; }
+void load_cuda_libraries(void) {}
 void ensure_initialized(void) {}
 void size_primary_context_lazily(int cudadev) { (void)cudadev; }
 void reset_lazy_context_sizing(void) {}

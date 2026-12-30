@@ -18,8 +18,7 @@
 
 #define ENSURE_INITIALIZED() ensure_initialized();        \
 
-void resolve_cuda_libraries(void **entries);
-void load_cuda_libraries(void);
+extern void load_cuda_libraries();
 
 #if defined(__GNUC__) && defined(__GLIBC__)
 
@@ -62,7 +61,6 @@ void ensure_post_init();
 void ensure_hostpid();
 // True when the CUDA driver library provided cuInit.
 int cuda_driver_loaded(void);
-int cuda_driver_initialized(void);
 int driver_admission_enabled(void);
 // Returns a lease fd, or -1 when admission is off or no permit was granted.
 int driver_admission_acquire(hostpid_driver_admission_operation_t operation);

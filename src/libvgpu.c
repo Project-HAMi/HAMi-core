@@ -1,5 +1,4 @@
 #include <errno.h>
-#include <link.h>
 #include <fcntl.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -21,11 +20,9 @@
 extern void init_utilization_watcher(void);
 extern int set_host_pid(int hostpid);
 extern void allocator_init(void);
-static void preInit(void);
-static int is_cuda_hook(const char *symbol);
+void preInit();
 void childReinitPostInit();
 
-static __thread int in_preinit;
 pthread_once_t pre_cuinit_flag = PTHREAD_ONCE_INIT;
 pthread_once_t post_cuinit_flag = PTHREAD_ONCE_INIT;
 pthread_once_t hostpid_flag = PTHREAD_ONCE_INIT;
@@ -78,11 +75,9 @@ static int driver_loader_lookup(void *handle) {
 }
 
 static void initialize_dlsym(void) {
-    if (!__atomic_load_n(&real_dlsym, __ATOMIC_ACQUIRE)) {
-        fp_dlsym found = hami_find_real_dlsym(), expected = NULL;
-        if (found)
-            __atomic_compare_exchange_n(&real_dlsym, &expected, found, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-        else
+    if (real_dlsym == NULL) {
+        real_dlsym = hami_find_real_dlsym();
+        if (real_dlsym == NULL)
             LOG_ERROR("real dlsym not found");
     }
 }
@@ -94,64 +89,19 @@ fp_dlsym libvgpu_get_real_dlsym(void) {
     return real_dlsym;
 }
 
-/* Never hold the publication once while entering the dynamic loader. A
- * plugin constructor may already hold the loader lock when another caller
- * starts loading CUDA. Each contender resolves privately, then exactly one
- * publishes its complete table. RTLD_NODELETE keeps the addresses valid.
- * A contender without cuInit found no driver and never publishes. Once no
- * other one is loading, the process is settled as having no driver, so that
- * later lookups do not load again. A contender that was not counted yet can
- * still publish after that, so settling must not use up the publication. */
-static __thread void **pending_dispatch;
-static int dispatch_ready;
-
-/* cuInit goes last: cuda_driver_loaded() then means the table is complete. */
-static void publish_dispatch(void) {
-    for (int i = CUDA_ENTRY_END - 1; i >= 0; --i)
-        __atomic_store_n(&cuda_library_entry[i].fn_ptr, pending_dispatch[i], __ATOMIC_RELEASE);
-}
-
-static int ensure_dispatch(void) {
-    static pthread_once_t logging = PTHREAD_ONCE_INIT;
-    static pthread_once_t published = PTHREAD_ONCE_INIT;
-    static int loading;
-    if (in_preinit) return 0;
-    if (__atomic_load_n(&dispatch_ready, __ATOMIC_ACQUIRE)) return 1;
-
-    in_preinit = 1;
-    pthread_once(&logging, log_utils_init);
+/* dlopen() must not run inside the once: a library constructor in another thread
+ * can hold the loader lock and need the driver too. Both threads load it then. */
+static void load_driver(void) {
+    static int loaded;
+    static __thread int loading;
+    if (loading || __atomic_load_n(&loaded, __ATOMIC_ACQUIRE)) return;
+    loading = 1;
+    log_utils_init();
     initialize_dlsym();
-    void *entries[CUDA_ENTRY_END] = {0};
-    __atomic_add_fetch(&loading, 1, __ATOMIC_ACQ_REL);
-    resolve_cuda_libraries(entries);
-    pthread_once(&pre_cuinit_flag, preInit);
-    if (entries[CUDA_OVERRIDE_ENUM(cuInit)] != NULL) {
-        pending_dispatch = entries;
-        pthread_once(&published, publish_dispatch);
-        pending_dispatch = NULL;
-        __atomic_store_n(&dispatch_ready, 1, __ATOMIC_RELEASE);
-    } else if (__atomic_sub_fetch(&loading, 1, __ATOMIC_ACQ_REL) == 0) {
-        __atomic_store_n(&dispatch_ready, 1, __ATOMIC_RELEASE);
-    }
-    in_preinit = 0;
-    return __atomic_load_n(&dispatch_ready, __ATOMIC_ACQUIRE);
-}
-
-/* During its constructor libcuda has not yet returned from dlopen, so its
- * handle isn't registered. Only trust a lookup from that loader into a
- * separate object that itself exports the requested resolver. */
-static int private_resolver(void *caller, void *handle, void *native) {
-    Dl_info info;
-    struct link_map *from, *target, *provider, *loader;
-    if (!dladdr1(caller, &info, (void **)&from, RTLD_DL_LINKMAP) ||
-        !dladdr1(native, &info, (void **)&provider, RTLD_DL_LINKMAP) ||
-        dlinfo(handle, RTLD_DI_LINKMAP, &target) != 0 || provider != target || from == target)
-        return 0;
-    void *driver = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
-    if (!driver) return 0;
-    int internal = dlinfo(driver, RTLD_DI_LINKMAP, &loader) == 0 && loader == from;
-    dlclose(driver);
-    return internal;
+    load_cuda_libraries();
+    pthread_once(&pre_cuinit_flag, (void (*)(void))preInit);
+    __atomic_store_n(&loaded, 1, __ATOMIC_RELEASE);
+    loading = 0;
 }
 
 /* RTLD_NEXT is handled in dlsym_entry.S on supported architectures. */
@@ -166,23 +116,9 @@ void* libvgpu_dlsym_dispatch(void* handle, const char* symbol) {
         return real_dlsym(handle, symbol);
     }
     if (symbol[0] == 'c' && symbol[1] == 'u') {
-        int legacy = strcmp(symbol, "cuGetProcAddress") == 0;
-        int resolver = legacy || strcmp(symbol, "cuGetProcAddress_v2") == 0;
-        int init = strcmp(symbol, "cuInit") == 0;
-        /* Keep the CUDA 12.8+ export-table exception. Never inspect an
-         * unfinished table or let a cached public pointer bypass HAMi. */
-        if (strcmp(symbol, "cuGetExportTable") != 0 && !ensure_dispatch()) {
-            if (!resolver && !init)
-                return is_cuda_hook(symbol) ? NULL : real_dlsym(handle, symbol);
-            if (handle != RTLD_DEFAULT) {
-                void *native = real_dlsym(handle, symbol);
-                if (!native) return NULL;
-                if (resolver && in_preinit && private_resolver(__builtin_return_address(0), handle, native))
-                    return native;
-            }
-            if (init) return (void *)cuInit;
-            return legacy ? (void *)cuGetProcAddress : (void *)cuGetProcAddress_v2;
-        }
+        //Compatible with cuda 12.8+ fix
+        if (strcmp(symbol,"cuGetExportTable")!=0)
+            load_driver();
         /* Look the hook up in the table rather than with dlsym on this
          * library, which only sees exported symbols and so finds nothing
          * when the library is built with -fvisibility=hidden. */
@@ -577,10 +513,6 @@ static const struct cuda_hook *lookup_cuda_hook(const char *symbol) {
     static pthread_once_t initialized = PTHREAD_ONCE_INIT;
     pthread_once(&initialized, build_cuda_hook_index);
     return cuda_hook_slot(symbol);
-}
-
-static int is_cuda_hook(const char *symbol) {
-    return lookup_cuda_hook(symbol)->name != NULL;
 }
 
 /* Match table names; used by cuGetProcAddress, which resolves versions first. */
@@ -1098,7 +1030,7 @@ void* __dlsym_hook_section_nvml(void* handle, const char* symbol) {
 
 #undef DLSYM_HOOK_FUNC
 
-static void preInit(void) {
+void preInit(){
     LOG_MSG("Initializing.....");
     ENSURE_INITIALIZED();
     pthread_atfork(hostpid_broker_admission_fork_prepare,
@@ -1255,10 +1187,6 @@ FUNC_ATTR_VISIBLE int vgpu_hostpid_found(void) {
 // Set after the first successful cuInit; later calls return at once.
 static int cuinit_succeeded;
 
-int cuda_driver_initialized(void) {
-    return __atomic_load_n(&cuinit_succeeded, __ATOMIC_ACQUIRE);
-}
-
 void childReinitPostInit() {
     hostpid_broker_admission_fork_child();
     hostpid_fallback_lock_after_fork();
@@ -1274,7 +1202,7 @@ void childReinitPostInit() {
 }
 
 int cuda_driver_loaded(void) {
-    if (!ensure_dispatch()) return 0;
+    load_driver();
     return __atomic_load_n(&cuda_library_entry[CUDA_OVERRIDE_ENUM(cuInit)].fn_ptr, __ATOMIC_ACQUIRE) != NULL;
 }
 
@@ -1291,7 +1219,7 @@ void ensure_hostpid() {
     in_hostpid_init = 0;
 }
 
-CUresult cuInit(unsigned int Flags) {
+CUresult cuInit(unsigned int Flags){
     LOG_INFO("Into cuInit");
     if (!cuda_driver_loaded()) return CUDA_ERROR_NOT_INITIALIZED;
     ENSURE_INITIALIZED();

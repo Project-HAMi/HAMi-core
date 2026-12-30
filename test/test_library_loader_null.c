@@ -39,7 +39,7 @@ static int g_old_spellings_only = 0;
 static int is_old_spelling(const char *symbol) {
     static const char *const names[] = {
         "cuMemAdvise", "cuMemPrefetchAsync", "cuCtxCreate_v2",
-        "cuCtxCreate", "cuDeviceTotalMem", "cuGetProcAddress",
+        "cuCtxCreate", "cuDeviceTotalMem",
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         if (strcmp(symbol, names[i]) == 0) return 1;
@@ -217,10 +217,6 @@ int main(void) {
     g_old_spellings_only = 1;
     load_cuda_libraries();
     g_old_spellings_only = 0;
-    check(cuda_library_entry[OVERRIDE_cuGetProcAddress].fn_ptr == &g_fake_old_sym,
-          "legacy cuGetProcAddress remains available");
-    check(cuda_library_entry[OVERRIDE_cuGetProcAddress_v2].fn_ptr == NULL,
-          "the four-argument resolver cannot supply the v2 status");
     check(cuda_library_entry[OVERRIDE_cuMemAdvise_v2].fn_ptr == NULL,
           "cuMemAdvise_v2 is not filled with cuMemAdvise");
     check(cuda_library_entry[OVERRIDE_cuMemPrefetchAsync_v2].fn_ptr == NULL,

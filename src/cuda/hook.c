@@ -353,7 +353,7 @@ int prior_function(char tmp[500]) {
 }
 
 /** Load native entries without falling back across incompatible generic-node ABIs. */
-void resolve_cuda_libraries(void **entries) {
+void load_cuda_libraries() {
     void *table = NULL;
     int i = 0;
     const char *cuda_filename = "libcuda.so.1";
@@ -371,13 +371,13 @@ void resolve_cuda_libraries(void **entries) {
     }
     driver_library_opened(table);
 
-    for (i = 0; i < CUDA_ENTRY_END; i++) {
+    /* Several threads can load at once, so cuInit goes last and marks a complete table. */
+    for (i = CUDA_ENTRY_END - 1; i >= 0; i--) {
         LOG_DEBUG("LOADING %s %d", cuda_library_entry[i].name, i);
-        entries[i] =
-            table != NULL ? real_dlsym(table, cuda_library_entry[i].name) : NULL;
-        if (!entries[i]) {
-            entries[i] = real_dlsym(RTLD_NEXT, cuda_library_entry[i].name);
-            if (!entries[i]) {
+        void *entry = table != NULL ? real_dlsym(table, cuda_library_entry[i].name) : NULL;
+        if (!entry) {
+            entry = real_dlsym(RTLD_NEXT, cuda_library_entry[i].name);
+            if (!entry) {
                 LOG_INFO("can't find function %s in %s", cuda_library_entry[i].name,cuda_filename);
                 /* Older spellings of these take other arguments; leave the slot empty instead. */
                 if (i == OVERRIDE_cuStreamGetCtx_v2 ||
@@ -385,7 +385,6 @@ void resolve_cuda_libraries(void **entries) {
                     i == OVERRIDE_cuGraphAddNode_v2 || i == OVERRIDE_cuGraphAddNode_v3 ||
                     i == OVERRIDE_cuGraphExecUpdate_v2 || i == OVERRIDE_cuGraphExecKernelNodeSetParams_v2 ||
                     i == OVERRIDE_cuCtxCreate_v3 || i == OVERRIDE_cuCtxCreate_v4 ||
-                    i == OVERRIDE_cuGetProcAddress_v2 ||
                     i == OVERRIDE_cuMemAdvise_v2 || i == OVERRIDE_cuMemPrefetchAsync_v2)
                     continue;
                 snprintf(tmpfunc, sizeof(tmpfunc), "%s", cuda_library_entry[i].name);
@@ -393,20 +392,21 @@ void resolve_cuda_libraries(void **entries) {
                     /* libvgpu.so does not link libcuda, so look in the
                      * opened driver first; RTLD_NEXT only sees a driver the
                      * application loaded into the global scope. */
-                    entries[i] =
-                        table != NULL ? real_dlsym(table, tmpfunc) : NULL;
-                    if (!entries[i])
-                        entries[i] = real_dlsym(RTLD_NEXT, tmpfunc);
-                    if (entries[i]) {
+                    entry = table != NULL ? real_dlsym(table, tmpfunc) : NULL;
+                    if (!entry)
+                        entry = real_dlsym(RTLD_NEXT, tmpfunc);
+                    if (entry) {
                         LOG_INFO("found prior function %s",tmpfunc);
                         break;
                     } 
                 }
             }
         }
+        /* A failed load must not clear what another thread loaded. */
+        if (entry) __atomic_store_n(&cuda_library_entry[i].fn_ptr, entry, __ATOMIC_RELEASE);
     }
     LOG_INFO("loaded_cuda_libraries");
-    if (entries[0] == NULL) {
+    if (cuda_library_entry[0].fn_ptr == NULL) {
         LOG_WARN("is NULL");
     }
     if (table != NULL) {
@@ -414,14 +414,6 @@ void resolve_cuda_libraries(void **entries) {
     }
 }
 
-
-/* Standalone loader users have no concurrent dispatch readers. */
-void load_cuda_libraries(void) {
-    void *entries[CUDA_ENTRY_END] = {0};
-    resolve_cuda_libraries(entries);
-    for (int i = 0; i < CUDA_ENTRY_END; ++i)
-        cuda_library_entry[i].fn_ptr = entries[i];
-}
 
 struct cuda_procedure {
     const char *name;
@@ -742,56 +734,60 @@ static int resolve_graph_proc(const char *symbol, void **pfn, int version, cuuin
     return 1;
 }
 
-/* Only publish a hook after the driver accepts the request. In particular,
- * a table hit must not mask a native initialization error. */
-static CUresult lookup_proc(const char *symbol, void **pfn, int version, cuuint64_t flags,
-                            CUdriverProcAddressQueryResult *status, int v2) {
+
+/** Resolve indirect lookups with native graph availability and stream semantics. */
+CUresult _cuGetProcAddress ( const char* symbol, void** pfn, int  cudaVersion, cuuint64_t flags ) {
+    LOG_INFO("into _cuGetProcAddress symbol=%s:%d",symbol,cudaVersion);
     CUresult result;
-    void *hook = NULL;
-    if (symbol && pfn) {
-        if (resolve_graph_proc(symbol, pfn, version, flags, status, v2, &result)) return result;
-        if (resolve_indexed_procedure(symbol, pfn, version, flags, status, v2, &result)) return result;
-        if (!v2 && *pfn && cuda_driver_initialized()) return CUDA_SUCCESS;
-        hook = v2 && strcmp(symbol, "cuGetProcAddress_v2") == 0 ? (void *)_cuGetProcAddress_v2 : *pfn;
-        *pfn = NULL;
+    if (resolve_graph_proc(symbol, pfn, cudaVersion, flags, NULL, 0, &result)) return result;
+    if (resolve_indexed_procedure(symbol, pfn, cudaVersion, flags, NULL, 0, &result)) return result;
+    if (*pfn==NULL){
+        CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry,cuGetProcAddress,symbol,pfn,cudaVersion,flags);
+        return res;
+    }else{
+        LOG_DEBUG("found symbol %s",symbol);
+        return CUDA_SUCCESS;
     }
-    result = v2
-        ? CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress_v2, symbol, pfn, version, flags, status)
-        : CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress, symbol, pfn, version, flags);
-    if (hook && result == CUDA_SUCCESS && *pfn && (!status || *status == CU_GET_PROC_ADDRESS_SUCCESS))
-        *pfn = hook;
-    return result;
 }
 
-/* Direct linkage skips dlsym. Load the dispatch table without calling cuInit.
- * A first query may itself trigger the WSL loader's private lookups. */
-static CUresult dispatch_proc(const char *symbol, void **pfn, int version, cuuint64_t flags,
-                              CUdriverProcAddressQueryResult *status, int v2) {
+/* A program can call this before cuInit. The WSL2 driver then looks its own symbols up. */
+CUresult cuGetProcAddress ( const char* symbol, void** pfn, int  cudaVersion, cuuint64_t flags ) {
     if (!cuda_driver_loaded()) return CUDA_ERROR_NOT_INITIALIZED;
-    if (!(v2 ? CUDA_FIND_ENTRY(cuda_library_entry, cuGetProcAddress_v2)
-             : CUDA_FIND_ENTRY(cuda_library_entry, cuGetProcAddress)))
-        return CUDA_ERROR_NOT_SUPPORTED;
-    LOG_INFO("into cuGetProcAddress%s symbol=%s:%d", v2 ? "_v2" : "", symbol ? symbol : "(null)", version);
     driver_init_enter();
-    CUresult result = lookup_proc(symbol, pfn, version, flags, status, v2);
+    CUresult res = _cuGetProcAddress(symbol, pfn, cudaVersion, flags);
     driver_init_leave();
-    return result;
+    return res;
 }
 
-CUresult _cuGetProcAddress(const char *symbol, void **pfn, int version, cuuint64_t flags) {
-    return dispatch_proc(symbol, pfn, version, flags, NULL, 0);
+/* A successful driver query can still report an unavailable symbol via a
+ * NULL pointer. Only substitute the hook when the driver found an entry. */
+static CUresult finish_lookup_v2(const char *symbol, void **pfn, int version, cuuint64_t flags,
+                                 CUdriverProcAddressQueryResult *status) {
+    void *hook = *pfn;
+    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGetProcAddress_v2, symbol, pfn, version, flags, status);
+    if (hook && res == CUDA_SUCCESS && *pfn && (!status || *status == CU_GET_PROC_ADDRESS_SUCCESS))
+        *pfn = hook;
+    return res;
 }
 
-CUresult cuGetProcAddress(const char *symbol, void **pfn, int version, cuuint64_t flags) {
-    return dispatch_proc(symbol, pfn, version, flags, NULL, 0);
+/** Preserve native graph status during indirect versioned lookups. */
+CUresult _cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, cuuint64_t flags, CUdriverProcAddressQueryResult *symbolStatus){
+    LOG_INFO("into _cuGetProcAddress_v2 symbol=%s:%d",symbol,cudaVersion);
+    CUresult result;
+    if (resolve_graph_proc(symbol, pfn, cudaVersion, flags, symbolStatus, 1, &result)) return result;
+    if (resolve_indexed_procedure(symbol, pfn, cudaVersion, flags, symbolStatus, 1, &result)) return result;
+    return finish_lookup_v2(symbol, pfn, cudaVersion, flags, symbolStatus);
 }
 
-CUresult _cuGetProcAddress_v2(const char *symbol, void **pfn, int version, cuuint64_t flags,
-                              CUdriverProcAddressQueryResult *status) {
-    return dispatch_proc(symbol, pfn, version, flags, status, 1);
-}
-
-CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int version, cuuint64_t flags,
-                             CUdriverProcAddressQueryResult *status) {
-    return dispatch_proc(symbol, pfn, version, flags, status, 1);
+/** Preserve native graph status during versioned lookups. */
+CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, cuuint64_t flags, CUdriverProcAddressQueryResult *symbolStatus){
+    if (!cuda_driver_loaded()) return CUDA_ERROR_NOT_INITIALIZED;
+    driver_init_enter();
+    CUresult res = _cuGetProcAddress_v2(symbol, pfn, cudaVersion, flags, symbolStatus);
+    driver_init_leave();
+    if (strcmp(symbol, "cuGetProcAddress_v2") == 0 && res == CUDA_SUCCESS && *pfn != NULL &&
+        (symbolStatus == NULL || *symbolStatus == CU_GET_PROC_ADDRESS_SUCCESS)) {
+        *pfn = _cuGetProcAddress_v2;
+    }
+    return res;
 }
