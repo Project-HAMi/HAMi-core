@@ -56,7 +56,7 @@ static int close_enough(int64_t a, int64_t b) {
 }
 
 /* Advance one watcher poll per limiter wait, without wall-clock timing. */
-static int polls, idle_poll;
+static int polls, idle_poll, periodic;
 static int64_t launch_share;
 
 static int poll_on_wait(const struct timespec *delay, struct timespec *remaining) {
@@ -66,7 +66,8 @@ static int poll_on_wait(const struct timespec *delay, struct timespec *remaining
         fprintf(stderr, "launch still waiting after grace period\n");
         exit(1);
     }
-    limit_device(0, polls == idle_poll ? 0 : UTIL_UNAVAILABLE, &launch_share);
+    int util = polls == idle_poll ? 0 : UTIL_UNAVAILABLE;
+    limit_device(0, periodic ? 17 : util, &launch_share);
     return 0;
 }
 
@@ -90,8 +91,88 @@ static void check_waiting_launch(void) {
           "persistent missing feedback repays debt and releases a waiting launch");
 }
 
+/* One full grid on a 20 SM GPU with 1536 threads per SM. */
+#define GRID_THREADS (120 * 256)
+#define BASE_TOKENS ((int64_t)GRID_THREADS * FACTOR_UNDER_TEST)
+
+static int frame(int launches, int ticks) {
+    polls = 0;
+    for (int i = 0; i < launches; ++i) rate_limiter(120, 256, NULL);
+    for (int i = polls; i < ticks; ++i) limit_device(0, 17, &launch_share);
+    return polls;
+}
+
+static void full_bucket(void) {
+    setup(20);
+    g_sm_limit[0] = cached_sm_limit[0] = 50;
+    cached_util_switch = 1;
+    g_base_cuda_cores[0] = launch_share = BASE_TOKENS;
+    g_cur_cuda_cores[0] = g_after_refill[0] = BASE_TOKENS;
+    g_window_ticks[0] = g_window_peak_used[0] = g_debt_ticks[0] = 0;
+    periodic = 1;
+    /* Discard any earlier wait evidence before starting this case. */
+    limit_device(0, 50, &launch_share);
+}
+
+static void check_bursts(void) {
+    full_bucket();
+    check(frame(33, 2) == 0 && g_cur_cuda_cores[0] == BASE_TOKENS,
+          "a debit past zero without a waiter earns no carry");
+
+    check(frame(34, 1) == 1 && g_cur_cuda_cores[0] == 30 * GRID_THREADS,
+          "the first wait is paid from the normal refill");
+    limit_device(0, 17, &launch_share);
+    check(g_cur_cuda_cores[0] == BASE_TOKENS && g_carry[0] == 4 * GRID_THREADS,
+          "save four grids separately without changing the admission balance");
+
+    /* Five frames per second: three frames span five 120 ms ticks. */
+    int waits = 0;
+    for (int i = 0; i < 60; ++i) waits += frame(34, i % 3 == 0 ? 1 : 2);
+    check(!waits && g_total_cuda_cores[0] == BASE_TOKENS && launch_share == BASE_TOKENS,
+          "paced bursts stop blocking without increasing bucket or refill");
+    check(frame(38, 2) == 1, "a burst beyond the carry bound still waits");
+    for (int i = 0; i < BUCKET_SHRINK_WINDOW_TICKS; ++i) frame(32, 2);
+    check(!g_carry[0], "carry expires when bursts fit the base");
+
+    full_bucket();
+    frame(34, 2);
+    frame(33, 0);
+    polls = 0;
+    rate_limiter(262144, 256, NULL);
+    check(polls == 1, "a giant kernel cannot use the final three saved credits");
+
+    full_bucket();
+    rate_limiter(33 * 120, 256, NULL);
+    check(frame(1, 2) == 1 && !g_carry[0],
+          "a single oversized launch and small waiter do not earn carry");
+
+    /* Begin with a primed balance, then repeat the #421 launch every five ticks. */
+    frame(34, 2);
+    int bounded = 1;
+    for (int i = 0; i < 100; ++i) {
+        rate_limiter(262144, 256, NULL);
+        frame(1, 5);
+        if (g_carry[0] || g_cur_cuda_cores[0] != BASE_TOKENS || g_total_cuda_cores[0] != BASE_TOKENS ||
+            launch_share != BASE_TOKENS) bounded = 0;
+    }
+    check(bounded, "spaced oversized launches clear carry and never compound it");
+
+    const int samples[] = {UTIL_UNAVAILABLE, 50, 90, 101};
+    int cleared = 1;
+    for (size_t i = 0; i < sizeof(samples) / sizeof(samples[0]); ++i) {
+        full_bucket();
+        frame(34, 2);
+        if (!g_carry[0]) cleared = 0;
+        limit_device(0, samples[i], &launch_share);
+        if (g_carry[0]) cleared = 0;
+    }
+    check(cleared, "missing, invalid and at- or above-limit readings discard carry");
+    periodic = 0;
+}
+
 int main(void) {
     check_waiting_launch();
+    check_bursts();
 
     /* {limit, current}: the second case takes the accelerated branch. */
     const int cases[][2] = {{50, 30}, {20, 0}};
