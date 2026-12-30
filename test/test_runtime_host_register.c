@@ -13,6 +13,7 @@ int test(size_t bytes) {
     CHECK_RUNTIME_API(cudaHostRegister(hptr, bytes, cudaHostRegisterMapped));
     CHECK_NVML_API(get_current_memory_usage(&usage));
     CHECK_RUNTIME_API(cudaHostUnregister(hptr));
+    free(hptr);
     CHECK_NVML_API(get_current_memory_usage(&usage));
     printf("\n");
     return 0;
