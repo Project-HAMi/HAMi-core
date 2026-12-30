@@ -3187,6 +3187,34 @@ static int test_l19_eager_library_in_later_context(void) {
     return 0;
 }
 
+/* An eager load in a green context belongs to its primary context, so a
+ * context created after it is charged a part of its own, not half of one. */
+static int test_green_eager_library_in_later_context(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 1024 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext primary = NULL, b = NULL;
+    CUcontext green = (CUcontext)(uintptr_t)0x3c0;
+    cuuint64_t green_id = (cuuint64_t)(uintptr_t)green;
+    REQUIRE(cuDevicePrimaryCtxRetain(&primary, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(chunk_green_context(green, green_id, TEST_DEV) == 0);
+    current_ctx = green;
+    CUlibrary lib = NULL;
+    lib_load_size = 96 * MIB;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 96 * MIB);
+    REQUIRE(cuCtxCreate_v2(&b, 0, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 192 * MIB);
+    REQUIRE(cuCtxDestroy_v2(b) == CUDA_SUCCESS);
+    current_ctx = primary;
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    chunk_green_context_destroyed(green, green_id);
+    REQUIRE(cuDevicePrimaryCtxRelease_v2(TEST_DEV) == CUDA_SUCCESS);
+    return 0;
+}
+
 /* L20: if the sample after a first launch fails, the use keeps its baseline
  * and the next launch charges what the first one placed.  A failed sample
  * before the launch leaves nothing to measure from, so it is not retried. */
@@ -3746,6 +3774,84 @@ static int test_ctx_set_limit_malloc_heap(void) {
     REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 200 * MIB) == CUDA_ERROR_INVALID_VALUE);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 64 * MIB);
     fake_heap_used = 0;
+    return 0;
+}
+
+/* The driver keeps the modules and the malloc heap of a green context until the
+ * primary context is torn down, so destroying the green context keeps their
+ * charges, and the last primary release refunds them. */
+static int test_green_context_keeps_its_charges(void) {
+    CUcontext primary = NULL;
+    CUcontext green = (CUcontext)(uintptr_t)0x3a0;
+    cuuint64_t green_id = (cuuint64_t)(uintptr_t)green;
+    CUmodule module = NULL, unloaded = NULL;
+
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    REQUIRE(cuDevicePrimaryCtxRetain(&primary, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(chunk_green_context(green, green_id, TEST_DEV) == 0);
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+
+    current_ctx = green;
+    next_module_size = 64 * MIB;
+    REQUIRE(cuModuleLoadData(&module, "ptx") == CUDA_SUCCESS);
+    REQUIRE(cuModuleLoadData(&unloaded, "ptx") == CUDA_SUCCESS);
+    fake_heap_limit = 8 * MIB;
+    fake_heap_used = 0;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 72 * MIB) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 192 * MIB);
+
+    module_context_destroyed(green, green_id);
+    chunk_green_context_destroyed(green, green_id);
+    current_ctx = primary;
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 192 * MIB);
+
+    REQUIRE(cuModuleUnload(unloaded) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 128 * MIB);
+    /* The primary context has the same heap, so it can lower it. */
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 40 * MIB) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 96 * MIB);
+    REQUIRE(cuDevicePrimaryCtxRelease_v2(TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    return 0;
+}
+
+/* A first use in a green context whose sample failed waits for the next
+ * sample on the device. Destroying the green context does not drop it: the
+ * driver keeps what the use placed until the primary context goes away, so
+ * the next launch in the primary context charges it once. */
+static int test_green_context_keeps_pending_first_use(void) {
+    CUcontext primary = NULL;
+    CUcontext green = (CUcontext)(uintptr_t)0x3b0;
+    cuuint64_t green_id = (cuuint64_t)(uintptr_t)green;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    REQUIRE(cuDevicePrimaryCtxRetain(&primary, TEST_DEV) == CUDA_SUCCESS);
+    REQUIRE(chunk_green_context(green, green_id, TEST_DEV) == 0);
+    current_ctx = green;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 96 * MIB;
+    fail_sample_after_launch = 1;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+
+    module_context_destroyed(green, green_id);
+    chunk_green_context_destroyed(green, green_id);
+    current_ctx = primary;
+    /* The code is already there: the primary context shares it. */
+    lib_first_use_size = 0;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 96 * MIB);
+    int samples = nvml_sample_calls;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(nvml_sample_calls == samples);
+    REQUIRE(library_charge() == 96 * MIB);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(cuDevicePrimaryCtxRelease_v2(TEST_DEV) == CUDA_SUCCESS);
     return 0;
 }
 
@@ -5172,6 +5278,8 @@ static int run_tests(void) {
                                      "l18_eager_load_without_current_context");
     extra_fails += run_isolated_case(test_l19_eager_library_in_later_context,
                                      "l19_eager_library_in_later_context");
+    extra_fails += run_isolated_case(test_green_eager_library_in_later_context,
+                                     "green_eager_library_in_later_context");
     extra_fails += run_isolated_case(test_l20_failed_sample_after_first_use,
                                      "l20_failed_sample_after_first_use");
     extra_fails += sweep_alloc_failures(first_use_alloc_case, 8, "l21_first_use_alloc");
@@ -5245,6 +5353,10 @@ static int run_tests(void) {
                                      "ctx_set_limit_malloc_heap");
     extra_fails += run_isolated_case(test_ctx_set_limit_malloc_heap_first_launch,
                                      "ctx_set_limit_malloc_heap_first_launch");
+    extra_fails += run_isolated_case(test_green_context_keeps_its_charges,
+                                     "green_context_keeps_its_charges");
+    extra_fails += run_isolated_case(test_green_context_keeps_pending_first_use,
+                                     "green_context_keeps_pending_first_use");
     REQUIRE(extra_fails == 0);
 
     return 0;

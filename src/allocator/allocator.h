@@ -423,6 +423,8 @@ void chunk_context_destroyed(CUcontext ctx, cuuint64_t id);
 void chunk_primary_context(CUdevice dev, CUcontext ctx);
 void chunk_primary_context_released(CUdevice dev, int reset);
 int chunk_green_context(CUcontext ctx, cuuint64_t id, CUdevice dev);
+/* Replaces a live green context by the primary context that owns its memory. */
+void memory_owner_context(CUcontext *ctx, cuuint64_t *id);
 void chunk_green_context_destroyed(CUcontext ctx, cuuint64_t id);
 
 /* VMM accounting: the charge from cuMemCreate is dropped only after the

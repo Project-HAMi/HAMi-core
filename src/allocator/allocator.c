@@ -406,10 +406,21 @@ static CUdevice chunk_green_device(CUcontext ctx, cuuint64_t id) {
     return dev;
 }
 
+/* Replaces a live green context by its device's primary context, which owns
+ * the memory allocated in it. Other contexts own their memory themselves. */
+void memory_owner_context(CUcontext *ctx, cuuint64_t *id) {
+    CUdevice dev = chunk_green_device(*ctx, *id);
+
+    if (dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT) {
+        pthread_mutex_lock(&mutex);
+        *ctx = chunk_primary_ctx[dev];
+        *id = chunk_primary_ctx_id[dev];
+        pthread_mutex_unlock(&mutex);
+    }
+}
+
 /* The current context and its generation, read before taking mutex. */
 static void current_chunk_owner(CUcontext *ctx, cuuint64_t *id) {
-    CUdevice green_dev;
-
     *ctx = NULL;
     *id = 0;
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetCurrent) == NULL ||
@@ -419,13 +430,7 @@ static void current_chunk_owner(CUcontext *ctx, cuuint64_t *id) {
         return;
     }
     *id = graph_context_id(*ctx);
-    green_dev = chunk_green_device(*ctx, *id);
-    if (green_dev >= 0 && green_dev < CUDA_DEVICE_MAX_COUNT) {
-        pthread_mutex_lock(&mutex);
-        *ctx = chunk_primary_ctx[green_dev];
-        *id = chunk_primary_ctx_id[green_dev];
-        pthread_mutex_unlock(&mutex);
-    }
+    memory_owner_context(ctx, id);
 }
 
 /* Records a new green context. Returns -1 if it cannot be recorded. */
@@ -3717,6 +3722,7 @@ static CUresult module_record(CUmodule handle, CUcontext ctx, cuuint64_t ctx_id,
     entry->handle = handle;
     entry->ctx = ctx;
     entry->ctx_id = ctx_id;
+    memory_owner_context(&entry->ctx, &entry->ctx_id);
     entry->dev = dev;
     entry->size = size;
 
@@ -3785,6 +3791,9 @@ static CUresult split_library_charge(CUmodule handle, CUcontext ctx, cuuint64_t 
         return ret;
     }
     own->handle = handle;
+    /* A green context's memory belongs to its primary context: resolve it
+     * first, so the walk below does not count the primary context twice. */
+    memory_owner_context(&ctx, &ctx_id);
     own->ctx = ctx;
     own->ctx_id = ctx_id;
     own->dev = dev;
@@ -3874,6 +3883,7 @@ static module_alloc_entry_t *find_limit_entry_locked(CUcontext ctx, cuuint64_t c
 
 size_t module_heap_unbacked(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
     size_t heap = 0;
+    memory_owner_context(&ctx, &ctx_id);
     no_cancel_enter();
     lock_module_list();
     module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
@@ -3886,6 +3896,7 @@ size_t module_heap_unbacked(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
 }
 
 void module_heap_unbacked_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev, size_t heap) {
+    memory_owner_context(&ctx, &ctx_id);
     no_cancel_enter();
     lock_module_list();
     module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
@@ -3899,6 +3910,7 @@ void module_heap_unbacked_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev, si
 int module_heap_charged_limit(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
                               size_t *limit) {
     int unread = 0;
+    memory_owner_context(&ctx, &ctx_id);
     no_cancel_enter();
     lock_module_list();
     module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
@@ -3913,6 +3925,7 @@ int module_heap_charged_limit(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
 
 void module_heap_charged_limit_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
                                    int unread, size_t limit) {
+    memory_owner_context(&ctx, &ctx_id);
     no_cancel_enter();
     lock_module_list();
     module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
@@ -3932,6 +3945,7 @@ static CUresult adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id, CUdevice 
     if (ctx == NULL || delta == 0) {
         return CUDA_SUCCESS;
     }
+    memory_owner_context(&ctx, &ctx_id);
     no_cancel_enter();
     if (delta > 0) {
         /* cuCtxSetLimit creates the context's entry before the driver call
@@ -4178,6 +4192,9 @@ void module_pending_set(CUdevice dev, CUmodule handle, const void *kernel, CUcon
         free(record);
         return;
     }
+    /* Keyed like the record it becomes, so a green context's teardown does
+     * not drop memory its primary context still holds. */
+    memory_owner_context(&ctx, &ctx_id);
     lock_module_list();
     module_alloc_entry_t *old = module_pending[dev].record;
     module_pending[dev] = (module_pending_t){1, handle, kernel, ctx, ctx_id, every_context,
@@ -4275,6 +4292,7 @@ static void free_records(module_alloc_entry_t *list) {
  * context it was lazily placed in. */
 
 int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
+    memory_owner_context(&ctx, &ctx_id);
     if (ctx == NULL || dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
         return 0;
     }
@@ -4409,12 +4427,20 @@ uint64_t module_kernel_generation(void) {
     return atomic_load(&module_kernel_gen);
 }
 
+/* A kernel used in a green context is placed in its primary context, so its
+ * uses are kept under the context that owns the memory, like its charge. */
+static void kernel_use_owner(CUcontext *ctx) {
+    cuuint64_t id = graph_context_id(*ctx);
+    memory_owner_context(ctx, &id);
+}
+
 /* Returns 0 if kernel was used in ctx, 1 if not or if its use still waits
  * for the sample that charges it. */
 int module_kernel_unused(const void *kernel, CUcontext ctx, const void **library) {
     if (kernel == NULL || ctx == NULL || atomic_load(&module_kernel_count) == 0) {
         return 0;
     }
+    kernel_use_owner(&ctx);
     int unused = 0;
     lock_module_list();
     module_kernel_entry_t *cur = module_kernels[module_kernel_bucket(kernel)];
@@ -4441,6 +4467,7 @@ static void mark_kernel_use(const void *kernel, CUcontext ctx, int pending) {
     if (kernel == NULL || ctx == NULL) {
         return;
     }
+    kernel_use_owner(&ctx);
     module_kernel_use_t *use = malloc(sizeof(*use));
     lock_module_list();
     module_kernel_entry_t *cur = module_kernels[module_kernel_bucket(kernel)];
