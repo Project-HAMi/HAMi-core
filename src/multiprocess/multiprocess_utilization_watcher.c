@@ -37,6 +37,14 @@ static int64_t g_debt_balance[CUDA_DEVICE_MAX_COUNT];
 static int g_window_ticks[CUDA_DEVICE_MAX_COUNT];
 static int64_t g_window_peak_used[CUDA_DEVICE_MAX_COUNT];
 static int64_t g_after_refill[CUDA_DEVICE_MAX_COUNT];
+
+/* Save at most 1/8 of one base refill for short bursts. This is separate
+ * from the bucket size used by delta(), debt repayment and resizing. */
+#define BURST_DIVISOR 8
+enum { SHORT_WAIT = 1, OVERSIZED_LAUNCH = 2 };
+static _Atomic int g_burst_events[CUDA_DEVICE_MAX_COUNT];
+static int g_keep_spare[CUDA_DEVICE_MAX_COUNT];
+static _Atomic int64_t g_carry[CUDA_DEVICE_MAX_COUNT];
 extern int pidfound;
 int cuda_to_nvml_map_array[CUDA_DEVICE_MAX_COUNT];
 
@@ -90,6 +98,7 @@ void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
 
   int64_t before_cuda_cores = 0;
   int64_t after_cuda_cores = 0;
+  int64_t total_cuda_cores;
   /* Charge by thread count: grid count alone barely charges kernels with few,
    * long-running blocks (large GEMMs), so the bucket never runs dry. */
   int64_t kernel_size = (blocks != 0 && grids > INT64_MAX / blocks)
@@ -120,20 +129,31 @@ CHECK:
           return;
       }
       before_cuda_cores = g_cur_cuda_cores[device_id];
-      if (before_cuda_cores < 0) {
+      /* Never put spare credit in the normal balance: a nonnegative
+       * balance admits even a kernel larger than the entire bucket.
+       * Charge small launches against the same balance, so their debt
+       * is paid from the next refill and concurrent callers share one cap. */
+      if (before_cuda_cores < 0 &&
+          kernel_size > before_cuda_cores + atomic_load_explicit(&g_carry[device_id], memory_order_relaxed)) {
         /* Keep publishing activity while waiting for tokens, or the monitor
          * decays recent_kernel to 0 mid-wait. Never overwrite a negative. */
         int rk = get_recent_kernel();
         if (rk >= 0 && rk != 2) cas_recent_kernel(rk, 2);
+        /* Could a small carry have covered the debt and this launch? */
+        int64_t spare = g_base_cuda_cores[device_id] / BURST_DIVISOR;
+        if (kernel_size > 0 && kernel_size <= spare + before_cuda_cores)
+            atomic_fetch_or_explicit(&g_burst_events[device_id], SHORT_WAIT, memory_order_relaxed);
         nanosleep(&g_cycle, NULL);
         goto CHECK;
       }
       after_cuda_cores = before_cuda_cores - kernel_size;
-      int64_t total_cuda_cores = g_total_cuda_cores[device_id];
+      total_cuda_cores = g_total_cuda_cores[device_id];
       if (total_cuda_cores > 0 && after_cuda_cores < -total_cuda_cores) {
         after_cuda_cores = -total_cuda_cores;
       }
   } while (!CAS(&g_cur_cuda_cores[device_id], before_cuda_cores, after_cuda_cores));
+  if (kernel_size > total_cuda_cores)
+      atomic_fetch_or_explicit(&g_burst_events[device_id], OVERSIZED_LAUNCH, memory_order_relaxed);
 }
 
 /* One step toward the limit per watcher tick, larger when far from it. */
@@ -177,6 +197,13 @@ static void change_token(int64_t delta, int device_id) {
     }
   } while (!CAS(&g_cur_cuda_cores[device_id], cuda_cores_before, cuda_cores_after));
 
+  /* A full refill discards the previous positive balance. Save at most
+   * one eighth as a debt allowance. A negative balance consumes it. */
+  if (g_keep_spare[device_id] && delta == total_cuda_cores && cuda_cores_before > 0) {
+      int64_t cap = total_cuda_cores / BURST_DIVISOR;
+      int64_t spare = cuda_cores_before < cap ? cuda_cores_before : cap;
+      atomic_store_explicit(&g_carry[device_id], spare, memory_order_relaxed);
+  }
   used = g_after_refill[device_id] - cuda_cores_before;
   if (used > g_window_peak_used[device_id]) g_window_peak_used[device_id] = used;
   g_after_refill[device_id] = cuda_cores_after;
@@ -341,9 +368,15 @@ static int device_limited(unsigned int dev) {
 
 #define UTIL_UNAVAILABLE (-1)
 
+static void clear_carry(unsigned int dev) {
+    g_keep_spare[dev] = 0;
+    atomic_store_explicit(&g_carry[dev], 0, memory_order_relaxed);
+}
+
 static void set_bucket(unsigned int dev, int64_t total, int64_t *share) {
     LOG_INFO("device %u: token bucket %ld -> %ld", dev, g_total_cuda_cores[dev], total);
     g_total_cuda_cores[dev] = total;
+    clear_carry(dev);
     if (*share > total) *share = total;
 }
 
@@ -379,6 +412,7 @@ static void shrink_bucket(unsigned int dev, int64_t *share) {
     if (++g_window_ticks[dev] < BUCKET_SHRINK_WINDOW_TICKS) return;
     g_window_ticks[dev] = 0;
     g_window_peak_used[dev] = 0;
+    if (peak <= base) clear_carry(dev);
     while (peak > 0 && base > 0 && total / 2 >= base && peak < total / 4) {
         total /= 2;
     }
@@ -392,6 +426,19 @@ static void shrink_bucket(unsigned int dev, int64_t *share) {
 static void limit_device(unsigned int dev, int util, int64_t *share) {
     int limit = g_sm_limit[dev];
     int sized = cached_sm_limit[dev] != 0;
+
+    /* Only save unused credits at the base refill rate. Never increase
+     * share, the debt bound or the scale used by the feedback controller. */
+    int events = atomic_exchange_explicit(&g_burst_events[dev], 0, memory_order_relaxed);
+    int64_t base = g_base_cuda_cores[dev];
+    int64_t balance = g_cur_cuda_cores[dev];
+    if (!sized || !cached_util_switch || util < 0 || util >= limit ||
+        *share != base || g_total_cuda_cores[dev] != base ||
+        (events & OVERSIZED_LAUNCH) || balance < -(base / BURST_DIVISOR)) {
+        clear_carry(dev);
+    } else if ((events & SHORT_WAIT) && balance < 0 && g_after_refill[dev] - balance >= base) {
+        g_keep_spare[dev] = 1;
+    }
 
     if (util == UTIL_UNAVAILABLE) {
         if (!sized) return;
@@ -553,9 +600,10 @@ void* utilization_watcher() {
             }
             limit_device(dev, userutil[dev], &share[dev]);
 
-            LOG_INFO("device %d: userutil=%d currentcores=%ld total=%ld limit=%d share=%ld\n",
+            LOG_INFO("device %d: userutil=%d currentcores=%ld total=%ld limit=%d share=%ld carry_limit=%ld\n",
                      dev, userutil[dev], g_cur_cuda_cores[dev], g_total_cuda_cores[dev],
-                     g_sm_limit[dev], share[dev]);
+                     g_sm_limit[dev], share[dev],
+                     atomic_load_explicit(&g_carry[dev], memory_order_relaxed));
         }
     }
 }
@@ -567,6 +615,8 @@ static void watcher_after_fork_child(void) {
     for (int dev = 0; dev < CUDA_DEVICE_MAX_COUNT; dev++) {
         __atomic_store_n(&g_vk_submit_delay_us[dev], 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_vk_active[dev], 0, __ATOMIC_RELAXED);
+        atomic_store_explicit(&g_burst_events[dev], 0, memory_order_relaxed);
+        clear_carry(dev);
     }
 }
 
