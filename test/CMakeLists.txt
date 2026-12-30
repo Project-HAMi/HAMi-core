@@ -1079,7 +1079,6 @@ add_executable(test_vulkan_alloc
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/vulkan/hooks_alloc.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/vulkan/dispatch.c)
 target_include_directories(test_vulkan_alloc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
-target_compile_definitions(test_vulkan_alloc PRIVATE HAMI_VK_ALLOC_TESTING)
 target_link_libraries(test_vulkan_alloc vulkan_headers -lpthread -ldl)
 add_test(NAME vulkan_alloc COMMAND test_vulkan_alloc)
 set_tests_properties(vulkan_alloc PROPERTIES TIMEOUT 10)

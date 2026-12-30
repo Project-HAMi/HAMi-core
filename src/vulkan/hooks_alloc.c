@@ -91,32 +91,6 @@ static uint32_t g_next_id = 0;
  * default Docker or Kubernetes RuntimeDefault seccomp profile, ENOSYS). */
 static int g_kcmp_broken = 0;
 
-#ifdef HAMI_VK_ALLOC_TESTING
-typedef int (*thread_create_fn)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
-static thread_create_fn g_thread_create = pthread_create;
-static int g_reclaim_period_ms = 1000;
-static void (*g_locked_hook)(void) = NULL;
-
-void hami_vk_alloc_test_set_reclaim_thread(thread_create_fn create, int period_ms) {
-    g_thread_create = create;
-    g_reclaim_period_ms = period_ms;
-}
-
-/* Called by prune_closed_fds while it holds g_mem_lock. */
-void hami_vk_alloc_test_set_locked_hook(void (*hook)(void)) {
-    g_locked_hook = hook;
-}
-
-static void locked_hook(void) {
-    if (g_locked_hook) g_locked_hook();
-}
-#else
-#define g_thread_create pthread_create
-#define g_reclaim_period_ms 1000
-
-static inline void locked_hook(void) {}
-#endif
-
 #ifndef F_DUPFD_QUERY
 #define F_DUPFD_QUERY (1024 + 3)  /* Linux 6.10: are two fds the same open file? */
 #endif
@@ -339,7 +313,6 @@ static void put_payload(payload_t *p) {
 static void prune_closed_fds(void) {
     fd_entry_t *gone = NULL;
     pthread_mutex_lock(&g_mem_lock);
-    locked_hook();
     reg_t *regs = NULL;
     ssize_t n = -1;
     int ep = g_fd_head ? acquire_ep_locked(0, &regs, &n) : -1;
@@ -410,7 +383,7 @@ static void *reclaim_thread(void *arg) {
     sigset_t all;
     sigfillset(&all);
     pthread_sigmask(SIG_BLOCK, &all, NULL);  /* signals go to the application's threads */
-    const struct timespec period = { g_reclaim_period_ms / 1000, (g_reclaim_period_ms % 1000) * 1000000L };
+    const struct timespec period = { 1, 0 };
     for (;;) {
         nanosleep(&period, NULL);
         pthread_mutex_lock(&g_mem_lock);
@@ -451,7 +424,7 @@ static void start_reclaim_thread(void) {
         return;
     }
     pthread_t th;
-    int err = g_thread_create(&th, NULL, reclaim_thread, NULL);
+    int err = pthread_create(&th, NULL, reclaim_thread, NULL);
     if (err != 0) {
         HAMI_TRACE("start_reclaim_thread: cannot start (%d)", err);
         return;
