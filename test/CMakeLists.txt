@@ -66,6 +66,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
             OR TEST_TARGET_NAME STREQUAL "test_device_id_guard"
             OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
+            OR TEST_TARGET_NAME STREQUAL "test_app_signal_handlers"
             OR TEST_TARGET_NAME STREQUAL "test_shrreg_debug"
             OR TEST_TARGET_NAME STREQUAL "test_limit_env_parsing"
             OR TEST_TARGET_NAME STREQUAL "test_override_env"
@@ -147,6 +148,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 OR TEST_TARGET_NAME STREQUAL "test_restored_slot_reattach"
                 OR TEST_TARGET_NAME STREQUAL "test_last_kernel_time"
                 OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
+                OR TEST_TARGET_NAME STREQUAL "test_app_signal_handlers"
                 OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry"
                 OR TEST_TARGET_NAME STREQUAL "test_slurm_job_cache"
                 OR TEST_TARGET_NAME STREQUAL "test_core_nocuda")
@@ -486,6 +488,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_fallback_lock"
             OR TEST_TARGET_NAME STREQUAL "test_device_id_guard"
             OR TEST_TARGET_NAME STREQUAL "test_init_device_info_bounds"
+            OR TEST_TARGET_NAME STREQUAL "test_app_signal_handlers"
             OR TEST_TARGET_NAME STREQUAL "test_shrreg_debug"
             OR TEST_TARGET_NAME STREQUAL "test_limit_env_parsing"
             OR TEST_TARGET_NAME STREQUAL "test_override_env"
@@ -693,6 +696,9 @@ set_tests_properties(restored_slot_reattach PROPERTIES TIMEOUT 20)
 add_test(NAME last_kernel_time
     COMMAND test_last_kernel_time)
 set_tests_properties(last_kernel_time PROPERTIES TIMEOUT 20)
+
+add_test(NAME app_signal_handlers COMMAND test_app_signal_handlers)
+set_tests_properties(app_signal_handlers PROPERTIES TIMEOUT 20)
 
 add_test(NAME dlsym_rtld_next
     COMMAND test_dlsym_rtld_next)

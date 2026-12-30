@@ -226,7 +226,17 @@ void sig_restore_stub(int signo){
 }
 
 void sig_swap_stub(int signo){
+    struct sigaction resume;
+    /* If the program handles SIGUSR1 itself, nothing would end this suspend. */
+    if (sigaction(SIGUSR1, NULL, &resume) != 0 || resume.sa_handler != sig_restore_stub) return;
     swap_current_gpu_status(1, 2);
+}
+
+static void install_status_handler(int signo, void (*handler)(int)) {
+    struct sigaction current;
+    /* Keep a handler of the program. An unused signal must get ours, or it ends the process. */
+    if (sigaction(signo, NULL, &current) == 0 && current.sa_handler == SIG_DFL)
+        signal(signo, handler);
 }
 
 
@@ -1656,8 +1666,8 @@ static void init_proc_slot_nolock(void) {
     if (proc_num >= SHARED_REGION_MAX_PROCESS_NUM) {
         exit_withlock(-1);
     }
-    signal(SIGUSR2,sig_swap_stub);
-    signal(SIGUSR1,sig_restore_stub);
+    install_status_handler(SIGUSR1, sig_restore_stub);
+    install_status_handler(SIGUSR2, sig_swap_stub);
 
     // If, by any means a pid of itself is found in region->process, then it is probably caused by crashloop
     // we need to reset it.
