@@ -41,12 +41,14 @@ typedef enum {
     END_EXIT_HANDLER_THEN_WAIT,
     END_MAIN_THREAD_ONLY,
     END_ODD_SEQLOCK_THEN_WAIT,
+    END_REFUND_IN_TWO_STEPS,
 } child_end_t;
 
 typedef struct {
     _Atomic int charged;
     _Atomic int runs_after_exit_handler;
     _Atomic int suspend_resume_ok;
+    _Atomic int refund_step;
 } test_state_t;
 
 static test_state_t *state;
@@ -226,6 +228,20 @@ static pid_t spawn_charged_child(child_end_t end) {
             atomic_fetch_add_explicit(&find_slot(getpid())->seqlock, 1,
                                       memory_order_release);
         }
+        if (end == END_REFUND_IN_TWO_STEPS) {
+            /* rm_gpu_device_memory_usage, paused inside its update. */
+            shrreg_proc_slot_t *self = find_slot(getpid());
+
+            atomic_fetch_add_explicit(&self->seqlock, 1, memory_order_release);
+            atomic_store_explicit(&state->charged, 1, memory_order_release);
+            while (atomic_load_explicit(&state->refund_step, memory_order_acquire) != 1) {
+                sleep_ms(1);
+            }
+            atomic_fetch_sub_explicit(&self->used[DEV].total, CHARGE, memory_order_release);
+            atomic_fetch_sub_explicit(&self->used[DEV].data_size, CHARGE, memory_order_release);
+            atomic_fetch_add_explicit(&self->seqlock, 1, memory_order_release);
+            atomic_store_explicit(&state->refund_step, 2, memory_order_release);
+        }
         if (end == END_MAIN_THREAD_ONLY &&
             pthread_create(&thread, NULL, block_forever, NULL) != 0) {
             _exit(4);
@@ -243,6 +259,7 @@ static pid_t spawn_charged_child(child_end_t end) {
         case END_WAIT_FOR_KILL:
         case END_EXIT_HANDLER_THEN_WAIT:
         case END_ODD_SEQLOCK_THEN_WAIT:
+        case END_REFUND_IN_TWO_STEPS:
             break;
         }
         for (;;) {
@@ -425,6 +442,142 @@ static void test_reap_keeps_live_slot_in_place(void) {
     expect_gone("in place, then trailing", live);
 }
 
+static void stop_child(pid_t child) {
+    if (child > 0) {
+        kill(child, SIGKILL);
+        reap(child);
+    }
+}
+
+/*
+ * A new process registers while a live one is in the middle of a refund and
+ * dead slots sit below it.  The refund must land in the live slot, or its
+ * memory stays charged and its odd seqlock blocks every reader.
+ */
+static void test_registration_keeps_live_slot_in_place(void) {
+    pid_t dead = spawn_charged_child(END_WAIT_FOR_KILL);
+    pid_t dead2 = spawn_charged_child(END_WAIT_FOR_KILL);
+    pid_t live;
+    pid_t newcomer;
+    shrreg_proc_slot_t *freed;
+    shrreg_proc_slot_t *before;
+    shrreg_proc_slot_t *after;
+
+    atomic_store_explicit(&state->refund_step, 0, memory_order_release);
+    live = spawn_charged_child(END_REFUND_IN_TWO_STEPS);
+    if (dead < 0 || dead2 < 0 || live < 0) {
+        failures++;
+        stop_child(dead);
+        stop_child(dead2);
+        stop_child(live);
+        return;
+    }
+    freed = find_slot(dead);
+    before = find_slot(live);
+    stop_child(dead);
+    stop_child(dead2);
+    newcomer = spawn_charged_child(END_WAIT_FOR_KILL);
+    if (newcomer < 0) {
+        failures++;
+        stop_child(live);
+        return;
+    }
+    after = find_slot(live);
+    expect_true("registration: live slot was moved", after == before);
+    expect_true("registration: dead slot was not reused",
+                find_slot(newcomer) == freed);
+    expect_true("registration: table changed size", proc_num() == 4);
+
+    atomic_store_explicit(&state->refund_step, 1, memory_order_release);
+    double deadline = now_ms() + TEST_TIMEOUT_MS;
+    while (atomic_load_explicit(&state->refund_step, memory_order_acquire) != 2 &&
+           now_ms() < deadline) {
+        sleep_ms(1);
+    }
+    expect_true("registration: the refund never finished",
+                atomic_load_explicit(&state->refund_step, memory_order_acquire) == 2);
+    expect_true("registration: live slot left with an odd seqlock",
+                (atomic_load_explicit(&after->seqlock, memory_order_acquire) & 1) == 0);
+    expect_u64("registration: live slot's usage after its refund",
+               atomic_load_explicit(&after->used[DEV].total, memory_order_acquire), 0);
+
+    stop_child(newcomer);
+    stop_child(live);
+    expect_gone("registration", live);
+}
+
+/* An OOM check retries as long as the sweep reports that it freed a charge. */
+static void test_sweep_reports_each_charge_once(void) {
+    pid_t dead = spawn_charged_child(END_WAIT_FOR_KILL);
+    pid_t live = spawn_charged_child(END_WAIT_FOR_KILL);
+    shrreg_proc_slot_t *before;
+    shrreg_proc_slot_t *freed;
+
+    if (dead < 0 || live < 0) {
+        failures++;
+        return;
+    }
+    freed = find_slot(dead);
+    before = find_slot(live);
+    kill(dead, SIGKILL);
+    reap(dead);
+    lock_shrreg();
+    expect_true("sweep: dead slot kept", clear_proc_slot_nolock(1) == 1);
+    expect_true("sweep: live slot was moved", find_slot(live) == before);
+    expect_true("sweep: nothing left, but reported progress",
+                clear_proc_slot_nolock(1) == 0);
+    /* Older libraries set PID 0 on exit and leave the usage behind. */
+    atomic_store_explicit(&freed->used[DEV].total, CHARGE, memory_order_release);
+    expect_true("sweep: usage of a PID 0 slot kept", clear_proc_slot_nolock(1) == 1);
+    expect_true("sweep: PID 0 slot reported twice", clear_proc_slot_nolock(1) == 0);
+    unlock_shrreg();
+    expect_u64("sweep: oom view", get_gpu_memory_usage(DEV), CHARGE);
+
+    kill(live, SIGKILL);
+    reap(live);
+    expect_gone("sweep", live);
+}
+
+/*
+ * Older libraries set only PID and status to 0 on exit.  The slot must not
+ * keep the host PID, or a process that gets the same one is matched to it.
+ */
+static void test_sweep_empties_pid_zero_slot(void) {
+    const int hostpid = 424242;
+    pid_t old = spawn_charged_child(END_WAIT_FOR_KILL);
+    pid_t live = spawn_charged_child(END_WAIT_FOR_KILL);
+    shrreg_proc_slot_t *slot;
+
+    if (old < 0 || live < 0) {
+        failures++;
+        return;
+    }
+    slot = find_slot(old);
+    kill(old, SIGKILL);
+    reap(old);
+    atomic_store_explicit(&slot->used[DEV].total, 0, memory_order_release);
+    atomic_store_explicit(&slot->used[DEV].data_size, 0, memory_order_release);
+    atomic_store_explicit(&slot->hostpid, hostpid, memory_order_release);
+    atomic_store_explicit(&slot->monitorused[DEV], CHARGE, memory_order_release);
+    atomic_store_explicit(&slot->device_util[DEV].sm_util, 50, memory_order_release);
+    atomic_store_explicit(&slot->status, 0, memory_order_release);
+    atomic_store_explicit(&slot->pid, 0, memory_order_release);
+
+    lock_shrreg();
+    expect_true("PID 0: reported a charge that was not there",
+                clear_proc_slot_nolock(1) == 0);
+    unlock_shrreg();
+    expect_true("PID 0: host PID kept", find_proc_by_hostpid(hostpid) == NULL);
+    expect_u64("PID 0: monitored usage",
+               atomic_load_explicit(&slot->monitorused[DEV], memory_order_acquire), 0);
+    expect_u64("PID 0: utilization",
+               atomic_load_explicit(&slot->device_util[DEV].sm_util, memory_order_acquire), 0);
+
+    kill(live, SIGKILL);
+    reap(live);
+    expect_gone("PID 0", live);
+}
+
 /* A reader must not wait for the lock; it still reports the right value. */
 static void test_reader_does_not_wait_for_lock(void) {
     pid_t child = spawn_charged_child(END_WAIT_FOR_KILL);
@@ -497,6 +650,9 @@ int main(void) {
     test_reader_does_not_wait_for_lock();
     test_dead_writer_does_not_hang_readers();
     test_reap_keeps_live_slot_in_place();
+    test_registration_keeps_live_slot_in_place();
+    test_sweep_reports_each_charge_once();
+    test_sweep_empties_pid_zero_slot();
 
     unlink(cache_path);
     munmap(region, SHARED_REGION_SIZE_MAGIC);
