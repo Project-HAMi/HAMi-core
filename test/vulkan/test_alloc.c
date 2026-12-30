@@ -579,7 +579,9 @@ static void core_exit_handler(void) {
     if (__atomic_load_n(&g_in_pass, __ATOMIC_SEQ_CST)) _exit(3);
     size_t held = used_now();
     close(g_last_fd);
-    usleep(1500000);  /* longer than the reclaim period */
+    /* The stopped thread ends at its next wakeup; no pass may run first. */
+    for (int i = 0; i < 300 && !__atomic_load_n(&g_workers_done, __ATOMIC_SEQ_CST); i++) usleep(10000);
+    if (!__atomic_load_n(&g_workers_done, __ATOMIC_SEQ_CST)) _exit(5);
     _exit(used_now() == held ? 0 : 4);
 }
 
@@ -617,6 +619,7 @@ static void run_exit_case(VkDevice dev, const VkMemoryAllocateInfo *info) {
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status), "exit case child");
     CHECK(WEXITSTATUS(status) != 3, "exit waits for the pass in progress");
     CHECK(WEXITSTATUS(status) != 4, "no pass runs after exit stopped the thread");
+    CHECK(WEXITSTATUS(status) != 5, "the stopped thread ends");
     CHECK(WEXITSTATUS(status) == 0, "exit case child");
     printf("ok: exit waits for a reclaim pass in progress and stops the thread\n");
 }
