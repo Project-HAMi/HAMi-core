@@ -18,7 +18,9 @@ set(WSL_LOADER_FIXTURE_SOURCE
     "${TEST_CPP_SOURCE_DIR}/wsl_loader_fixture.c")
 set(WSL_DRIVER_FIXTURE_SOURCE
     "${TEST_CPP_SOURCE_DIR}/wsl_driver_fixture.c")
-list(REMOVE_ITEM TEST_SCRIPTS ${DLSYM_CALLER_SOURCE} ${BROKER_NVML_FIXTURE_SOURCE}
+set(LOADING_FIXTURE_SOURCE "${TEST_CPP_SOURCE_DIR}/loading_fixture.c")
+set(LOADING_TEST_SOURCE "${TEST_CPP_SOURCE_DIR}/test_lookup_while_loading.c")
+list(REMOVE_ITEM TEST_SCRIPTS ${LOADING_FIXTURE_SOURCE} ${LOADING_TEST_SOURCE} ${DLSYM_CALLER_SOURCE} ${BROKER_NVML_FIXTURE_SOURCE}
     ${NVML_RETRY_FIXTURE_SOURCE} ${WSL_LOADER_FIXTURE_SOURCE} ${WSL_DRIVER_FIXTURE_SOURCE})
 # A WSL2-style libcuda.so.1 loader and the driver it opens (test_wsl_loader_init).
 add_library(wsl_loader_fixture SHARED ${WSL_LOADER_FIXTURE_SOURCE})
@@ -847,6 +849,19 @@ add_test(NAME rate_limiter_recent_kernel
     COMMAND test_rate_limiter_recent_kernel)
 set_tests_properties(rate_limiter_recent_kernel PROPERTIES TIMEOUT 20)
 if (TARGET vgpu)
+    # GPU-free: the driver is needed while it, or a plugin, is still loading.
+    add_library(loading_driver SHARED ${LOADING_FIXTURE_SOURCE})
+    set_target_properties(loading_driver PROPERTIES OUTPUT_NAME cuda SOVERSION 1
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/loading")
+    add_library(loading_plugin SHARED ${LOADING_FIXTURE_SOURCE})
+    target_compile_definitions(loading_plugin PRIVATE PLUGIN)
+    add_executable(test_lookup_while_loading ${LOADING_TEST_SOURCE})
+    set_target_properties(test_lookup_while_loading PROPERTIES ENABLE_EXPORTS ON)
+    target_link_libraries(test_lookup_while_loading PRIVATE vgpu pthread dl)
+    add_dependencies(test_lookup_while_loading loading_driver loading_plugin wsl_driver_fixture)
+    add_test(NAME lookup_while_loading COMMAND test_lookup_while_loading $<TARGET_FILE:loading_plugin>)
+    set_tests_properties(lookup_while_loading PROPERTIES TIMEOUT 10
+        ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:loading_driver>;WSL_FIXTURE_DRIVER=$<TARGET_FILE:wsl_driver_fixture>")
     add_test(NAME legacy_context_api COMMAND test_legacy_context_api)
     set_tests_properties(legacy_context_api PROPERTIES
         ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>"

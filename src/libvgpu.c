@@ -89,6 +89,22 @@ fp_dlsym libvgpu_get_real_dlsym(void) {
     return real_dlsym;
 }
 
+/* dlopen() must not run inside the once: a library constructor in another thread
+ * can hold the loader lock and need the driver too. Both threads load it then. */
+static void load_driver(void) {
+    static pthread_once_t logging = PTHREAD_ONCE_INIT;
+    static int loaded;
+    static __thread int loading;
+    if (loading || __atomic_load_n(&loaded, __ATOMIC_ACQUIRE)) return;
+    loading = 1;
+    pthread_once(&logging, log_utils_init);
+    initialize_dlsym();
+    load_cuda_libraries();
+    pthread_once(&pre_cuinit_flag, (void (*)(void))preInit);
+    __atomic_store_n(&loaded, 1, __ATOMIC_RELEASE);
+    loading = 0;
+}
+
 /* RTLD_NEXT is handled in dlsym_entry.S on supported architectures. */
 __attribute__((visibility("hidden")))
 void* libvgpu_dlsym_dispatch(void* handle, const char* symbol) {
@@ -103,7 +119,7 @@ void* libvgpu_dlsym_dispatch(void* handle, const char* symbol) {
     if (symbol[0] == 'c' && symbol[1] == 'u') {
         //Compatible with cuda 12.8+ fix
         if (strcmp(symbol,"cuGetExportTable")!=0)
-            pthread_once(&pre_cuinit_flag,(void(*)(void))preInit);
+            load_driver();
         /* Look the hook up in the table rather than with dlsym on this
          * library, which only sees exported symbols and so finds nothing
          * when the library is built with -fvisibility=hidden. */
@@ -506,7 +522,7 @@ static const struct cuda_hook *lookup_cuda_hook(const char *symbol) {
 void* __dlsym_hook_section(void* handle, const char* symbol) {
     (void)handle;
     const struct cuda_hook *hook = lookup_cuda_hook(symbol);
-    if (hook->driver && !hook->driver->fn_ptr) {
+    if (hook->driver && !__atomic_load_n(&hook->driver->fn_ptr, __ATOMIC_ACQUIRE)) {
         LOG_WARN("CUDA driver does not provide %s", symbol);
         return NULL;
     }
@@ -516,7 +532,7 @@ void* __dlsym_hook_section(void* handle, const char* symbol) {
 /* Match exported names; used by the dlsym hook. */
 void* __dlsym_hook_section_exported(const char* symbol) {
     const struct cuda_hook *hook = lookup_cuda_hook(symbol);
-    if (hook->driver && !hook->driver->fn_ptr)
+    if (hook->driver && !__atomic_load_n(&hook->driver->fn_ptr, __ATOMIC_ACQUIRE))
         return NULL;
     return matched_hook(symbol, hook->exported_function);
 }
@@ -1018,10 +1034,7 @@ void* __dlsym_hook_section_nvml(void* handle, const char* symbol) {
 #undef DLSYM_HOOK_FUNC
 
 void preInit(){
-    log_utils_init();
     LOG_MSG("Initializing.....");
-    initialize_dlsym();
-    load_cuda_libraries();
     ENSURE_INITIALIZED();
     pthread_atfork(hostpid_broker_admission_fork_prepare,
                    hostpid_broker_admission_fork_parent,
@@ -1177,6 +1190,10 @@ FUNC_ATTR_VISIBLE int vgpu_hostpid_found(void) {
 // Set after the first successful cuInit; later calls return at once.
 static int cuinit_succeeded;
 
+int cuda_driver_initialized(void) {
+    return __atomic_load_n(&cuinit_succeeded, __ATOMIC_ACQUIRE);
+}
+
 void childReinitPostInit() {
     hostpid_broker_admission_fork_child();
     hostpid_fallback_lock_after_fork();
@@ -1192,7 +1209,7 @@ void childReinitPostInit() {
 }
 
 int cuda_driver_loaded(void) {
-    pthread_once(&pre_cuinit_flag, (void (*)(void))preInit);
+    load_driver();
     return CUDA_FIND_ENTRY(cuda_library_entry, cuInit) != NULL;
 }
 
@@ -1211,7 +1228,7 @@ void ensure_hostpid() {
 
 CUresult cuInit(unsigned int Flags){
     LOG_INFO("Into cuInit");
-    pthread_once(&pre_cuinit_flag,(void(*)(void))preInit);
+    if (!cuda_driver_loaded()) return CUDA_ERROR_NOT_INITIALIZED;
     ENSURE_INITIALIZED();
     int lease_fd = -1;
     if (!__atomic_load_n(&cuinit_succeeded, __ATOMIC_ACQUIRE)) {

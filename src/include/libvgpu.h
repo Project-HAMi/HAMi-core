@@ -62,6 +62,8 @@ void ensure_post_init();
 void ensure_hostpid();
 // True when the CUDA driver library provided cuInit.
 int cuda_driver_loaded(void);
+// True after cuInit succeeded in this process.
+int cuda_driver_initialized(void);
 int driver_admission_enabled(void);
 // Returns a lease fd, or -1 when admission is off or no permit was granted.
 int driver_admission_acquire(hostpid_driver_admission_operation_t operation);
