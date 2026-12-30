@@ -117,9 +117,10 @@ void* libvgpu_dlsym_dispatch(void* handle, const char* symbol) {
         return real_dlsym(handle, symbol);
     }
     if (symbol[0] == 'c' && symbol[1] == 'u') {
-        //Compatible with cuda 12.8+ fix
-        if (strcmp(symbol,"cuGetExportTable")!=0)
-            load_driver();
+        /* CUDA 12.8+: this lookup must not load the driver. The hook does when it is called. */
+        if (strcmp(symbol, "cuGetExportTable") == 0)
+            return (void *)cuGetExportTable;
+        load_driver();
         /* Look the hook up in the table rather than with dlsym on this
          * library, which only sees exported symbols and so finds nothing
          * when the library is built with -fvisibility=hidden. */
