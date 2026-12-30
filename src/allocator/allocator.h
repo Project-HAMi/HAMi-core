@@ -249,6 +249,7 @@ void module_graph_enter(void);
 void module_graph_leave(void);
 void module_graph_quiesce_enter(void);
 void module_graph_quiesce_leave(void);
+int pool_memory_snapshot(CUdevice dev, int64_t *backing, int64_t *charged);
 void allocator_no_cancel_enter(void);
 void allocator_no_cancel_leave(void);
 

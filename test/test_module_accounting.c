@@ -190,6 +190,15 @@ static int post_load_nvml_calls;
 static int post_load_admit_armed;
 static int post_load_admit_locked;
 static int native_load_sleep_us;
+static int native_load_entered;
+static int sync_releases_pool;
+static int launch_releases_pool;
+/* Live stream-ordered blocks of the order sweep, and its second pool. */
+#define FAKE_POOL2 ((CUmemoryPool)(uintptr_t)0x888)
+static struct { CUdeviceptr ptr; size_t size; CUmemoryPool pool; } fake_live[8];
+static size_t fake_pool2_reserved, fake_pool2_orphaned;
+/* The fake pools change in one thread and are read in another. */
+static pthread_mutex_t fake_pool_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int fake_capturing;
 static cuuint64_t fake_capture_id;
 static CUgraph fake_capture_graph;
@@ -625,6 +634,10 @@ static CUresult alloc_fake_module(CUmodule *module) {
     }
 #endif
     if (native_load_sleep_us > 0) {
+        pthread_mutex_lock(&inflight_gate);
+        native_load_entered = 1;
+        pthread_cond_broadcast(&inflight_cond);
+        pthread_mutex_unlock(&inflight_gate);
         usleep((useconds_t)native_load_sleep_us);
     }
     for (size_t i = 0; i < sizeof(fake_modules) / sizeof(fake_modules[0]); i++) {
@@ -864,7 +877,30 @@ static CUresult stub_ctx_pop(CUcontext *pctx) {
     return CUDA_SUCCESS;
 }
 
+static size_t fake_live_bytes(CUmemoryPool pool) {
+    size_t live = 0;
+    for (size_t i = 0; i < sizeof(fake_live) / sizeof(fake_live[0]); i++) {
+        if (fake_live[i].ptr != 0 && fake_live[i].pool == pool) {
+            live += fake_live[i].size;
+        }
+    }
+    return live;
+}
+
+/* Gives the default pool's cached backing back to the device. */
+static void fake_release_cached(void) {
+    pthread_mutex_lock(&fake_pool_mutex);
+    size_t cached = fake_pool_reserved_high - fake_live_bytes(NULL);
+    fake_nvml_used -= cached;
+    fake_pool_reserved_high -= cached;
+    pthread_mutex_unlock(&fake_pool_mutex);
+}
+
 static CUresult stub_stream_synchronize(CUstream stream) {
+    if (sync_releases_pool) {
+        /* A sync hands cached pool backing back to the device. */
+        fake_release_cached();
+    }
     if (stream == (CUstream)(uintptr_t)0x1) {
         pthread_mutex_lock(&inflight_gate);
         stream_sync_entered = 1;
@@ -897,15 +933,67 @@ static CUresult stub_graph_launch(CUgraphExec exec, CUstream stream) {
     return CUDA_SUCCESS;
 }
 
+static void fake_live_set(CUdeviceptr ptr, size_t size, CUmemoryPool pool) {
+    for (size_t i = 0; i < sizeof(fake_live) / sizeof(fake_live[0]); i++) {
+        if (fake_live[i].ptr == (size == 0 ? ptr : 0)) {
+            fake_live[i].ptr = size == 0 ? 0 : ptr;
+            fake_live[i].size = size;
+            fake_live[i].pool = pool;
+            return;
+        }
+    }
+}
+
 static CUresult stub_mem_alloc_async(CUdeviceptr *dptr, size_t bytesize,
                                      CUstream stream) {
     (void)stream;
     *dptr = (CUdeviceptr)next_async_ptr;
     next_async_ptr += bytesize;
     if (!fake_capturing) {
+        pthread_mutex_lock(&fake_pool_mutex);
         fake_nvml_used += bytesize;
         fake_pool_reserved_high += bytesize;
+        fake_live_set(*dptr, bytesize, NULL);
+        pthread_mutex_unlock(&fake_pool_mutex);
     }
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_mem_alloc_from_pool_async(CUdeviceptr *dptr, size_t bytesize,
+                                               CUmemoryPool pool, CUstream stream) {
+    if (pool != FAKE_POOL2) {
+        return stub_mem_alloc_async(dptr, bytesize, stream);
+    }
+    *dptr = (CUdeviceptr)next_async_ptr;
+    next_async_ptr += bytesize;
+    pthread_mutex_lock(&fake_pool_mutex);
+    fake_nvml_used += bytesize;
+    fake_pool2_reserved += bytesize;
+    fake_live_set(*dptr, bytesize, pool);
+    pthread_mutex_unlock(&fake_pool_mutex);
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_mem_pool_create(CUmemoryPool *pool, const CUmemPoolProps *props) {
+    (void)props;
+    *pool = FAKE_POOL2;
+    return CUDA_SUCCESS;
+}
+
+/* Memory in use stays until its last free, reported by no pool. */
+static CUresult stub_mem_pool_destroy(CUmemoryPool pool) {
+    pthread_mutex_lock(&fake_pool_mutex);
+    fake_pool2_orphaned = fake_live_bytes(pool);
+    fake_nvml_used -= fake_pool2_reserved - fake_pool2_orphaned;
+    fake_pool2_reserved = 0;
+    pthread_mutex_unlock(&fake_pool_mutex);
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_mem_pool_trim_to(CUmemoryPool pool, size_t keep) {
+    (void)pool;
+    (void)keep;
+    fake_release_cached();
     return CUDA_SUCCESS;
 }
 
@@ -1105,8 +1193,14 @@ static CUresult stub_event_destroy(CUevent hEvent) {
 }
 
 static CUresult stub_mem_free_async(CUdeviceptr dptr, CUstream stream) {
-    (void)dptr;
     (void)stream;
+    pthread_mutex_lock(&fake_pool_mutex);
+    fake_live_set(dptr, 0, NULL);
+    if (fake_live_bytes(FAKE_POOL2) == 0) {
+        fake_nvml_used -= fake_pool2_orphaned;
+        fake_pool2_orphaned = 0;
+    }
+    pthread_mutex_unlock(&fake_pool_mutex);
     /* Backing stays cached in the CUDA stream pool until synchronize/trim. */
     return CUDA_SUCCESS;
 }
@@ -1121,9 +1215,13 @@ static CUresult stub_device_get_mempool(CUmemoryPool *pool, CUdevice dev) {
 
 static CUresult stub_mempool_get_attr(CUmemoryPool pool,
                                       CUmemPool_attribute attr, void *value) {
-    (void)pool;
-    if (attr == CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH) {
-        *(size_t *)value = fake_pool_reserved_high;
+    /* The fake pool only grows and is emptied by hand, so its backing is
+     * its high-water mark. */
+    if (attr == CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH ||
+        attr == CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT) {
+        pthread_mutex_lock(&fake_pool_mutex);
+        *(size_t *)value = pool == FAKE_POOL2 ? fake_pool2_reserved : fake_pool_reserved_high;
+        pthread_mutex_unlock(&fake_pool_mutex);
         return CUDA_SUCCESS;
     }
     return CUDA_ERROR_INVALID_VALUE;
@@ -1642,6 +1740,12 @@ static CUresult stub_launch_kernel(CUfunction f, unsigned int gx, unsigned int g
         fake_launch_backs_heap = 0;
         fake_nvml_used += fake_heap_limit;
         fake_heap_used = 1;
+    }
+    if (launch_releases_pool) {
+        /* Another thread's sync gives cached pool backing back meanwhile. */
+        launch_releases_pool = 0;
+        fake_nvml_used -= fake_pool_reserved_high;
+        fake_pool_reserved_high = 0;
     }
     if (fake_heap_get_fails_after_launch) {
         fake_heap_get_fails_after_launch = 0;
@@ -2485,6 +2589,155 @@ static void *check_oom_worker(void *arg) {
     (void)arg;
     (void)check_oom();
     return NULL;
+}
+
+static int64_t elapsed_ms(const struct timespec *a, const struct timespec *b) {
+    return (int64_t)(b->tv_sec - a->tv_sec) * 1000 + (b->tv_nsec - a->tv_nsec) / 1000000;
+}
+
+static void wait_native_load(void) {
+    pthread_mutex_lock(&inflight_gate);
+    while (!native_load_entered) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+}
+
+typedef enum {
+    OP_NONE, OP_ALLOC, OP_FREE, OP_RELEASE, OP_TRIM, OP_DESTROY, OP_FREE2, OP_COUNT
+} pool_op;
+
+static struct {
+    CUdeviceptr live, live2, added;
+    CUmemoryPool pool2;
+    int failed;
+} sweep;
+
+/* ops: up to two pool_op values, 0-terminated. */
+static void run_pool_ops(const pool_op *ops) {
+    for (; *ops != OP_NONE; ops++) {
+        CUstream s = (CUstream)(uintptr_t)0x2;
+        switch (*ops) {
+        case OP_ALLOC: sweep.failed |= allocate_async_raw(&sweep.added, 32 * MIB, s) != CUDA_SUCCESS; break;
+        case OP_FREE: sweep.failed |= free_raw_async(sweep.live, s) != CUDA_SUCCESS; sweep.live = 0; break;
+        case OP_RELEASE: sweep.failed |= cuStreamSynchronize(s) != CUDA_SUCCESS; break;
+        case OP_TRIM: sweep.failed |= cuMemPoolTrimTo((CUmemoryPool)(uintptr_t)0x777, 0) != CUDA_SUCCESS; break;
+        case OP_DESTROY: sweep.failed |= cuMemPoolDestroy(sweep.pool2) != CUDA_SUCCESS; sweep.pool2 = NULL; break;
+        case OP_FREE2: sweep.failed |= free_raw_async(sweep.live2, s) != CUDA_SUCCESS; sweep.live2 = 0; break;
+        default: break;
+        }
+    }
+}
+
+static void *pool_ops_during_load(void *arg) {
+    wait_native_load();
+    run_pool_ops(arg);
+    return NULL;
+}
+
+/* No pair of pool calls changes what the module is charged, wherever the load
+ * falls: after both, during both, before both, or during the second. A release,
+ * a trim and a destroy hand cached backing back to the device; a pool may be
+ * destroyed while its memory is in use. While such memory is left the pools
+ * cannot be read, so a release or a trim then still counts, as without them. */
+static int test_pool_call_orders(void) {
+    CUstream s = (CUstream)(uintptr_t)0x2;
+    CUmemPoolProps props = {0};
+    int bad = 0;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuMemAllocFromPoolAsync)].fn_ptr = (void *)stub_mem_alloc_from_pool_async;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuMemPoolCreate)].fn_ptr = (void *)stub_mem_pool_create;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuMemPoolDestroy)].fn_ptr = (void *)stub_mem_pool_destroy;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuMemPoolTrimTo)].fn_ptr = (void *)stub_mem_pool_trim_to;
+    props.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+    props.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    props.location.id = TEST_DEV;
+    sync_releases_pool = 1;
+    for (int q = 0; q < OP_COUNT * OP_COUNT; q++) {
+        pool_op first = q / OP_COUNT, second = q % OP_COUNT;
+        for (int where = 0; first != second && where < 4; where++) {
+            pool_op ops[] = {first, second, OP_NONE};
+            pool_op one[] = {first, OP_NONE}, two[] = {second, OP_NONE};
+            pool_op *worker_ops = where == 3 ? two : ops;
+            if (where == 3 && first == OP_DESTROY && (second == OP_RELEASE || second == OP_TRIM)) {
+                continue;
+            }
+            CUdeviceptr cached = 0, cached2 = 0;
+            CUmodule mod = NULL;
+            pthread_t worker;
+            int threaded = where == 1 || where == 3;
+            memset(&sweep, 0, sizeof(sweep));
+            REQUIRE(allocate_async_raw(&sweep.live, 32 * MIB, s) == CUDA_SUCCESS);
+            REQUIRE(allocate_async_raw(&cached, 32 * MIB, s) == CUDA_SUCCESS);
+            REQUIRE(free_raw_async(cached, s) == CUDA_SUCCESS);
+            REQUIRE(cuMemPoolCreate(&sweep.pool2, &props) == CUDA_SUCCESS);
+            REQUIRE(allocate_from_pool_async_raw(&sweep.live2, 32 * MIB, sweep.pool2, s) == CUDA_SUCCESS);
+            REQUIRE(allocate_from_pool_async_raw(&cached2, 32 * MIB, sweep.pool2, s) == CUDA_SUCCESS);
+            REQUIRE(free_raw_async(cached2, s) == CUDA_SUCCESS);
+            if (where == 0 || where == 3) {
+                run_pool_ops(where == 0 ? ops : one);
+            }
+            native_load_entered = 0;
+            REQUIRE(!threaded || pthread_create(&worker, NULL, pool_ops_during_load, worker_ops) == 0);
+            next_module_size = 64 * MIB;
+            native_load_sleep_us = threaded ? 10000 : 0;
+            CUresult res = cuModuleLoadData(&mod, "pool_call_orders");
+            native_load_sleep_us = 0;
+            REQUIRE(!threaded || pthread_join(worker, NULL) == 0);
+            if (where == 2) {
+                run_pool_ops(ops);
+            }
+            REQUIRE(res == CUDA_SUCCESS && !sweep.failed);
+            if (current_module_size() != 64 * MIB) {
+                fprintf(stderr, "FAIL pool_call_orders: ops %d,%d at %d charged %zu MiB, want 64\n",
+                        first, second, where, (size_t)(current_module_size() / MIB));
+                bad++;
+            }
+            REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
+            REQUIRE(sweep.live == 0 || free_raw_async(sweep.live, s) == CUDA_SUCCESS);
+            REQUIRE(sweep.live2 == 0 || free_raw_async(sweep.live2, s) == CUDA_SUCCESS);
+            REQUIRE(sweep.added == 0 || free_raw_async(sweep.added, s) == CUDA_SUCCESS);
+            REQUIRE(sweep.pool2 == NULL || cuMemPoolDestroy(sweep.pool2) == CUDA_SUCCESS);
+            REQUIRE(cuStreamSynchronize(s) == CUDA_SUCCESS);
+            REQUIRE(fake_nvml_used == 0);
+        }
+    }
+    sync_releases_pool = 0;
+    return bad;
+}
+
+static void *gate_during_load_worker(void *arg) {
+    int64_t *ms = (int64_t *)arg;
+    struct timespec t0, t1;
+    wait_native_load();
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    module_graph_enter();
+    module_graph_leave();
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    *ms = elapsed_ms(&t0, &t1);
+    return NULL;
+}
+
+/* While a global capture runs the pools cannot be read, so the load keeps
+ * the gate closed and still charges what it placed. */
+static int test_load_without_pool_readings(void) {
+    CUmodule mod = NULL;
+    pthread_t worker;
+    int64_t waited_ms = -1;
+
+    REQUIRE(cuStreamBeginCapture_v2((CUstream)(uintptr_t)0x3,
+                                    CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
+    native_load_entered = 0;
+    REQUIRE(pthread_create(&worker, NULL, gate_during_load_worker, &waited_ms) == 0);
+    next_module_size = 64 * MIB;
+    native_load_sleep_us = 300000;
+    CUresult res = cuModuleLoadData(&mod, "no_pool_readings");
+    native_load_sleep_us = 0;
+    REQUIRE(pthread_join(worker, NULL) == 0);
+    REQUIRE(res == CUDA_SUCCESS);
+    REQUIRE(current_module_size() == 64 * MIB);
+    REQUIRE(waited_ms >= 200);
+    REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
+    return 0;
 }
 
 /* 16 (B6): check_oom() trimming retained graph pool must stay inside
@@ -3852,6 +4105,69 @@ static int test_green_context_keeps_pending_first_use(void) {
     REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
     REQUIRE(library_charge() == 0);
     REQUIRE(cuDevicePrimaryCtxRelease_v2(TEST_DEV) == CUDA_SUCCESS);
+    return 0;
+}
+
+/* Pool backing given back while a first launch backs the heap: the module
+ * is charged its own memory, without the heap charged at set and without the
+ * pool release. */
+static int test_heap_first_launch_with_pool_release(void) {
+    CUdeviceptr ptr = 0;
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x3a0;
+    fake_heap_limit = 8 * MIB;
+    fake_heap_used = 0;
+    fake_pool_reserved_high = 0;
+    REQUIRE(allocate_async_raw(&ptr, 200 * MIB, (CUstream)(uintptr_t)0x2) == CUDA_SUCCESS);
+    REQUIRE(free_raw_async(ptr, (CUstream)(uintptr_t)0x2) == CUDA_SUCCESS);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 72 * MIB) == CUDA_SUCCESS);
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuLibraryLoadData(&lib, "heap_and_pool", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 4 * MIB;
+    fake_launch_backs_heap = 1;
+    launch_releases_pool = 1;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(fake_heap_used);
+    REQUIRE(library_charge() == 12 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 12 * MIB);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    fake_heap_used = 0;
+    return 0;
+}
+
+/* A heap decrease that could not be read is settled before a first use whose
+ * own sample fails: the later charge starts from the settled baseline. */
+static int test_heap_settled_then_sample_fails(void) {
+    CUlibrary lib = NULL;
+    CUkernel k = NULL;
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    reset_fake_libraries();
+    current_ctx = (CUcontext)(uintptr_t)0x3b0;
+    fake_heap_limit = 8 * MIB;
+    fake_heap_used = 0;
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 72 * MIB) == CUDA_SUCCESS);
+    fake_heap_get_fails_after_set = 1;
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 8 * MIB) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 64 * MIB);
+    REQUIRE(cuLibraryLoadData(&lib, "settled", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuLibraryGetKernel(&k, lib, "touch") == CUDA_SUCCESS);
+    lib_first_use_size = 4 * MIB;
+    fake_launch_backs_heap = 1;
+    fail_sample_after_launch = 1;
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(cuLaunchKernel((CUfunction)k, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS);
+    fprintf(stderr, "charged %llu MiB, want 12\n", (unsigned long long)(library_charge() / MIB));
+    REQUIRE(library_charge() == 12 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 12 * MIB);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    fake_nvml_used -= fake_heap_limit;
+    fake_heap_used = 0;
     return 0;
 }
 
@@ -5246,6 +5562,9 @@ static int run_tests(void) {
 #endif
     extra_fails += run_isolated_case(test_b6_check_oom_trim_atomic,
                                      "b6_check_oom_trim_atomic");
+    extra_fails += run_isolated_case(test_pool_call_orders, "pool_call_orders");
+    extra_fails += run_isolated_case(test_load_without_pool_readings,
+                                     "load_without_pool_readings");
 #if CUDA_VERSION >= 12000
     extra_fails += run_isolated_case(test_l1_eager_library_load, "l1_eager_library_load");
     extra_fails += run_isolated_case(test_l2_eager_library_over_limit,
@@ -5351,6 +5670,10 @@ static int run_tests(void) {
 #endif
     extra_fails += run_isolated_case(test_ctx_set_limit_malloc_heap,
                                      "ctx_set_limit_malloc_heap");
+    extra_fails += run_isolated_case(test_heap_first_launch_with_pool_release,
+                                     "heap_first_launch_with_pool_release");
+    extra_fails += run_isolated_case(test_heap_settled_then_sample_fails,
+                                     "heap_settled_then_sample_fails");
     extra_fails += run_isolated_case(test_ctx_set_limit_malloc_heap_first_launch,
                                      "ctx_set_limit_malloc_heap_first_launch");
     extra_fails += run_isolated_case(test_green_context_keeps_its_charges,
