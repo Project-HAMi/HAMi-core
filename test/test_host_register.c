@@ -13,6 +13,7 @@ int test(size_t bytes) {
     CHECK_DRV_API(cuMemHostRegister(hptr, bytes, CU_MEMHOSTALLOC_DEVICEMAP));
     CHECK_NVML_API(get_current_memory_usage(&usage));
     CHECK_DRV_API(cuMemHostUnregister(hptr));
+    free(hptr);
     CHECK_NVML_API(get_current_memory_usage(&usage));
     printf("\n");
     return 0;
