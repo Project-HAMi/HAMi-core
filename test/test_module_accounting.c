@@ -1145,6 +1145,10 @@ static CUresult stub_mempool_get_attr(CUmemoryPool pool,
         *(size_t *)value = fake_pool_reserved_high;
         return CUDA_SUCCESS;
     }
+    if (attr == CU_MEMPOOL_ATTR_RELEASE_THRESHOLD) {
+        *(cuuint64_t *)value = 0;  /* the driver default */
+        return CUDA_SUCCESS;
+    }
     return CUDA_ERROR_INVALID_VALUE;
 }
 

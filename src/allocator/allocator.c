@@ -3002,7 +3002,8 @@ typedef struct async_pool_limit_entry {
     size_t charged;      /* what the device is charged for this pool */
     size_t live;         /* bytes of its tracked chunks not yet freed */
     size_t live_chunks;
-    int destroyed;  /* its live chunks hold memory that no pool reports */
+    int destroyed;       /* the pool is gone: it is not queried again, and its
+                          * live chunks hold memory that no pool reports */
     struct async_pool_limit_entry *next;
 } async_pool_limit_entry;
 
@@ -3087,8 +3088,8 @@ static async_pool_limit_entry *async_pool_limit_acquire(
  * What a pool keeps on the GPU. The driver keeps freed memory up to the
  * pool's release threshold (PyTorch and RAPIDS raise it to the maximum).
  * Right after a free (after_free) only that much counts; otherwise what the
- * pool holds now. 0 when the driver cannot say, which charges only live
- * chunks, as before. Read in relaxed capture mode, as a read during another
+ * pool holds now. SIZE_MAX when the driver cannot say, which keeps the
+ * charge. Read in relaxed capture mode, as a read during another
  * thread's global capture breaks it.
  */
 static size_t async_pool_retained(CUmemoryPool pool, int after_free) {
@@ -3097,8 +3098,11 @@ static size_t async_pool_retained(CUmemoryPool pool, int after_free) {
     CUstreamCaptureMode mode;
     int ok;
 
-    if (pool == NULL || CUDA_FIND_ENTRY(cuda_library_entry, cuMemPoolGetAttribute) == NULL) {
+    if (pool == NULL) {
         return 0;
+    }
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuMemPoolGetAttribute) == NULL) {
+        return SIZE_MAX;
     }
     int relaxed = graph_query_begin(&mode);
     ok = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolGetAttribute, pool,
@@ -3108,7 +3112,7 @@ static size_t async_pool_retained(CUmemoryPool pool, int after_free) {
                              CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &threshold) == CUDA_SUCCESS);
     if (relaxed) graph_query_end(mode);
     if (!ok) {
-        return 0;
+        return SIZE_MAX;
     }
     if (reserved > threshold) {
         reserved = threshold;
@@ -3142,11 +3146,11 @@ static size_t async_pool_limit_release(CUdevice dev, CUmemoryPool pool, size_t s
     size_t refund = size;
 
     pthread_mutex_lock(&async_pool_mutex);
-    size_t retained = query ? async_pool_retained(pool, 1) : 0;
     async_pool_limit_entry **pp = &async_pool_limits;
     while (*pp != NULL) {
         async_pool_limit_entry *cur = *pp;
         if (cur->dev == dev && cur->pool == pool) {
+            size_t retained = query && !cur->destroyed ? async_pool_retained(pool, 1) : 0;
             cur->live = cur->live >= size ? cur->live - size : 0;
             if (cur->live_chunks > 0) {
                 cur->live_chunks--;
@@ -3279,10 +3283,10 @@ static size_t async_pool_idle(CUdevice dev, CUmemoryPool pool) {
 }
 
 /*
- * Reserves size for an allocation from pool. If the quota is short but the
- * pool already keeps that much freed (and charged) memory, the driver can
- * reuse it, so nothing is reserved: account_async_chunk charges what the
- * pool grows by and undoes the allocation if that does not fit.
+ * Reserves size for an allocation from pool. If the quota is short, the
+ * freed (and charged) memory the pool keeps can be reused, so only the rest
+ * is reserved: account_async_chunk charges what the pool grows by and undoes
+ * the allocation if that does not fit.
  */
 static CUresult reserve_async_memory(CUdevice dev, CUmemoryPool pool, size_t size,
                                      size_t *reserved) {
@@ -3290,8 +3294,9 @@ static CUresult reserve_async_memory(CUdevice dev, CUmemoryPool pool, size_t siz
     if (reserve_device_memory_try(dev, size) == CUDA_SUCCESS) {
         return CUDA_SUCCESS;
     }
-    if (pool != NULL && async_pool_idle(dev, pool) >= size) {
-        *reserved = 0;
+    size_t idle = pool != NULL ? async_pool_idle(dev, pool) : 0;
+    if (idle > 0 && (idle >= size || reserve_device_memory_try(dev, size - idle) == CUDA_SUCCESS)) {
+        *reserved = idle >= size ? 0 : size - idle;
         return CUDA_SUCCESS;
     }
     count_memory_refusal(dev);
@@ -3396,6 +3401,7 @@ static int account_async_chunk(allocated_list_entry *e, size_t size, size_t rese
     pthread_mutex_lock(&async_pool_mutex);
     async_pool_limit_entry *ps = async_pool_limit_acquire(e->entry->dev, pool, spare);
     seen_pool_add(e->entry->dev, pool);
+    ps->destroyed = 0;  /* allocated from, so a new pool with a reused handle */
     if (poollimit > ps->charged) {
         size_t delta = poollimit - ps->charged;
         allocsize = delta < size ? delta : size;

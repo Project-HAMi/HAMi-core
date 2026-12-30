@@ -427,10 +427,13 @@ static CUresult stub_cuMemFreeAsync(CUdeviceptr dptr, CUstream stream) {
     return g_free_result;
 }
 
+static int g_attr_calls;
+
 static CUresult stub_cuMemPoolGetAttribute(CUmemoryPool pool,
                                            CUmemPool_attribute attr,
                                            void *value) {
     int idx = pool_index(pool);
+    g_attr_calls++;
     if (idx < 0 || (g_dynamic_pool_sim && atomic_load(&g_pool_destroyed[idx]))) {
         return CUDA_ERROR_INVALID_VALUE;
     }
@@ -808,7 +811,7 @@ static void test_retained_threshold_and_destroy(allocated_list *list) {
     check_eq("destroy heap leaks", leaked, 0);
 }
 
-/* A failed attribute query charges only live chunks, as before. */
+/* A failed attribute query keeps the charge: the pool may still hold it. */
 static void test_retained_unknown(allocated_list *list) {
     CUdeviceptr p = 0;
 
@@ -820,7 +823,56 @@ static void test_retained_unknown(allocated_list *list) {
     cuda_library_entry[OVERRIDE_cuMemPoolGetAttribute].fn_ptr = NULL;
     check_eq("unknown free", cuMemFreeAsync(p, g_stream0), CUDA_SUCCESS);
     cuda_library_entry[OVERRIDE_cuMemPoolGetAttribute].fn_ptr = stub_cuMemPoolGetAttribute;
-    check_u64("unknown kept memory refunded", g_usage[0], 0);
+    check_u64("unknown keeps the charge", g_usage[0], 30 * MIB);
+    g_pool_reserved[0] = 0;
+    check_eq("unknown then trim", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
+    check_u64("seen release refunds", g_usage[0], 0);
+}
+
+/* A request larger than the idle memory a pool keeps reserves only the rest,
+ * when the trim cannot release it (its free has not run yet). */
+static void test_partial_reuse(allocated_list *list) {
+    CUdeviceptr a = 0;
+    CUdeviceptr b = 0;
+
+    reset_state(list);
+    g_limit[0] = 100 * MIB;
+    g_pool_threshold[0] = UINT64_MAX;
+    g_pool_high[0] = g_pool_reserved[0] = g_pool_live[0] = 60 * MIB;
+    check_eq("partial alloc a", cuMemAllocAsync(&a, 60 * MIB, g_stream0), CUDA_SUCCESS);
+    g_pool_live[0] = 0;
+    check_eq("partial free a", cuMemFreeAsync(a, g_stream0), CUDA_SUCCESS);
+    g_trim_releases = 0;
+    g_pool_high[0] = g_pool_reserved[0] = g_pool0_grows_to = g_pool_live[0] = 70 * MIB;
+    check_eq("partial reuse alloc", cuMemAllocAsync(&b, 70 * MIB, g_stream0), CUDA_SUCCESS);
+    check_u64("partial reuse charges the growth", g_usage[0], 70 * MIB);
+    g_trim_releases = 1;
+    g_pool_live[0] = 0;
+    check_eq("partial free b", cuMemFreeAsync(b, g_stream0), CUDA_SUCCESS);
+    g_pool_reserved[0] = 0;
+    check_eq("partial trim", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
+    check_u64("partial trim refunds all", g_usage[0], 0);
+}
+
+/* A chunk freed after its pool was destroyed does not query the pool. */
+static void test_free_after_pool_destroy(allocated_list *list) {
+    CUmemPoolProps props = {0};
+    CUmemoryPool pool = NULL;
+    CUdeviceptr p = 0;
+
+    reset_state(list);
+    g_limit[0] = 100 * MIB;
+    props.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+    props.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    check_eq("gone pool create", cuMemPoolCreate(&pool, &props), CUDA_SUCCESS);
+    g_pool_high[1] = g_pool_reserved[1] = g_pool_live[1] = 40 * MIB;
+    check_eq("gone pool alloc", cuMemAllocFromPoolAsync(&p, 40 * MIB, pool, g_stream0),
+             CUDA_SUCCESS);
+    check_eq("gone pool destroy", cuMemPoolDestroy(pool), CUDA_SUCCESS);
+    g_attr_calls = 0;
+    check_eq("gone pool free", cuMemFreeAsync(p, g_stream0), CUDA_SUCCESS);
+    check_eq("gone pool not queried", g_attr_calls, 0);
+    check_u64("gone pool free refunds", g_usage[0], 0);
 }
 
 /* A free refunds at most its own chunk, also after the threshold was lowered
@@ -848,6 +900,11 @@ static void test_retained_edge_cases(allocated_list *list) {
     g_pool_live[0] = 0;
     check_eq("edge free b", cuMemFreeAsync(b, g_stream0), CUDA_SUCCESS);
     check_u64("free refunds only its chunk", g_usage[0], 30 * MIB);
+
+    cuda_library_entry[OVERRIDE_cuMemPoolGetAttribute].fn_ptr = NULL;
+    check_eq("edge trim unknown", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
+    cuda_library_entry[OVERRIDE_cuMemPoolGetAttribute].fn_ptr = stub_cuMemPoolGetAttribute;
+    check_u64("unseen trim keeps the charge", g_usage[0], 30 * MIB);
 
     check_eq("edge trim seen", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
     check_u64("seen trim refunds", g_usage[0], 0);
@@ -1135,6 +1192,8 @@ int main(void) {
     test_retained_memory_stays_charged(&async_list);
     test_retained_threshold_and_destroy(&async_list);
     test_retained_unknown(&async_list);
+    test_partial_reuse(&async_list);
+    test_free_after_pool_destroy(&async_list);
     test_retained_trimmed_for_graph(&async_list);
     test_retained_edge_cases(&async_list);
     test_reuse_below_watermark(&async_list);
