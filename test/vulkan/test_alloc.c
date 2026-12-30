@@ -125,6 +125,10 @@ typedef int (*thread_create_fn)(pthread_t *, const pthread_attr_t *, void *(*)(v
 void hami_vk_alloc_test_set_reclaim_thread(thread_create_fn create, int period_ms);
 void hami_vk_alloc_test_set_locked_hook(void (*hook)(void));
 
+static int real_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) {
+    return pthread_create(t, a, fn, arg);
+}
+
 /* Most checks need a charge to stay until an explicit call, so no reclaim
  * thread starts unless a test asks for one. */
 static int no_thread(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) {
@@ -133,13 +137,6 @@ static int no_thread(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *),
     (void)fn;
     (void)arg;
     return EAGAIN;
-}
-
-/* Fails the first start, then starts the thread. */
-static int g_create_calls = 0;
-static int create_after_one_failure(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) {
-    if (g_create_calls++ == 0) return EAGAIN;
-    return pthread_create(t, a, fn, arg);
 }
 
 static size_t used_now(void) { return __atomic_load_n(&g_used, __ATOMIC_ACQUIRE); }
@@ -508,41 +505,32 @@ static void run_fd_cases(VkDevice dev, hami_device_dispatch_t *d,
 
 /* The application frees A while its exported fd is open, closes the fd and
  * makes no further Vulkan call. The reclaim thread releases the charge. Run
- * in a child so the thread does not run during the other tests. The first
- * export cannot start the thread; the second export starts it. */
+ * in a child so the thread does not run during the other tests. */
 static void run_reclaim_thread_case(VkDevice dev, const VkMemoryAllocateInfo *info) {
     fflush(stdout);
     pid_t pid = fork();
     CHECK(pid >= 0, "fork");
     if (pid == 0) {
-        hami_vk_alloc_test_set_reclaim_thread(create_after_one_failure, 20);
+        hami_vk_alloc_test_set_reclaim_thread(real_create, 20);
         size_t base = used_now();
         VkMemoryGetFdInfoKHR gi = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
             .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
         };
         VkDeviceMemory a;
-        int fd1 = -1, fd2 = -1;
+        int fd = -1;
         CHECK(hami_vkAllocateMemory(dev, info, NULL, &a) == VK_SUCCESS, "A: 512 MiB");
         gi.memory = a;
-        CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &fd1) == VK_SUCCESS, "the export succeeds when the thread cannot start");
-        CHECK(g_create_calls == 1, "the first export tried to start the thread");
-        CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &fd2) == VK_SUCCESS, "second export of A");
-        CHECK(g_create_calls == 2, "the second export started the thread");
+        CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &fd) == VK_SUCCESS, "export A");
         hami_vkFreeMemory(dev, a, NULL);
-        CHECK(used_now() == base + (512ull << 20), "the open fds keep A charged");
-        close(fd1);
-        close(fd2);
+        CHECK(used_now() == base + (512ull << 20), "the open fd keeps A charged");
+        close(fd);
         for (int i = 0; i < 200 && used_now() != base; i++) usleep(10000);
-        CHECK(used_now() == base, "the reclaim thread released the closed exports");
+        CHECK(used_now() == base, "the reclaim thread released the closed export");
         _exit(0);
     }
     check_child(pid, "reclaim thread case");
-    printf("ok: the reclaim thread releases a closed export, and a failed start is retried\n");
-}
-
-static int real_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) {
-    return pthread_create(t, a, fn, arg);
+    printf("ok: the reclaim thread releases a closed export\n");
 }
 
 static int g_in_pass = 0;

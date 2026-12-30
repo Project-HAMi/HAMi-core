@@ -440,23 +440,20 @@ static void stop_reclaim_thread(void) {
     pthread_mutex_unlock(&g_stop_lock);
 }
 
-/* Started by the first tracked export; a failed start is retried by the
- * next one. */
+/* Started once, by the first tracked export. */
 static void start_reclaim_thread(void) {
     if (__atomic_exchange_n(&g_thread_started, 1, __ATOMIC_ACQ_REL)) return;
     /* A charged export has initialized HAMi-core, so its exit handler is
      * already registered and runs after this one. */
     if (!g_stop_registered) g_stop_registered = atexit(stop_reclaim_thread) == 0;
     if (!g_stop_registered) {
-        __atomic_store_n(&g_thread_started, 0, __ATOMIC_RELEASE);
-        HAMI_TRACE("start_reclaim_thread: cannot register the exit handler, retried on the next export");
+        HAMI_TRACE("start_reclaim_thread: cannot register the exit handler");
         return;
     }
     pthread_t th;
     int err = g_thread_create(&th, NULL, reclaim_thread, NULL);
     if (err != 0) {
-        __atomic_store_n(&g_thread_started, 0, __ATOMIC_RELEASE);
-        HAMI_TRACE("start_reclaim_thread: cannot start (%d), retried on the next export", err);
+        HAMI_TRACE("start_reclaim_thread: cannot start (%d)", err);
         return;
     }
     pthread_detach(th);
