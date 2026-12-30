@@ -1069,6 +1069,9 @@ struct graph_charge_entry {
     CUdeviceptr start, end;  /* charged part, shrinks when a later allocation reuses it */
     cuuint64_t capid;    /* stream capture it was recorded in, 0 for explicit nodes */
     int capturing;       /* that capture has not ended yet */
+    int aborted;         /* capture ended without a graph, but a launch made the memory */
+    CUcontext ctx;       /* the capture's context */
+    cuuint64_t ctx_id;
     int has_free;
     int refs;            /* Executable graphs and external frees holding this entry. */
     int launched;        /* an exec of the graph was launched */
@@ -1675,6 +1678,12 @@ int graph_alloc_begin(CUgraph graph, CUdevice dev, size_t size, cuuint64_t capid
     g->capid = capid;
     g->capturing = capturing;
     graph_lock();
+    for (capture_link *l = capture_links; l != NULL && capid != 0; l = l->next) {
+        if (l->id != capid) continue;
+        g->ctx = l->ctx;
+        g->ctx_id = l->ctx_id;
+        break;
+    }
     graph_group *group;
     for (group = graph_groups; group != NULL; group = group->next) {
         if (group->graph == graph) break;
@@ -1710,11 +1719,14 @@ int graph_alloc_begin(CUgraph graph, CUdevice dev, size_t size, cuuint64_t capid
         if (!capturing) graph_refresh();
         graph_rebalance(0);
     } else {
+        g->refs++;  /* until graph_alloc_end: a teardown cannot free it meanwhile */
         *out = g;
     }
     graph_unlock();
     return ret;
 }
+
+static void graph_entry_put(graph_charge_entry *entry);
 
 /** Commit a graph allocation or roll back its reservation after native failure. */
 void graph_alloc_end(graph_charge_entry *entry, CUdeviceptr ptr, CUresult result) {
@@ -1744,6 +1756,7 @@ void graph_alloc_end(graph_charge_entry *entry, CUdeviceptr ptr, CUresult result
             graph_entry_update(entry);
             graph_rebalance(0);
         }
+        graph_entry_put(entry);
     } else {
         int capturing = entry->capturing;
         graph_drop_entry(entry);
@@ -1864,6 +1877,26 @@ int graph_capture_prepare(CUstream stream, CUstreamCaptureMode mode, uint64_t *t
     capture_links = l;
     graph_unlock();
     return CUDA_SUCCESS;
+}
+
+/** Refund the allocations of a capture that ended without a graph. Memory a
+ * launch already made stays charged until it is freed or its context is
+ * destroyed (ctx_gone: that is happening now). */
+static void graph_capture_drop_locked(cuuint64_t capid, int ctx_gone) {
+    for (graph_charge_entry *g = graph_charges, *n; g != NULL && capid != 0; g = n) {
+        n = g->next;
+        if (!g->capturing || g->capid != capid) continue;
+        g->capturing = 0;
+        g->graph = NULL;
+        if (!ctx_gone && (g->launched || g->launching)) {
+            g->aborted = 1;
+            continue;
+        }
+        g->launched = 0;
+        g->freed++;
+        graph_entry_update(g);
+        if (g->refs == 0 && g->launching == 0) graph_drop_entry(g);
+    }
 }
 
 /** Remove the capture scope identified by its token. */
@@ -2285,8 +2318,11 @@ static void graph_cancel_entries(graph_exec_state *s) {
             l->generation = l->saved_generation;
             l->free_done = l->saved_free_done;
         } else {
-            l->entry->launching--;
-            graph_entry_update(l->entry);
+            graph_charge_entry *e = l->entry;
+            e->launching--;
+            /* Its capture ended and this launch never ran. */
+            if (e->aborted && !e->launched && !e->launching && e->freed == 0) e->freed++;
+            graph_entry_update(e);
         }
     }
 }
@@ -2534,11 +2570,23 @@ void graph_context_destroyed(CUcontext ctx, cuuint64_t id) {
     for (capture_link **pp = &capture_links; *pp != NULL;) {
         capture_link *l = *pp;
         if (l->ctx == ctx && l->ctx_id == id) {
+            /* Destroying the context ends its captures and frees their graphs. */
+            graph_capture_drop_locked(l->id, 1);
             *pp = l->next;
             free(l);
         } else {
             pp = &l->next;
         }
+    }
+    /* Memory kept after its capture ended goes with the context. */
+    for (graph_charge_entry *g = graph_charges, *n; g != NULL; g = n) {
+        n = g->next;
+        if (!g->aborted || g->ctx != ctx || g->ctx_id != id) continue;
+        g->aborted = 0;
+        g->launched = 0;
+        g->freed++;
+        graph_entry_update(g);
+        if (g->refs == 0 && g->launching == 0) graph_drop_entry(g);
     }
     for (graph_exec_state *s = graph_states, *next; s != NULL; s = next) {
         next = s->next;
@@ -2601,12 +2649,25 @@ void graph_primary_context_released(CUdevice dev, int reset) {
     if (reset && ctx != NULL) graph_primary_context(dev, ctx);
 }
 
-/** Serialize stream destruction and identity retirement against graph submission lookup. */
+/** Serialize stream destruction and identity retirement against graph submission lookup.
+ * mutex is held too, so a capture ending natively is owned by its graph first. */
 CUresult graph_stream_destroy(CUstream stream) {
+    pthread_mutex_lock(&mutex);
     graph_lock();
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuStreamDestroy_v2, stream);
     if (res == CUDA_SUCCESS && stream != NULL && stream != CU_STREAM_LEGACY &&
         stream != CU_STREAM_PER_THREAD) {
+        /* Destroying a capturing stream ends the capture without a graph. */
+        for (capture_link **pp = &capture_links; *pp != NULL;) {
+            capture_link *l = *pp;
+            if (l->stream == stream) {
+                graph_capture_drop_locked(l->id, 0);
+                *pp = l->next;
+                free(l);
+            } else {
+                pp = &l->next;
+            }
+        }
         uint64_t epoch = ++graph_stream_epoch;
         for (graph_exec_state *s = graph_active; s != NULL; s = s->active_next) {
             if (!s->key.native_id && s->key.stream == stream && s->key.epoch == 0) {
@@ -2621,6 +2682,7 @@ CUresult graph_stream_destroy(CUstream stream) {
         graph_rebalance(0);
     }
     graph_unlock();
+    pthread_mutex_unlock(&mutex);
     return res;
 }
 
@@ -2669,15 +2731,9 @@ void graph_capture_end(cuuint64_t capid, CUgraph graph) {
         if (!g->capturing) continue;
         if (graph != NULL && g->graph == graph) {
             g->capturing = 0;  /* ended well, now owned by the graph */
-        } else if (graph == NULL && capid != 0 && g->capid == capid) {
-            g->capturing = 0;
-            g->graph = NULL;
-            g->launched = 0;
-            g->freed++;
-            graph_entry_update(g);
-            if (g->refs == 0 && g->launching == 0) graph_drop_entry(g);
         }
     }
+    if (graph == NULL) graph_capture_drop_locked(capid, 0);
     graph_refresh();
     graph_rebalance(0);
     graph_unlock();
