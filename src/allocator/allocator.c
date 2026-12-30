@@ -1812,7 +1812,7 @@ static void graph_entry_put(graph_charge_entry *entry) {
 static void graph_free_end(graph_charge_entry *entry, int released) {
     if (entry == NULL && !released) return;
     graph_lock();
-    if (entry != NULL && released && !entry->capturing) {
+    if (entry != NULL && released && (!entry->capturing || entry->launched)) {
         entry->launched = 0;
         entry->freed++;
         graph_entry_update(entry);

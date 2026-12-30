@@ -324,6 +324,23 @@ static void test_capture_teardown_launched(int context) {
     clean();
 }
 
+/** Refund a launched output freed while its capture is still open. */
+static void test_capture_launched_free_first(void) {
+    CUdeviceptr ptr;
+    CUstream stream = (CUstream)10;
+    REQUIRE(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_RELAXED) == CUDA_SUCCESS);
+    REQUIRE(add(capturing, 300, 0, &ptr) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(capturing);
+    REQUIRE(cuGraphLaunch(exec, (CUstream)20) == CUDA_SUCCESS);
+    REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+    REQUIRE(cuMemFree_v2(ptr) == CUDA_SUCCESS);
+    REQUIRE(graph_stream_destroy(stream) == CUDA_SUCCESS);
+    gpu_done = 1;
+    REQUIRE(cuDeviceGraphMemTrim(0) == CUDA_SUCCESS);
+    REQUIRE(used == 256 * MIB);
+    clean();
+}
+
 /** End a capture without a graph after a launch of its partial graph. The
  * memory outlives the stream, and only destroying its context frees it. */
 static void test_capture_aborted_context(int destroy_stream) {
@@ -678,6 +695,7 @@ int main(void) {
     test_query_failure(); test_graph_handle_reuse(); test_capture_queries(); test_capture_teardown();
     test_capture_teardown_races();
     test_capture_teardown_launched(0); test_capture_teardown_launched(1);
+    test_capture_launched_free_first();
     test_capture_aborted_context(0); test_capture_aborted_context(1);
     test_capture_aborted_submission(0); test_capture_aborted_submission(1);
     for (int legacy = 0; legacy < 2; legacy++) test_exec_update_output(legacy);
