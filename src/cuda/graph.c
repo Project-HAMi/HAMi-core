@@ -711,7 +711,7 @@ CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, CUgraphNod
                             char *logBuffer, size_t bufferSize) {
     LOG_DEBUG("cuGraphInstantiate");
     graph_exec_state *state;
-    module_graph_enter();
+    module_graph_enter_whole_load();
     CUresult res = graph_exec_prepare(hGraph, &state);
     if (res != CUDA_SUCCESS) {
         module_graph_leave();
@@ -728,7 +728,7 @@ CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, CUgraphNod
 CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph, unsigned long long flags) {
     LOG_DEBUG("cuGraphInstantiateWithFlags");
     graph_exec_state *state;
-    module_graph_enter();
+    module_graph_enter_whole_load();
     CUresult res = graph_exec_prepare(hGraph, &state);
     if (res != CUDA_SUCCESS) {
         module_graph_leave();
@@ -746,7 +746,7 @@ static CUresult instantiate_with_params(cuda_sym_t instantiate, CUgraphExec *exe
                                         CUDA_GRAPH_INSTANTIATE_PARAMS *params, int per_thread) {
     if (instantiate == NULL) return CUDA_ERROR_NOT_SUPPORTED;
     graph_exec_state *state;
-    module_graph_enter();
+    module_graph_enter_whole_load();
     CUresult res = graph_exec_prepare(graph, &state);
     if (res != CUDA_SUCCESS) {
         module_graph_leave();
@@ -791,7 +791,9 @@ static CUresult submit_graph(cuda_sym_t submit, CUgraphExec exec, CUstream strea
             if (threads > 0) rate_limiter(threads, 1, accounting_stream);
         }
     }
-    module_graph_enter();
+    /* A launch can place memory no pool reports, such as the graph's
+     * upload, so it waits for a module load in progress. */
+    module_graph_enter_whole_load();
     CUresult res = graph_exec_begin(exec, accounting_stream, upload, &state);
     if (res != CUDA_SUCCESS) {
         module_graph_leave();
@@ -812,16 +814,32 @@ CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
     return submit_graph((cuda_sym_t)CUDA_FIND_ENTRY(cuda_library_entry, cuGraphLaunch), hGraphExec, hStream, 0, 0);
 }
 
+/* The pools cannot be read while a global capture runs, so one starts only
+ * after a module load in progress. */
+static void capture_begin_enter(CUstreamCaptureMode mode) {
+    if (mode == CU_STREAM_CAPTURE_MODE_GLOBAL) {
+        module_graph_enter_whole_load();
+    }
+    pthread_mutex_lock(&mutex);
+}
+
+static void capture_begin_leave(CUstreamCaptureMode mode) {
+    pthread_mutex_unlock(&mutex);
+    if (mode == CU_STREAM_CAPTURE_MODE_GLOBAL) {
+        module_graph_leave();
+    }
+}
+
 /** Preserve the original one-argument capture ABI while protecting allocation admission. */
 CUresult cuStreamBeginCapture(CUstream stream) {
     uint64_t token;
-    pthread_mutex_lock(&mutex);
+    capture_begin_enter(CU_STREAM_CAPTURE_MODE_GLOBAL);
     CUresult res = graph_capture_prepare(stream, CU_STREAM_CAPTURE_MODE_GLOBAL, &token);
     if (res == CUDA_SUCCESS) {
         res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuStreamBeginCapture, stream);
         graph_capture_started(token, res);
     }
-    pthread_mutex_unlock(&mutex);
+    capture_begin_leave(CU_STREAM_CAPTURE_MODE_GLOBAL);
     return res;
 }
 
@@ -833,17 +851,17 @@ CUresult cuStreamBeginCapture_ptsz(CUstream stream) {
 
 /** Register capture protection before starting the native stream capture. */
 static CUresult begin_capture(cuda_sym_t begin, CUstream stream, CUstreamCaptureMode mode, int per_thread) {
-    pthread_mutex_lock(&mutex);
+    capture_begin_enter(mode);
     uint64_t token;
     CUstream accounting_stream = per_thread && stream == NULL ? CU_STREAM_PER_THREAD : stream;
     CUresult res = graph_capture_prepare(accounting_stream, mode, &token);
     if (res != CUDA_SUCCESS) {
-        pthread_mutex_unlock(&mutex);
+        capture_begin_leave(mode);
         return res;
     }
     res = begin(stream, mode);
     graph_capture_started(token, res);
-    pthread_mutex_unlock(&mutex);
+    capture_begin_leave(mode);
     return res;
 }
 
@@ -854,7 +872,7 @@ CUresult cuStreamBeginCapture_v2(CUstream stream, CUstreamCaptureMode mode) {
 /** Track a capture into an existing graph like any other capture, so its end settles the charges. */
 CUresult cuStreamBeginCaptureToGraph(CUstream stream, CUgraph graph, const CUgraphNode *deps,
                                      const CUgraphEdgeData *data, size_t count, CUstreamCaptureMode mode) {
-    pthread_mutex_lock(&mutex);
+    capture_begin_enter(mode);
     uint64_t token;
     CUresult res = graph_capture_prepare(stream, mode, &token);
     if (res == CUDA_SUCCESS) {
@@ -862,7 +880,7 @@ CUresult cuStreamBeginCaptureToGraph(CUstream stream, CUgraph graph, const CUgra
                                  count, mode);
         graph_capture_started(token, res);
     }
-    pthread_mutex_unlock(&mutex);
+    capture_begin_leave(mode);
     return res;
 }
 
@@ -904,7 +922,8 @@ CUresult cuStreamEndCapture(CUstream stream, CUgraph *graph) {
 
 CUresult cuGraphExecDestroy(CUgraphExec hGraphExec) {
 	LOG_DEBUG("cuGraphExecDestroy");
-    module_graph_enter();
+    /* Frees the graph's upload, which no pool reports. */
+    module_graph_enter_whole_load();
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphExecDestroy, hGraphExec);
     if (res == CUDA_SUCCESS) {
         graph_exec_destroyed(hGraphExec);

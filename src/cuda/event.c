@@ -20,8 +20,9 @@ typedef struct {
     int sampled;
     int locked;
     int graph_quiesced;
-    /* The samples leave pool memory out (sample_outside_pools). */
-    int outside_pools;
+    /* Other gated calls may run during the native call: the samples then
+     * leave pool memory out (sample_outside_pools). */
+    int load_open;
     /* What the pools held less what was charged for them at the first sample:
      * before plus this is the sample with pools in. */
     int64_t pools_offset;
@@ -46,6 +47,10 @@ static void module_load_scope_cleanup(void *arg) {
     if (scope->graph_quiesced) {
         module_graph_quiesce_leave();
         scope->graph_quiesced = 0;
+    }
+    if (scope->load_open) {
+        module_graph_close_load();
+        scope->load_open = 0;
     }
     if (scope->locked) {
         module_load_unlock();
@@ -97,11 +102,13 @@ static int sample_unaccounted_self_bytes(CUdevice dev, int64_t *out,
 #define SAMPLE_NO_POOLS (-2)
 
 /* An unaccounted sample without the memory the pools hold and without what
- * HAMi-core charges for it. A sync in another thread can release pool memory
- * during a load; that moves both by the same amount, so it does not reach
- * the module's charge. The pools are read on both sides of the sample and the
- * sample is taken again if they moved in between. offset gets what the pools
- * held less what was charged for them. */
+ * HAMi-core charges for it. A stream-ordered alloc or free, or a pool release
+ * at a sync, in another thread changes both by the same amount, so it does not
+ * reach the sample, and those calls need not wait for a load. A graph launch
+ * and a pool destroy still wait: they can leave memory in no pool. The pools
+ * are read on both sides of the sample and the sample is taken again if they
+ * moved in between. offset gets what the pools held less what was charged for
+ * them. */
 static int sample_outside_pools(CUdevice dev, int64_t *out, int64_t *offset,
                                 uint64_t *teardown_gen) {
     for (int i = 0; i < 3; i++) {
@@ -141,7 +148,7 @@ static int sample_with_retry(CUdevice dev, int attempts, int64_t *out,
     return -1;
 }
 
-static void begin_module_load(module_load_scope_t *scope, int attempts, int pools_out) {
+static void begin_module_load(module_load_scope_t *scope, int attempts, int open_load) {
     /* module_load_lock protects the warning state across all cuModuleLoad* calls. */
     static int pre_load_failed[CUDA_DEVICE_MAX_COUNT];
 
@@ -169,7 +176,7 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int pool
             return;
         }
         scope->ctx_id = graph_context_id(scope->ctx);
-        int pools = pools_out ? sample_outside_pools(scope->dev, &scope->before,
+        int pools = open_load ? sample_outside_pools(scope->dev, &scope->before,
                                                      &scope->pools_offset,
                                                      &scope->teardown_snapshot)
                               : SAMPLE_NO_POOLS;
@@ -178,7 +185,7 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int pool
                                                &scope->teardown_snapshot) == 0;
         } else {
             scope->sampled = pools == 0;
-            scope->outside_pools = scope->sampled;
+            scope->load_open = scope->sampled;
         }
         if (scope->sampled) {
             /* An earlier placement on this device whose own sample failed is
@@ -187,6 +194,7 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int pool
             if (scope->kernel != NULL &&
                 !module_kernel_unused(scope->kernel, scope->ctx, &scope->library)) {
                 scope->kernel_used = 1;
+                scope->load_open = 0;
                 return;
             }
         }
@@ -197,6 +205,10 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int pool
         if (valid_dev) {
             pre_load_failed[scope->dev] = !scope->sampled;
         }
+    }
+    if (scope->load_open) {
+        module_graph_quiesce_open_load();
+        scope->graph_quiesced = 0;
     }
 }
 
@@ -290,18 +302,23 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
     int64_t after = 0;
     size_t size = 0;
     int measured;
-    if (scope->outside_pools) {
+    if (scope->load_open) {
+        module_graph_quiesce_enter();
+        scope->graph_quiesced = 1;
         int64_t offset = 0;
         int pools = sample_outside_pools(scope->dev, &after, &offset, NULL);
         if (pools == SAMPLE_NO_POOLS) {
-            /* A global capture began during the load: pool changes since
-             * the baseline may be in this delta. */
+            /* The pools cannot be read any more, as when the device went past
+             * POOL_SNAPSHOT_MAX pools during the load: pool changes since the
+             * baseline may be in this delta. */
             measured = sample_unaccounted_self_bytes(scope->dev, &after, NULL) == 0;
             scope->before += scope->pools_offset;
             scope->pools_offset = 0;
         } else {
             measured = pools == 0;
         }
+        module_graph_close_load();
+        scope->load_open = 0;
     } else {
         measured = sample_unaccounted_self_bytes(scope->dev, &after, NULL) == 0;
     }
@@ -751,6 +768,10 @@ static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
     allocator_no_cancel_enter();
     size_t size[CUDA_DEVICE_MAX_COUNT] = {0};
     int measured[CUDA_DEVICE_MAX_COUNT] = {0};
+    if (e->lock.load_open) {
+        module_graph_quiesce_enter();
+        e->lock.graph_quiesced = 1;
+    }
     for (size_t i = 0; i < e->n; i++) {
         int64_t after = 0;
         int64_t offset = 0;
@@ -758,7 +779,7 @@ static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
             continue;
         }
         int sampled = SAMPLE_NO_POOLS;
-        if (e->lock.outside_pools) {
+        if (e->lock.load_open) {
             sampled = sample_outside_pools(e->ctx[i].dev, &after, &offset, NULL);
         }
         if (sampled == SAMPLE_NO_POOLS) {
@@ -774,6 +795,10 @@ static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
         if (after > e->before[i]) {
             size[i] = (size_t)(after - e->before[i]);
         }
+    }
+    if (e->lock.load_open) {
+        module_graph_close_load();
+        e->lock.load_open = 0;
     }
     if (e->lock.graph_quiesced) {
         module_graph_quiesce_leave();
@@ -868,7 +893,11 @@ static CUresult load_library_eager(CUlibrary *library, CUresult (*call)(void *),
         e.before[i] += e.pools_offset[i];
         e.pools_offset[i] = 0;
     }
-    e.lock.outside_pools = pools_read;
+    if (pools_read) {
+        module_graph_quiesce_open_load();
+        e.lock.graph_quiesced = 0;
+        e.lock.load_open = 1;
+    }
     res = call(arg);
     if (res == CUDA_SUCCESS && library != NULL && *library != NULL) {
         res = finish_eager_load(&e, *library);

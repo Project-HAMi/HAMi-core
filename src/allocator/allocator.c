@@ -197,6 +197,9 @@ static pthread_mutex_t mod_graph_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mod_graph_cond = PTHREAD_COND_INITIALIZER;
 static int mod_graph_inflight = 0;
 static int mod_graph_quiesced = 0;
+/* Loads in progress whose samples leave pool memory out. Only gated calls
+ * that can place memory no pool reports wait for them. */
+static int mod_graph_loads_open = 0;
 
 static void reset_memory_ops_after_fork(void) {
     mem_op_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
@@ -207,6 +210,7 @@ static void reset_memory_ops_after_fork(void) {
     mod_graph_cond = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
     mod_graph_inflight = 0;
     mod_graph_quiesced = 0;
+    mod_graph_loads_open = 0;
 }
 
 static void register_memory_ops_atfork(void) {
@@ -289,7 +293,7 @@ void memory_sampling_leave(void) {
     pthread_mutex_unlock(&mem_op_mutex);
 }
 
-void module_graph_enter(void) {
+static void module_graph_enter_gate(int whole_load) {
     if (mod_graph_depth > 0) {
         mod_graph_depth++;
         return;
@@ -297,13 +301,23 @@ void module_graph_enter(void) {
     pthread_once(&mem_op_atfork_once, register_memory_ops_atfork);
     pthread_mutex_lock(&mod_graph_mutex);
     pthread_cleanup_push(unlock_gate_mutex_cleanup, &mod_graph_mutex);
-    while (mod_graph_quiesced > 0) {
+    while (mod_graph_quiesced > 0 || (whole_load && mod_graph_loads_open > 0)) {
         pthread_cond_wait(&mod_graph_cond, &mod_graph_mutex);
     }
     no_cancel_enter();
     mod_graph_inflight++;
     mod_graph_depth = 1;
     pthread_cleanup_pop(1);
+}
+
+void module_graph_enter(void) {
+    module_graph_enter_gate(0);
+}
+
+/* For calls that can place memory no pool reports, such as a graph's first
+ * launch or upload: they wait for a module load in progress to finish. */
+void module_graph_enter_whole_load(void) {
+    module_graph_enter_gate(1);
 }
 
 void module_graph_leave(void) {
@@ -337,6 +351,29 @@ void module_graph_quiesce_leave(void) {
     pthread_mutex_lock(&mod_graph_mutex);
     mod_graph_quiesced--;
     if (mod_graph_quiesced == 0) {
+        pthread_cond_broadcast(&mod_graph_cond);
+    }
+    pthread_mutex_unlock(&mod_graph_mutex);
+}
+
+/* Turns a quiesce into an open load: gated calls run again, except those
+ * that wait for the whole load. */
+void module_graph_quiesce_open_load(void) {
+    pthread_mutex_lock(&mod_graph_mutex);
+    mod_graph_loads_open++;
+    mod_graph_quiesced--;
+    if (mod_graph_quiesced == 0) {
+        pthread_cond_broadcast(&mod_graph_cond);
+    }
+    pthread_mutex_unlock(&mod_graph_mutex);
+}
+
+void module_graph_close_load(void) {
+    pthread_mutex_lock(&mod_graph_mutex);
+    if (mod_graph_loads_open > 0) {
+        mod_graph_loads_open--;
+    }
+    if (mod_graph_loads_open == 0) {
         pthread_cond_broadcast(&mod_graph_cond);
     }
     pthread_mutex_unlock(&mod_graph_mutex);
@@ -3564,7 +3601,7 @@ CUresult destroy_mem_pool_raw(CUmemoryPool pool) {
     CUresult res;
     /* Memory the pool still holds stays in NVML after this, in no pool, so
      * a module load in progress finishes first. */
-    module_graph_enter();
+    module_graph_enter_whole_load();
     no_cancel_enter();
     pthread_mutex_lock(&mutex);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolDestroy, pool);
