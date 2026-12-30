@@ -57,6 +57,7 @@ static dev_t region_file_dev;
 static ino_t region_file_ino;
 static atomic_flag postinit_local_lock = ATOMIC_FLAG_INIT;
 static _Thread_local int postinit_lock_held;
+static _Thread_local int shrreg_lock_held;
 /* This process's own charges, so it can register its slot again after a restore. */
 static struct {
     _Atomic uint64_t total, context_size, module_size, data_size;
@@ -1408,16 +1409,20 @@ void exit_handler() {
     // CRITICAL CLEANUP (Must succeed, no lock needed)
     // ========================================================================
 
-    // 1. If we're holding owner_pid, clear it atomically
-    size_t current_owner = atomic_load_explicit(&region->owner_pid, memory_order_acquire);
-    if (current_owner == (size_t)my_pid) {
-        LOG_WARN("Exit while holding owner_pid, releasing atomically");
-        // Use CAS to ensure we only clear if it's still us
-        size_t expected = (size_t)my_pid;
-        if (atomic_compare_exchange_strong_explicit(&region->owner_pid, &expected, 0,
-                                                    memory_order_release, memory_order_acquire)) {
-            LOG_DEBUG("Released owner_pid and posting semaphore");
-            sem_post(&region->sem);  // Unlock the semaphore
+    // 1. Release the lock only if this exiting thread itself holds it.
+    // Another live thread holding lock_shrreg() may still reach unlock_shrreg()
+    // before _exit(); posting here would let both post and leave sem == 2.
+    if (shrreg_lock_held) {
+        shrreg_lock_held = 0;
+        size_t current_owner = atomic_load_explicit(&region->owner_pid, memory_order_acquire);
+        if (current_owner == (size_t)my_pid) {
+            LOG_WARN("Exit while holding owner_pid, releasing atomically");
+            size_t expected = (size_t)my_pid;
+            if (atomic_compare_exchange_strong_explicit(&region->owner_pid, &expected, 0,
+                                                        memory_order_release, memory_order_acquire)) {
+                LOG_DEBUG("Released owner_pid and posting semaphore");
+                sem_post(&region->sem);  // Unlock the semaphore
+            }
         }
     }
 
@@ -1440,7 +1445,8 @@ void exit_handler() {
 
 
 static void set_shrreg_lock_owner(shared_region_t *region) {
-    region->owner_pid = (size_t)getpid();
+    shrreg_lock_held = 1;
+    atomic_store_explicit(&region->owner_pid, (size_t)getpid(), memory_order_release);
     __sync_synchronize();
     SEQ_POINT_MARK(SEQ_UPDATE_OWNER_OK);
 }
@@ -1520,8 +1526,9 @@ void unlock_shrreg() {
     SEQ_POINT_MARK(SEQ_BEFORE_UNLOCK_SHRREG);
     shared_region_t* region = region_info.shared_region;
 
+    shrreg_lock_held = 0;
     __sync_synchronize();
-    region->owner_pid = 0;
+    atomic_store_explicit(&region->owner_pid, 0, memory_order_release);
     SEQ_POINT_MARK(SEQ_RESET_OWNER_OK);
 
     sem_post(&region->sem);
@@ -1757,6 +1764,7 @@ void child_reinit_flag() {
     region_info.init_status = PTHREAD_ONCE_INIT;
     region_info.pid = getpid();
     postinit_lock_held = 0;
+    shrreg_lock_held = 0;
     atomic_flag_clear_explicit(&postinit_local_lock, memory_order_release);
     memset(ctx_activate, 0, sizeof(ctx_activate));
     /* The child may have inherited g_uuid_table_lock held by a thread that does
