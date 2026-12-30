@@ -530,6 +530,71 @@ static void run_reclaim_thread_case(VkDevice dev, const VkMemoryAllocateInfo *in
     printf("ok: the reclaim thread releases a closed export, and a failed start is retried\n");
 }
 
+static int real_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) {
+    return pthread_create(t, a, fn, arg);
+}
+
+static int g_in_pass = 0;
+static int g_slow_done = 0;
+static int g_last_fd = -1;
+static int g_exit_case = 0;
+static int g_armed = 0;
+
+/* Once armed, the next pass takes 200 ms. */
+static void slow_pass(void) {
+    if (!__atomic_load_n(&g_armed, __ATOMIC_SEQ_CST)) return;
+    if (__atomic_exchange_n(&g_slow_done, 1, __ATOMIC_ACQ_REL)) return;
+    __atomic_store_n(&g_in_pass, 1, __ATOMIC_SEQ_CST);
+    usleep(200000);
+    __atomic_store_n(&g_in_pass, 0, __ATOMIC_SEQ_CST);
+}
+
+/* Stands in for HAMi-core's exit handler: registered at the start of main,
+ * before any export, so it runs after the layer's. */
+static void core_exit_handler(void) {
+    if (!g_exit_case) return;
+    if (__atomic_load_n(&g_in_pass, __ATOMIC_SEQ_CST)) _exit(3);
+    size_t held = used_now();
+    close(g_last_fd);
+    usleep(100000);
+    _exit(used_now() == held ? 0 : 4);
+}
+
+/* exit() while the reclaim thread is in a pass: the pass ends before
+ * HAMi-core's exit handler runs, and no pass starts after it. */
+static void run_exit_case(VkDevice dev, const VkMemoryAllocateInfo *info) {
+    fflush(stdout);
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (pid == 0) {
+        hami_vk_alloc_test_set_reclaim_thread(real_create, 20);
+        hami_vk_alloc_test_set_locked_hook(slow_pass);  /* before the thread starts */
+        g_exit_case = 1;
+        VkMemoryGetFdInfoKHR gi = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+        };
+        VkDeviceMemory a;
+        int fd = -1;
+        CHECK(hami_vkAllocateMemory(dev, info, NULL, &a) == VK_SUCCESS, "A: 512 MiB");
+        gi.memory = a;
+        CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &fd) == VK_SUCCESS, "export A");
+        CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &g_last_fd) == VK_SUCCESS, "export A again");
+        hami_vkFreeMemory(dev, a, NULL);
+        close(fd);
+        __atomic_store_n(&g_armed, 1, __ATOMIC_SEQ_CST);  /* this thread makes no further call */
+        for (int i = 0; i < 200 && !__atomic_load_n(&g_in_pass, __ATOMIC_SEQ_CST); i++) usleep(10000);
+        CHECK(__atomic_load_n(&g_in_pass, __ATOMIC_SEQ_CST), "the reclaim thread is in a pass");
+        exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status), "exit case child");
+    CHECK(WEXITSTATUS(status) != 3, "exit waits for the pass in progress");
+    CHECK(WEXITSTATUS(status) != 4, "no pass runs after exit stopped the thread");
+    CHECK(WEXITSTATUS(status) == 0, "exit case child");
+    printf("ok: exit waits for a reclaim pass in progress and stops the thread\n");
+}
+
 static int g_locked_pipe[2];
 static int g_release_pipe[2];
 
@@ -597,6 +662,7 @@ static void run_fork_case(VkDevice dev, const VkMemoryAllocateInfo *info) {
 
 int main(void) {
     hami_vk_alloc_test_set_reclaim_thread(no_thread, 1000);
+    CHECK(atexit(core_exit_handler) == 0, "register the stand-in exit handler");
     /* A dispatchable handle points at its dispatch key, read on registration. */
     static void *dev_obj[1] = {(void *)0x1};
     VkDevice dev = (VkDevice)dev_obj;
@@ -751,6 +817,7 @@ int main(void) {
     printf("ok: a charged export fails until the reclaim hook is registered, then registers it\n");
 
     run_reclaim_thread_case(dev, &info);
+    run_exit_case(dev, &info);
     run_fork_case(dev, &info);
 
     run_fd_cases(dev, d, &info, "epoll");

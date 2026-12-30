@@ -395,30 +395,60 @@ static int ensure_reclaim_hook(void) {
 }
 
 static int g_thread_started = 0;
+static int g_stop_registered = 0;
+/* Held by the reclaim thread for each pass. */
+static pthread_mutex_t g_stop_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_stopped = 0;
+static __thread int t_reclaimer = 0;
 
 /* Releases closed exports about once a second while any is tracked, so
  * another process of the pod gets the quota back even when this process
  * makes no further memory call. */
 static void *reclaim_thread(void *arg) {
     (void)arg;
+    t_reclaimer = 1;
     sigset_t all;
     sigfillset(&all);
     pthread_sigmask(SIG_BLOCK, &all, NULL);  /* signals go to the application's threads */
     const struct timespec period = { g_reclaim_period_ms / 1000, (g_reclaim_period_ms % 1000) * 1000000L };
     for (;;) {
         nanosleep(&period, NULL);
+        pthread_mutex_lock(&g_stop_lock);
+        if (g_stopped) {
+            pthread_mutex_unlock(&g_stop_lock);
+            return NULL;
+        }
         pthread_mutex_lock(&g_mem_lock);
         int any = g_fd_head != NULL;
         pthread_mutex_unlock(&g_mem_lock);
         if (any) reclaim_closed_exports();
+        pthread_mutex_unlock(&g_stop_lock);
     }
     return NULL;
+}
+
+/* atexit handler. Waits for a pass in progress and stops the thread, so
+ * HAMi-core's exit cleanup and the pass do not both release the shared
+ * lock. Skipped on the reclaim thread itself (lock_shrreg can call exit). */
+static void stop_reclaim_thread(void) {
+    if (t_reclaimer) return;
+    pthread_mutex_lock(&g_stop_lock);
+    g_stopped = 1;
+    pthread_mutex_unlock(&g_stop_lock);
 }
 
 /* Started by the first tracked export; a failed start is retried by the
  * next one. */
 static void start_reclaim_thread(void) {
     if (__atomic_exchange_n(&g_thread_started, 1, __ATOMIC_ACQ_REL)) return;
+    /* A charged export has initialized HAMi-core, so its exit handler is
+     * already registered and runs after this one. */
+    if (!g_stop_registered) g_stop_registered = atexit(stop_reclaim_thread) == 0;
+    if (!g_stop_registered) {
+        __atomic_store_n(&g_thread_started, 0, __ATOMIC_RELEASE);
+        HAMI_TRACE("start_reclaim_thread: cannot register the exit handler, retried on the next export");
+        return;
+    }
     pthread_t th;
     int err = g_thread_create(&th, NULL, reclaim_thread, NULL);
     if (err != 0) {
@@ -435,6 +465,7 @@ static void start_reclaim_thread(void) {
 static void alloc_after_fork_child(void) {
     pthread_mutex_init(&g_mem_lock, NULL);
     pthread_mutex_init(&g_reclaim_lock, NULL);
+    pthread_mutex_init(&g_stop_lock, NULL);
     g_mem_head = NULL;
     g_fd_head = NULL;
     __atomic_store_n(&g_thread_started, 0, __ATOMIC_RELAXED);
