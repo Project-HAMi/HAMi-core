@@ -35,7 +35,7 @@ static const size_t BUDGET = 1ull << 30; /* 1 GiB */
 size_t hami_budget_of(int dev) { (void)dev; return BUDGET; }
 /* Memory-op gate stubs: reserve and release must run inside the gate, and
  * every enter must be matched by one leave. */
-static int g_gate_depth = 0;
+static __thread int g_gate_depth = 0;  /* per thread, like the real gate */
 void hami_budget_op_enter(void) { g_gate_depth++; }
 void hami_budget_op_leave(void) { g_gate_depth--; }
 
@@ -44,17 +44,18 @@ static size_t g_used_dev[2] = { 0, 0 };
 int hami_budget_reserve(int dev, size_t size) {
     CHECK(g_gate_depth > 0, "reserve runs inside the memory-op gate");
     CHECK(dev >= 0 && dev < 2, "reserve on a known GPU");
-    if (g_used_dev[dev] + size > BUDGET) {
+    if (__atomic_load_n(&g_used_dev[dev], __ATOMIC_ACQUIRE) + size > BUDGET) {
         return 0;
     }
-    g_used_dev[dev] += size;
-    g_used += size;
+    __atomic_add_fetch(&g_used_dev[dev], size, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&g_used, size, __ATOMIC_ACQ_REL);
     return 1;
 }
 void hami_budget_release(int dev, size_t size) {
     CHECK(g_gate_depth > 0, "release runs inside the memory-op gate");
-    g_used_dev[dev] -= size;
-    g_used -= size;
+    /* The reclaim thread can release while the test thread reads. */
+    __atomic_sub_fetch(&g_used_dev[dev], size, __ATOMIC_ACQ_REL);
+    __atomic_sub_fetch(&g_used, size, __ATOMIC_ACQ_REL);
 }
 
 /* Reclaim hook stub: keeps what the layer registers, so a test can call it
