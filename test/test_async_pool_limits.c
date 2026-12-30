@@ -481,13 +481,11 @@ static CUresult stub_cuMemPoolTrimTo(CUmemoryPool pool, size_t keep) {
 }
 
 static void reset_state(allocated_list *list) {
-    memset(g_usage, 0, sizeof(g_usage));
     memset(g_limit, 0, sizeof(g_limit));
     memset(g_pool_high, 0, sizeof(g_pool_high));
     memset(g_pool_reserved, 0, sizeof(g_pool_reserved));
     memset(g_pool_threshold, 0, sizeof(g_pool_threshold));
     g_pool0_grows_to = 0;
-    g_trim_calls = 0;
     g_trim_releases = 1;
     memset(g_pool_live, 0, sizeof(g_pool_live));
     for (int i = 0; i < MAX_SIM_POOLS; i++) {
@@ -506,6 +504,14 @@ static void reset_state(allocated_list *list) {
             CUdeviceptr ptr = list->head->entry->address;
             cuMemFreeAsync(ptr, g_stream0);
         }
+    }
+    /* The pools release what the last test freed. */
+    cuMemPoolTrimTo(g_pool0_a, 0);
+    cuMemPoolTrimTo(g_pool0_b, 0);
+    cuMemPoolTrimTo(g_pool1_a, 0);
+    g_trim_calls = 0;
+    memset(g_usage, 0, sizeof(g_usage));
+    if (list != NULL) {
         free(list->buckets);
         LIST_INIT(list);
     }
@@ -552,6 +558,7 @@ static void test_multi_gpu_independent_high_water(allocated_list *list) {
     /* Freeing GPU 0 must not disturb GPU 1's usage or high-water state. */
     res = cuMemFreeAsync(p0, g_stream0);
     check_eq("multi-gpu gpu0 free status", res, CUDA_SUCCESS);
+    check_eq("multi-gpu gpu0 trim", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
     check_u64("multi-gpu gpu0 usage after free", g_usage[0], 0);
     check_u64("multi-gpu gpu1 usage intact", g_usage[1], 80 * MIB);
 
@@ -560,6 +567,7 @@ static void test_multi_gpu_independent_high_water(allocated_list *list) {
              CUDA_SUCCESS);
     check_eq("multi-gpu gpu1 free2", cuMemFreeAsync(p1b, g_stream1),
              CUDA_SUCCESS);
+    check_eq("multi-gpu gpu1 trim", cuMemPoolTrimTo(g_pool1_a, 0), CUDA_SUCCESS);
     check_u64("multi-gpu gpu1 usage after frees", g_usage[1], 0);
     check_u64("multi-gpu aggregate limit zero", list->limit, 0);
 
@@ -605,6 +613,7 @@ static void test_same_gpu_two_pools_independent(allocated_list *list) {
     check_u64("same-gpu usage after poolB oom", g_usage[0], 100 * MIB);
 
     check_eq("same-gpu free poolA", cuMemFreeAsync(pa, g_stream0), CUDA_SUCCESS);
+    check_eq("same-gpu trim poolA", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
     check_u64("same-gpu usage after free poolA", g_usage[0], 40 * MIB);
     /* Destroy custom_pool while pb1 is still live (CUDA defers destruction):
      * freeing pb1 afterwards must still refund GPU 0 and leak zero heap. */
@@ -650,8 +659,12 @@ static void test_same_pool_cache_reuse(allocated_list *list) {
      * uses 20 MiB of the pool after p1 is freed. */
     g_free_result = CUDA_SUCCESS;
     check_eq("free p1", cuMemFreeAsync(p1, g_stream0), CUDA_SUCCESS);
+    g_pool_live[0] = 20 * MIB;
+    check_eq("trim after p1", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
     check_u64("usage after p1 free", g_usage[0], 20 * MIB);
+    g_pool_live[0] = 0;
     check_eq("free p2", cuMemFreeAsync(p2, g_stream0), CUDA_SUCCESS);
+    check_eq("trim after p2", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
     check_u64("usage after p2 free", g_usage[0], 0);
 
     leaked = heap_track_end();
@@ -780,8 +793,8 @@ static void test_retained_memory_stays_charged(allocated_list *list) {
     check_eq("retain lifecycle heap leaks", leaked, 0);
 }
 
-/* A threshold below what was freed keeps only the threshold, and destroying
- * a pool refunds what it kept. */
+/* Freed memory stays charged until the pool releases it, whatever the
+ * threshold, and destroying a pool refunds what it kept. */
 static void test_retained_threshold_and_destroy(allocated_list *list) {
     CUmemPoolProps props = {0};
     CUmemoryPool custom_pool = NULL;
@@ -803,7 +816,7 @@ static void test_retained_threshold_and_destroy(allocated_list *list) {
     check_eq("destroy alloc", cuMemAllocFromPoolAsync(&p, 60 * MIB, custom_pool, g_stream0),
              CUDA_SUCCESS);
     check_eq("destroy free", cuMemFreeAsync(p, g_stream0), CUDA_SUCCESS);
-    check_u64("threshold caps kept memory", g_usage[0], 25 * MIB);
+    check_u64("freed memory kept until released", g_usage[0], 60 * MIB);
     check_eq("destroy pool", cuMemPoolDestroy(custom_pool), CUDA_SUCCESS);
     check_u64("destroy refunds kept memory", g_usage[0], 0);
     check_u64("destroy aggregate limit", list->limit, 0);
@@ -812,9 +825,10 @@ static void test_retained_threshold_and_destroy(allocated_list *list) {
 }
 
 /* The threshold is no cap: freed memory between live blocks stays in the
- * pool after a trim, and the trim charges it again. */
-static void test_trim_keeps_fragmented_memory(allocated_list *list) {
+ * pool, so it stays charged without a trim, and other memory cannot use it. */
+static void test_free_keeps_fragmented_memory(allocated_list *list) {
     CUdeviceptr p1 = 0, p2 = 0;
+    graph_charge_entry *g = NULL;
 
     reset_state(list);
     g_limit[0] = 100 * MIB;
@@ -825,11 +839,12 @@ static void test_trim_keeps_fragmented_memory(allocated_list *list) {
     check_eq("fragment alloc 2", cuMemAllocAsync(&p2, 30 * MIB, g_stream0), CUDA_SUCCESS);
     g_pool_live[0] = 30 * MIB;
     check_eq("fragment free 1", cuMemFreeAsync(p1, g_stream0), CUDA_SUCCESS);
-    check_u64("free refunds past the threshold", g_usage[0], 30 * MIB);
+    check_u64("free keeps what the pool holds", g_usage[0], 60 * MIB);
+    check_u64("free keeps aggregate limit", list->limit, 60 * MIB);
     g_trim_releases = 0;
-    check_eq("fragment trim", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
-    check_u64("trim charges what the pool kept", g_usage[0], 60 * MIB);
-    check_u64("trim charge in aggregate limit", list->limit, 60 * MIB);
+    check_eq("fragment blocks other memory",
+             graph_alloc_begin((CUgraph)0x78, 0, 50 * MIB, 1, 1, &g) != 0, 1);
+    check_u64("refusal keeps the charge", g_usage[0], 60 * MIB);
     g_trim_releases = 1;
     g_pool_live[0] = 0;
     check_eq("fragment free 2", cuMemFreeAsync(p2, g_stream0), CUDA_SUCCESS);
@@ -925,12 +940,12 @@ static void test_retained_edge_cases(allocated_list *list) {
     check_u64("edge lower threshold refunds nothing", g_usage[0], 60 * MIB);
     g_pool_live[0] = 0;
     check_eq("edge free b", cuMemFreeAsync(b, g_stream0), CUDA_SUCCESS);
-    check_u64("free refunds only its chunk", g_usage[0], 30 * MIB);
+    check_u64("free keeps what the pool holds", g_usage[0], 60 * MIB);
 
     cuda_library_entry[OVERRIDE_cuMemPoolGetAttribute].fn_ptr = NULL;
     check_eq("edge trim unknown", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
     cuda_library_entry[OVERRIDE_cuMemPoolGetAttribute].fn_ptr = stub_cuMemPoolGetAttribute;
-    check_u64("unseen trim keeps the charge", g_usage[0], 30 * MIB);
+    check_u64("unseen trim keeps the charge", g_usage[0], 60 * MIB);
 
     check_eq("edge trim seen", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
     check_u64("seen trim refunds", g_usage[0], 0);
@@ -1218,7 +1233,7 @@ int main(void) {
     test_retained_memory_stays_charged(&async_list);
     test_retained_threshold_and_destroy(&async_list);
     test_retained_unknown(&async_list);
-    test_trim_keeps_fragmented_memory(&async_list);
+    test_free_keeps_fragmented_memory(&async_list);
     test_partial_reuse(&async_list);
     test_free_after_pool_destroy(&async_list);
     test_retained_trimmed_for_graph(&async_list);

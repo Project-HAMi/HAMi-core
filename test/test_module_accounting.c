@@ -1145,11 +1145,13 @@ static CUresult stub_mempool_get_attr(CUmemoryPool pool,
         *(size_t *)value = fake_pool_reserved_high;
         return CUDA_SUCCESS;
     }
-    if (attr == CU_MEMPOOL_ATTR_RELEASE_THRESHOLD) {
-        *(cuuint64_t *)value = 0;  /* the driver default */
-        return CUDA_SUCCESS;
-    }
     return CUDA_ERROR_INVALID_VALUE;
+}
+
+static CUresult stub_mempool_trim(CUmemoryPool pool, size_t keep) {
+    (void)pool;
+    (void)keep;
+    return CUDA_SUCCESS;
 }
 
 static CUresult stub_stream_get_capture_info_v2(
@@ -1874,6 +1876,8 @@ static void init_stub_table(void) {
         (void *)stub_device_get_mempool;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuMemPoolGetAttribute)].fn_ptr =
         (void *)stub_mempool_get_attr;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuMemPoolTrimTo)].fn_ptr =
+        (void *)stub_mempool_trim;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuStreamGetCaptureInfo_v2)].fn_ptr =
         (void *)stub_stream_get_capture_info_v2;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuMemFree_v2)].fn_ptr =
@@ -5160,9 +5164,12 @@ static int run_tests(void) {
     midload_worker_active = 0;
     spawn_async_free_during_load = 0;
     REQUIRE(current_module_size() == 128 * MIB);
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 128 * MIB);
+    /* The pool keeps the freed 200 MiB until a trim releases it. */
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == (128 + 200) * MIB);
     fake_nvml_used -= 200 * MIB;
     fake_pool_reserved_high = 0;
+    REQUIRE(cuMemPoolTrimTo((CUmemoryPool)(uintptr_t)0x777, 0) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 128 * MIB);
     REQUIRE(cuModuleUnload(m1) == CUDA_SUCCESS);
     REQUIRE(current_module_size() == 0);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);

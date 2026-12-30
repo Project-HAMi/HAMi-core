@@ -106,12 +106,17 @@ static CUresult native_current_pool(CUmemoryPool *pool, CUdevice dev) {
     return CUDA_SUCCESS;
 }
 
+static cuuint64_t pool_reserved = 4 * MIB;
+
 static CUresult native_pool_attribute(CUmemoryPool pool, CUmemPool_attribute attr, void *value) {
     REQUIRE(pool == (CUmemoryPool)11);
-    REQUIRE(attr == CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH || attr == CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT ||
-            attr == CU_MEMPOOL_ATTR_RELEASE_THRESHOLD);
-    /* The driver's default threshold keeps nothing once freed. */
-    *(cuuint64_t *)value = attr == CU_MEMPOOL_ATTR_RELEASE_THRESHOLD ? 0 : 4 * MIB;
+    REQUIRE(attr == CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH || attr == CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT);
+    *(cuuint64_t *)value = attr == CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT ? pool_reserved : 4 * MIB;
+    return CUDA_SUCCESS;
+}
+
+static CUresult native_pool_trim(CUmemoryPool pool, size_t keep) {
+    REQUIRE(pool == (CUmemoryPool)11 && keep == 0);
     return CUDA_SUCCESS;
 }
 
@@ -407,9 +412,14 @@ static void check_async_stream_device(void) {
 
     cuda_library_entry[OVERRIDE_cuDeviceGetMemPool].fn_ptr = native_current_pool;
     cuda_library_entry[OVERRIDE_cuMemPoolGetAttribute].fn_ptr = native_pool_attribute;
+    cuda_library_entry[OVERRIDE_cuMemPoolTrimTo].fn_ptr = native_pool_trim;
     REQUIRE(cuMemAllocAsync(&ptr, 4 * MIB, stream) == CUDA_SUCCESS);
     REQUIRE(current_context == NULL && used == 260 * MIB && native_calls == before + 1);
-    REQUIRE(cuMemFreeAsync(ptr, stream) == CUDA_SUCCESS && used == 256 * MIB);
+    /* The pool keeps the freed chunk until a trim releases it. */
+    REQUIRE(cuMemFreeAsync(ptr, stream) == CUDA_SUCCESS && used == 260 * MIB);
+    pool_reserved = 0;
+    REQUIRE(cuMemPoolTrimTo((CUmemoryPool)11, 0) == CUDA_SUCCESS && used == 256 * MIB);
+    pool_reserved = 4 * MIB;
 
     /* The v2 lookup supplies the primary context for a named green stream. */
     cuda_library_entry[OVERRIDE_cuStreamGetCtx_v2].fn_ptr = native_stream_context_v2;
