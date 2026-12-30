@@ -371,6 +371,23 @@ static void test_upload_then_launch_output(void) {
     clean();
 }
 
+/** Do not charge an upload of a launched graph: freeing its output ends the charge. */
+static void test_upload_after_launch_output(int mode) {
+    CUgraph graph = make_graph(); CUdeviceptr ptr;
+    REQUIRE(add(graph, 512, 0, &ptr) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(graph);
+    if (mode) REQUIRE(cuGraphUpload(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(cuGraphUpload(exec, NULL) == CUDA_SUCCESS);
+    reserved = 512 * MIB;
+    REQUIRE(cuMemFree_v2(ptr) == CUDA_SUCCESS);
+    gpu_done = 1;
+    REQUIRE(cuDeviceGraphMemTrim(0) == CUDA_SUCCESS);
+    REQUIRE(used == 256 * MIB);
+    destroy(graph, exec);
+    clean();
+}
+
 /** Restore the prospective charge when the native submission fails. */
 static void test_output_submission_failure(void) {
     CUgraph a = make_graph(), b = make_graph(); CUdeviceptr p, q;
@@ -468,6 +485,7 @@ int main(void) {
     for (int mode = 0; mode < 3; mode++) test_output_admission(mode);
     for (int mode = 0; mode < 2; mode++) test_upload_only_output(mode);
     test_upload_then_launch_output();
+    for (int mode = 0; mode < 2; mode++) test_upload_after_launch_output(mode);
     test_output_submission_failure(); test_output_host_lifetime();
     test_serial_pool(); test_output_replay(); test_peak_removal();
     test_query_failure(); test_graph_handle_reuse(); test_capture_queries();

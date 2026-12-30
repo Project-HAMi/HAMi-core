@@ -2404,7 +2404,7 @@ void graph_exec_end(graph_exec_state *s, CUstream stream, CUresult result) {
                         l->uploaded = 0;
                         e->uploaded--;
                     }
-                } else if (!l->uploaded) {
+                } else if (!l->uploaded && !e->launched) {
                     /* Uploaded backing is pool memory, not a live output:
                      * it goes with the executable unless a launch runs. */
                     l->uploaded = 1;
