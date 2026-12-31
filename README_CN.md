@@ -72,7 +72,7 @@ make build-in-docker
 
 ```bash
 # 为所有设备添加 1GiB 显存限制，并将最大 SM 利用率设置为 50%
-export LD_PRELOAD=./libvgpu.so
+export LD_PRELOAD="$PWD/build/libvgpu.so"
 export CUDA_DEVICE_MEMORY_LIMIT=1g
 export CUDA_DEVICE_SM_LIMIT=50
 ```

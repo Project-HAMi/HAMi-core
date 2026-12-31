@@ -72,7 +72,7 @@ make build-in-docker
 
 ```bash
 # すべてのデバイスに1GiBのメモリ制限を設定し、最大SM使用率を50%にする
-export LD_PRELOAD=./libvgpu.so
+export LD_PRELOAD="$PWD/build/libvgpu.so"
 export CUDA_DEVICE_MEMORY_LIMIT=1g
 export CUDA_DEVICE_SM_LIMIT=50
 ```

@@ -72,7 +72,7 @@ Preload the library and set the limits through environment variables:
 
 ```bash
 # Limit every device to 1 GiB of memory and 50% of the SMs
-export LD_PRELOAD=./libvgpu.so
+export LD_PRELOAD="$PWD/build/libvgpu.so"
 export CUDA_DEVICE_MEMORY_LIMIT=1g
 export CUDA_DEVICE_SM_LIMIT=50
 ```
