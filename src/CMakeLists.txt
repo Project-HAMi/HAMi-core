@@ -21,6 +21,9 @@ target_compile_options(${LIBVGPU} PUBLIC ${LIBRARY_COMPILE_FLAGS})
 # not, so a graphics-only container without it can still start.
 target_link_libraries(${LIBVGPU} PUBLIC -lpthread ${CMAKE_DL_LIBS}
     "-Wl,--push-state,--no-as-needed" -lnvidia-ml "-Wl,--pop-state")
+foreach(_cuda_placeholder_dir IN LISTS CUDA_PLACEHOLDER_DIRS)
+    target_link_options(${LIBVGPU} PUBLIC "-L${_cuda_placeholder_dir}")
+endforeach()
 
 # libvgpu_vk.so: the Vulkan implicit layer. The loader opens it through
 # etc/vulkan/implicit_layer.d/hami.json only when HAMI_VULKAN_ENABLE=1.
