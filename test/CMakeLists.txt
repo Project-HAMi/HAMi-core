@@ -60,6 +60,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
         set_target_properties(${TEST_TARGET_NAME} PROPERTIES
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections")
     elseif (TEST_TARGET_NAME STREQUAL "test_postinit_owner_death"
+            OR TEST_TARGET_NAME STREQUAL "test_exit_handler_sem_lock"
             OR TEST_TARGET_NAME STREQUAL "test_fork_child_exit_cleanup"
             OR TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
             OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
@@ -145,6 +146,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
                 ENV_OVERRIDE_FILE=\"${CMAKE_CURRENT_BINARY_DIR}/override_env.test\")
         elseif (TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
+                OR TEST_TARGET_NAME STREQUAL "test_exit_handler_sem_lock"
                 OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
                 OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
                 OR TEST_TARGET_NAME STREQUAL "test_restored_slot_reattach"
@@ -481,6 +483,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
     list(APPEND TEST_TARGET_NAMES_LIST ${TEST_TARGET_NAME})
     if (TEST_SCRIPT MATCHES "test_shared_region_concurrency.c"
             OR TEST_TARGET_NAME STREQUAL "test_postinit_owner_death"
+            OR TEST_TARGET_NAME STREQUAL "test_exit_handler_sem_lock"
             OR TEST_TARGET_NAME STREQUAL "test_fork_child_exit_cleanup"
             OR TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
             OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
@@ -605,6 +608,10 @@ set_tests_properties(shared_region_concurrency PROPERTIES TIMEOUT 90)
 add_test(NAME postinit_owner_death
     COMMAND test_postinit_owner_death)
 set_tests_properties(postinit_owner_death PROPERTIES TIMEOUT 20)
+
+add_test(NAME exit_handler_sem_lock
+    COMMAND test_exit_handler_sem_lock)
+set_tests_properties(exit_handler_sem_lock PROPERTIES TIMEOUT 20)
 
 add_test(NAME device_id_guard
     COMMAND test_device_id_guard)
