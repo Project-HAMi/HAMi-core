@@ -1997,13 +1997,16 @@ static void graph_capture_drop_locked(cuuint64_t capid, int ctx_gone) {
     }
 }
 
-/** Remove the capture scope identified by its token. */
-void graph_capture_finish(uint64_t token) {
+/** Remove the capture scope identified by its token. Returns the graph it
+ * recorded into. */
+CUgraph graph_capture_finish(uint64_t token) {
+    CUgraph graph = NULL;
     graph_lock();
     capture_link **pp = &capture_links;
     while (*pp != NULL) {
         capture_link *l = *pp;
         if (l->token == token) {
+            graph = l->graph;
             *pp = l->next;
             free(l);
             break;
@@ -2011,6 +2014,7 @@ void graph_capture_finish(uint64_t token) {
         pp = &l->next;
     }
     graph_unlock();
+    return graph;
 }
 
 /** Whether a stream capture is being set up or running anywhere in the process. */

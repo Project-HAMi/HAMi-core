@@ -134,7 +134,8 @@ uint64_t graph_capture_token(CUstream stream, cuuint64_t *id) {
 CUresult graph_capture_resolve(CUstream stream, cuuint64_t *id, uint64_t *token) {
     *token = graph_capture_token(stream, id); return CUDA_SUCCESS;
 }
-void graph_capture_finish(uint64_t token) { REQUIRE(token == 123); }
+CUgraph graph_capture_finish(uint64_t token) { REQUIRE(token == 123); return NULL; }
+void graph_release(CUgraph graph) { (void)graph; }
 CUresult graph_capture_info(CUstream stream, CUstreamCaptureStatus *cap, cuuint64_t *id, CUgraph *graph) {
     (void)stream; *cap = CU_STREAM_CAPTURE_STATUS_NONE; *id = 0; *graph = NULL; return CUDA_SUCCESS;
 }

@@ -140,11 +140,13 @@ static void check_failed_end(void) {
 /** Refund a capture into an existing graph when the driver invalidates it. */
 static void check_capture_to_graph(void) {
     CUgraph target = (CUgraph)(uintptr_t)500, graph;
+    /* A memory node the graph had before the capture; the driver destroys it too. */
+    REQUIRE(graph_record(target, 0, 64 * MIB, 2, 0) == CUDA_SUCCESS);
     REQUIRE(cuStreamBeginCaptureToGraph((CUstream)10, target, NULL, NULL, 0,
                                         CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
     REQUIRE(capture == target);
     REQUIRE(graph_record(capture, 0, 100 * MIB, 1, capture_id) == CUDA_SUCCESS);
-    REQUIRE(used == 356 * MIB);
+    REQUIRE(used == 420 * MIB);
     end_result = CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
     REQUIRE(cuStreamEndCapture((CUstream)10, &graph) == end_result);
     REQUIRE(used == 256 * MIB);
