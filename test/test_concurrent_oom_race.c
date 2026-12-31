@@ -29,8 +29,8 @@
  * (after two process contexts) but 2*alloc exceeds the limit.
  * Exit codes:
  *   0  race observed (both concurrent allocs succeeded, default mode)  OR
- *      --expect-fixed mode and limit held for all rounds
- *   1  setup / sequential control failure
+ *      --expect-fixed mode and one success plus one OOM in every round
+ *   1  setup, control or --expect-fixed failure
  *   2  race not observed within rounds (inconclusive under default mode)
  */
 
@@ -495,10 +495,14 @@ int main(int argc, char **argv) {
             both_fail++;
             printf("[round %d] both failed (%s / %s)\n", i,
                    cu_res_name(st->child_res[0]), cu_res_name(st->child_res[1]));
-        } else {
+        } else if (st->child_res[0] == CUDA_ERROR_OUT_OF_MEMORY ||
+                   st->child_res[1] == CUDA_ERROR_OUT_OF_MEMORY) {
             one_ok++;
             printf("[round %d] correctly serialized: ok=%d/%d (%s / %s)\n", i,
                    st->child_ok[0], st->child_ok[1],
+                   cu_res_name(st->child_res[0]), cu_res_name(st->child_res[1]));
+        } else {
+            printf("[round %d] unexpected result (%s / %s)\n", i,
                    cu_res_name(st->child_res[0]), cu_res_name(st->child_res[1]));
         }
     }
@@ -514,13 +518,15 @@ int main(int argc, char **argv) {
            one_ok, both_fail);
 
     if (expect_fixed) {
-        if (race_hits == 0) {
-            printf("PASS (--expect-fixed): no dual success across %d rounds\n",
+        if (one_ok == rounds) {
+            printf("PASS (--expect-fixed): one success and one OOM in all %d rounds\n",
                    rounds);
             return 0;
         }
-        printf("FAIL (--expect-fixed): observed %d dual-success race(s)\n",
-               race_hits);
+        printf("FAIL (--expect-fixed): one success and one OOM in %d/%d rounds\n",
+               one_ok, rounds);
+        if (both_fail)
+            printf("Check that one allocation fits after both CUDA contexts initialize.\n");
         return 1;
     }
 
