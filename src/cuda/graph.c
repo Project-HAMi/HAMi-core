@@ -415,8 +415,8 @@ static void conditional_forget(CUgraph graph, CUgraphNode node) {
         else
             p = &(*p)->next;
     }
-    while (len > 0) {
-        CUgraph body = queue[--len];
+    for (size_t i = 0; i < len; i++) {
+        CUgraph body = queue[i];
         for (conditional_body **p = &conditional_bodies; *p != NULL;) {
             if ((*p)->parent == body)
                 conditional_unlink(p, &queue, &len, &cap);
@@ -425,6 +425,8 @@ static void conditional_forget(CUgraph graph, CUgraphNode node) {
         }
     }
     pthread_mutex_unlock(&conditional_mutex);
+    /* The driver accepts memory nodes in a body, so their charge goes with the body. */
+    for (size_t i = 0; i < len; i++) graph_release(queue[i]);
     free(queue);
 }
 

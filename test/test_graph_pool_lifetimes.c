@@ -252,6 +252,31 @@ static void test_graph_handle_reuse(void) {
     clean();
 }
 
+#if CUDA_VERSION >= 12030
+static CUresult driver_destroy_node(CUgraphNode node) {
+    graph_nodes[(uintptr_t)node].graph = NULL;
+    return CUDA_SUCCESS;
+}
+
+/** Release a conditional body's memory nodes with its parent graph or its conditional node. */
+static void test_conditional_body_release(int destroy_node) {
+    CUgraph graph = make_graph();
+    CUgraphNodeParams params = {0};
+    params.type = CU_GRAPH_NODE_TYPE_CONDITIONAL;
+    params.conditional.type = CU_GRAPH_COND_TYPE_IF;
+    params.conditional.size = 1;
+    CUgraphNode node;
+    REQUIRE(cuGraphAddNode_v2(&node, graph, NULL, NULL, 0, &params) == CUDA_SUCCESS);
+    REQUIRE(add(params.conditional.phGraph_out[0], 400, 1, NULL) == CUDA_SUCCESS);
+    REQUIRE(reserve_device_memory(0, 500 * MIB) == CUDA_ERROR_OUT_OF_MEMORY);
+    if (destroy_node) REQUIRE(cuGraphDestroyNode(node) == CUDA_SUCCESS);
+    REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
+    REQUIRE(reserve_device_memory(0, 500 * MIB) == CUDA_SUCCESS);
+    release_device_memory(0, 500 * MIB);
+    clean();
+}
+#endif
+
 /** Suppress pool queries while graph allocations are captured. */
 static void test_capture_queries(void) {
     CUgraph graph;
@@ -685,6 +710,9 @@ int main(void) {
     DRIVER(cuGraphExecUpdate_v2, driver_exec_update);
     DRIVER(cuGraphExecUpdate, driver_exec_update_legacy);
     DRIVER(cuStreamDestroy_v2, driver_destroy_stream);
+#if CUDA_VERSION >= 12030
+    DRIVER(cuGraphDestroyNode, driver_destroy_node);
+#endif
     test_persistent_and_pending(); test_trim_pressure(); test_futile_trim();
     for (int mode = 0; mode < 3; mode++) test_output_admission(mode);
     for (int mode = 0; mode < 2; mode++) test_upload_only_output(mode);
@@ -693,6 +721,9 @@ int main(void) {
     test_output_submission_failure(); test_output_host_lifetime();
     test_serial_pool(); test_output_replay(); test_peak_removal();
     test_query_failure(); test_graph_handle_reuse(); test_capture_queries(); test_capture_teardown();
+#if CUDA_VERSION >= 12030
+    test_conditional_body_release(0); test_conditional_body_release(1);
+#endif
     test_capture_teardown_races();
     test_capture_teardown_launched(0); test_capture_teardown_launched(1);
     test_capture_launched_free_first();
