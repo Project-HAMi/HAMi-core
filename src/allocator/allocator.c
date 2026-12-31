@@ -200,7 +200,7 @@ static int mod_graph_quiesced = 0;
 /* Loads whose samples leave pool memory out: only calls that can place or
  * free memory in no pool wait for them (module_graph_enter_whole_load). */
 static int mod_graph_loads_open = 0;
-/* A device used more pools than are read: pool calls wait for open loads. */
+/* A device reached POOL_SNAPSHOT_MAX pools: pool calls wait for open loads. */
 static int mod_graph_pools_unread = 0;
 
 static void reset_memory_ops_after_fork(void) {
@@ -2957,11 +2957,12 @@ static void seen_pool_add(CUdevice dev, CUmemoryPool pool) {
             return;
         }
     }
+    if (seen_pool_count[dev] < POOL_SNAPSHOT_MAX) {
+        seen_pools[dev][seen_pool_count[dev]++] = pool;
+    }
     if (seen_pool_count[dev] == POOL_SNAPSHOT_MAX) {
         __atomic_store_n(&mod_graph_pools_unread, 1, __ATOMIC_RELAXED);
-        return;
     }
-    seen_pools[dev][seen_pool_count[dev]++] = pool;
 }
 
 static void seen_pool_remove(CUmemoryPool pool) {
@@ -3148,6 +3149,7 @@ static int account_async_chunk(allocated_list_entry *e, size_t size,
         free(spare);
         if (free_untracked_async_entry(e, hStream, 1) == CUDA_SUCCESS) {
             release_device_memory(dev, size);
+            seen_pool_add(dev, pool);  /* may still cache the backing */
         }
         return res;
     }

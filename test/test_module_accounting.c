@@ -190,7 +190,8 @@ static int post_load_nvml_calls;
 static int post_load_admit_armed;
 static int post_load_admit_locked;
 static int native_load_sleep_us;
-static int native_load_entered;
+static void *(*during_load)(void *);  /* run in another thread inside the native load */
+static int during_load_ok;            /* it was through before the load ended */
 static int sync_releases_pool;
 static int fake_capturing;
 static cuuint64_t fake_capture_id;
@@ -627,11 +628,17 @@ static CUresult alloc_fake_module(CUmodule *module) {
     }
 #endif
     if (native_load_sleep_us > 0) {
-        pthread_mutex_lock(&inflight_gate);
-        native_load_entered = 1;
-        pthread_cond_broadcast(&inflight_cond);
-        pthread_mutex_unlock(&inflight_gate);
         usleep((useconds_t)native_load_sleep_us);
+    }
+    if (during_load != NULL) {
+        struct timespec until;
+        void *ret = NULL;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += 2;
+        if (pthread_create(&midload_worker, NULL, during_load, NULL) != 0) {
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        during_load_ok = pthread_timedjoin_np(midload_worker, &ret, &until) == 0 && ret == NULL;
     }
     for (size_t i = 0; i < sizeof(fake_modules) / sizeof(fake_modules[0]); i++) {
         if (!fake_modules[i].live) {
@@ -2499,58 +2506,30 @@ static void *check_oom_worker(void *arg) {
     return NULL;
 }
 
-static void wait_native_load(void) {
-    pthread_mutex_lock(&inflight_gate);
-    while (!native_load_entered) {
-        pthread_cond_wait(&inflight_cond, &inflight_gate);
-    }
-    pthread_mutex_unlock(&inflight_gate);
-}
-
-static int64_t elapsed_ms(const struct timespec *a, const struct timespec *b) {
-    return (int64_t)(b->tv_sec - a->tv_sec) * 1000 + (b->tv_nsec - a->tv_nsec) / 1000000;
-}
-
-static void *async_during_load_worker(void *arg) {
-    int64_t *ms = (int64_t *)arg;
+static void *async_alloc_free_worker(void *arg) {
+    CUstream s = (CUstream)(uintptr_t)0x1;
     CUdeviceptr ptr = 0;
-    struct timespec t0, t1;
-    wait_native_load();
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    if (allocate_async_raw(&ptr, 4 * MIB, (CUstream)(uintptr_t)0x1) != CUDA_SUCCESS ||
-        free_raw_async(ptr, (CUstream)(uintptr_t)0x1) != CUDA_SUCCESS) {
-        return (void *)(uintptr_t)1;
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    *ms = elapsed_ms(&t0, &t1);
-    return NULL;
+    (void)arg;
+    return (void *)(uintptr_t)(allocate_async_raw(&ptr, 4 * MIB, s) != CUDA_SUCCESS ||
+                               free_raw_async(ptr, s) != CUDA_SUCCESS);
 }
 
 /* #458: a slow load must not hold stream-ordered alloc and free in other
  * threads for its whole length. */
 static int test_async_alloc_not_held_by_slow_load(void) {
     CUmodule mod = NULL;
-    pthread_t worker;
-    void *worker_ret = NULL;
-    int64_t waited_ms = -1;
 
-    native_load_entered = 0;
-    REQUIRE(pthread_create(&worker, NULL, async_during_load_worker, &waited_ms) == 0);
     next_module_size = 64 * MIB;
-    native_load_sleep_us = 1500000;
-    CUresult res = cuModuleLoadData(&mod, "slow_jit");
-    native_load_sleep_us = 0;
-    REQUIRE(pthread_join(worker, &worker_ret) == 0 && worker_ret == NULL);
-    REQUIRE(res == CUDA_SUCCESS);
+    during_load = async_alloc_free_worker;
+    REQUIRE(cuModuleLoadData(&mod, "slow_jit") == CUDA_SUCCESS);
+    REQUIRE(during_load_ok);
     REQUIRE(current_module_size() == 64 * MIB);
-    REQUIRE(waited_ms >= 0 && waited_ms < 200);
     REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
     return 0;
 }
 
-static void *sync_during_load_worker(void *arg) {
+static void *stream_sync_worker(void *arg) {
     (void)arg;
-    wait_native_load();
     return (void *)(uintptr_t)(cuStreamSynchronize((CUstream)(uintptr_t)0x2) != CUDA_SUCCESS);
 }
 
@@ -2560,21 +2539,14 @@ static int test_pool_release_during_load(void) {
     CUstream s = (CUstream)(uintptr_t)0x2;
     CUdeviceptr ptr = 0;
     CUmodule mod = NULL;
-    pthread_t worker;
-    void *worker_ret = NULL;
 
     REQUIRE(allocate_async_raw(&ptr, 32 * MIB, s) == CUDA_SUCCESS);
     REQUIRE(free_raw_async(ptr, s) == CUDA_SUCCESS);
     sync_releases_pool = 1;
-    native_load_entered = 0;
-    REQUIRE(pthread_create(&worker, NULL, sync_during_load_worker, NULL) == 0);
     next_module_size = 64 * MIB;
-    native_load_sleep_us = 100000;
-    CUresult res = cuModuleLoadData(&mod, "pool_release");
-    native_load_sleep_us = 0;
-    REQUIRE(pthread_join(worker, &worker_ret) == 0 && worker_ret == NULL);
-    sync_releases_pool = 0;
-    REQUIRE(res == CUDA_SUCCESS);
+    during_load = stream_sync_worker;
+    REQUIRE(cuModuleLoadData(&mod, "pool_release") == CUDA_SUCCESS);
+    REQUIRE(during_load_ok);
     REQUIRE(current_module_size() == 64 * MIB);
     REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
     return 0;
