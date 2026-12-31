@@ -130,6 +130,7 @@ typedef enum {
     CUDA_OVERRIDE_ENUM(cuCtxGetId),
     CUDA_OVERRIDE_ENUM(cuEventRecord),
     CUDA_OVERRIDE_ENUM(cuEventQuery),
+    CUDA_OVERRIDE_ENUM(cuEventSynchronize),
     CUDA_OVERRIDE_ENUM(cuStreamGetId),
     CUDA_OVERRIDE_ENUM(cuStreamGetCtx),
     CUDA_OVERRIDE_ENUM(cuStreamGetCtx_v2),

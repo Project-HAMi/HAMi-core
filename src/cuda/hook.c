@@ -98,6 +98,7 @@ cuda_entry_t cuda_library_entry[] = {
     {.name = "cuCtxGetId"},
     {.name = "cuEventRecord"},
     {.name = "cuEventQuery"},
+    {.name = "cuEventSynchronize"},
     {.name = "cuStreamGetId"},
     {.name = "cuStreamGetCtx"},
     {.name = "cuStreamGetCtx_v2"},

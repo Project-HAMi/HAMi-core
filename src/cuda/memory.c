@@ -1649,6 +1649,9 @@ CUresult cuMemPoolTrimTo(CUmemoryPool pool, size_t minBytesToKeep) {
     LOG_DEBUG("cuMemPoolTrimTo");
     memory_op_enter();
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolTrimTo, pool, minBytesToKeep);
+    if (res == CUDA_SUCCESS) {
+        async_pool_limit_trimmed(pool);
+    }
     memory_op_leave();
     return res;
 }

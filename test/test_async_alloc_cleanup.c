@@ -58,6 +58,7 @@ static CUresult g_alloc_result = CUDA_SUCCESS;
 static CUresult g_free_result = CUDA_SUCCESS;
 static CUresult g_get_pool_result = CUDA_SUCCESS;
 static CUresult g_pool_attr_result = CUDA_SUCCESS;
+static cuuint64_t g_pool_reserved = 50 * MIB;
 static int g_pool_create_calls;
 static CUresult g_pool_create_result = CUDA_SUCCESS;
 static size_t g_gpu1_usage_at_alloc;
@@ -408,13 +409,26 @@ static CUresult stub_cuMemPoolGetAttribute(CUmemoryPool pool,
         return CUDA_SUCCESS;
     }
 #endif
-    cuuint64_t high = 50 * MIB;
+    /* A pool keeps freed memory until a trim or synchronization releases it. */
+    cuuint64_t high = attr == CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT ? g_pool_reserved : 50 * MIB;
     memcpy(value, &high, sizeof(high));
     return CUDA_SUCCESS;
 }
 
+static CUresult stub_cuMemPoolTrimTo(CUmemoryPool pool, size_t keep) {
+    (void)pool;
+    (void)keep;
+    return CUDA_SUCCESS;
+}
+
+/* The pool releases its idle memory, as at a synchronization. */
+static void trim_pool(CUmemoryPool pool) {
+    g_pool_reserved = 0;
+    cuMemPoolTrimTo(pool, 0);
+    g_pool_reserved = 50 * MIB;
+}
+
 static void reset_state(allocated_list *list) {
-    memset(g_usage, 0, sizeof(g_usage));
     memset(g_limit, 0, sizeof(g_limit));
     g_ctx_device = 0;
     g_ctx_result = CUDA_SUCCESS;
@@ -436,6 +450,12 @@ static void reset_state(allocated_list *list) {
             allocated_list_entry *e = list->head;
             LIST_REMOVE(list, e);
         }
+    }
+    CUmemoryPool pools[] = {g_pool1, g_default_pool0, g_default_pool1, g_created_pool0,
+                            g_managed_def_pool0, g_managed_cur_pool0};
+    for (size_t i = 0; i < sizeof(pools) / sizeof(pools[0]); i++) trim_pool(pools[i]);
+    memset(g_usage, 0, sizeof(g_usage));
+    if (list != NULL) {
         free(list->buckets);
         LIST_INIT(list);
     }
@@ -453,8 +473,10 @@ static void test_partial_pool_refund(allocated_list *list) {
     check_u64("partial reuse reserved", g_gpu1_usage_at_alloc, 60 * MIB);
     check_u64("partial reuse charged", g_usage[1], 50 * MIB);
     check_eq("partial reuse free second", cuMemFreeAsync(ptr, g_stream1), CUDA_SUCCESS);
+    trim_pool(g_default_pool1);
     check_u64("partial reuse remaining", g_usage[1], 40 * MIB);
     check_eq("partial reuse free first", cuMemFreeAsync(first, g_stream1), CUDA_SUCCESS);
+    trim_pool(g_default_pool1);
     check_u64("partial reuse released", g_usage[1], 0);
 }
 
@@ -487,6 +509,7 @@ static void test_pool_async_stream_device_and_no_context(allocated_list *list) {
         res = cuMemFreeAsync(ptr, g_stream1);
         check_eq("pool async cross-dev free status", res, CUDA_SUCCESS);
         check_eq("retried free driver calls", g_free_calls, 2);
+        trim_pool(g_default_pool1);
         check_u64("retried free pool limit", list->limit, 0);
         check_u64("retried free list length", list->length, 0);
         check_u64("pool async cross-dev gpu1 usage after free", g_usage[1], 0);
@@ -757,6 +780,7 @@ static void test_pool_owner_beats_stream_device(allocated_list *list) {
 
     res = cuMemFreeAsync(ptr, g_stream1);
     check_eq("explicit pool0 free status", res, CUDA_SUCCESS);
+    trim_pool(created);
     check_u64("explicit pool0 gpu0 usage after free", g_usage[0], 0);
 
     res = cuMemPoolDestroy(created);
@@ -799,6 +823,7 @@ static void test_pool_owner_beats_stream_device(allocated_list *list) {
     if (res == CUDA_SUCCESS) {
         res = cuMemFreeAsync(ptr, g_stream1);
         check_eq("default pool0 free status", res, CUDA_SUCCESS);
+        trim_pool(g_default_pool0);
         check_u64("default pool0 gpu0 usage after free", g_usage[0], 0);
     }
 
@@ -817,6 +842,7 @@ static void test_pool_owner_beats_stream_device(allocated_list *list) {
     if (res == CUDA_SUCCESS) {
         check_eq("default managed pool0 free", cuMemFreeAsync(ptr, g_stream1),
                  CUDA_SUCCESS);
+        trim_pool(g_managed_def_pool0);
         check_u64("default managed pool0 gpu0 after free", g_usage[0], 0);
     }
 
@@ -835,6 +861,7 @@ static void test_pool_owner_beats_stream_device(allocated_list *list) {
     if (res == CUDA_SUCCESS) {
         check_eq("current managed pool0 free", cuMemFreeAsync(ptr, g_stream1),
                  CUDA_SUCCESS);
+        trim_pool(g_managed_cur_pool0);
         check_u64("current managed pool0 gpu0 after free", g_usage[0], 0);
     }
 
@@ -955,6 +982,7 @@ static void test_mixed_frees(allocated_list *list) {
     check_u64("device charge retained", g_usage[1], 4 * MIB);
     g_free_result = CUDA_SUCCESS;
     check_eq("sync retry", cuMemFree_v2(ptr), CUDA_SUCCESS);
+    trim_pool(g_default_pool1);
     check_u64("async refund", g_usage[1], 0);
     check_u64("pool refund", list->limit, 0);
     check_u64("async entries", list->length, 0);
@@ -972,9 +1000,11 @@ static void test_mixed_frees(allocated_list *list) {
     check_u64("partial failure retained on owner", g_usage[1], 50 * MIB);
     g_free_result = CUDA_SUCCESS;
     check_eq("partial sync retry", cuMemFree_v2(ptr), CUDA_SUCCESS);
+    trim_pool(g_default_pool1);
     check_u64("live owner charge", g_usage[1], 40 * MIB);
     check_u64("live pool charge", list->limit, 40 * MIB);
     check_eq("partial first free", cuMemFree_v2(first), CUDA_SUCCESS);
+    trim_pool(g_default_pool1);
     check_u64("pool fully refunded", list->limit, 0);
     check_u64("owner fully refunded", g_usage[1], 0);
 
@@ -988,6 +1018,7 @@ static void test_mixed_frees(allocated_list *list) {
     check_u64("replacement device charge", g_usage[1], 50 * MIB);
     check_u64("replacement pool charge", list->limit, 50 * MIB);
     check_eq("free replacement", cuMemFreeAsync(replacement, g_stream1), CUDA_SUCCESS);
+    trim_pool(g_default_pool1);
     check_u64("replacement refunded", g_usage[1], 0);
     reset_state(&sync_list);
     device_overallocated = NULL;
@@ -1116,6 +1147,7 @@ int main(void) {
         stub_cuDeviceGetMemPool;
     cuda_library_entry[OVERRIDE_cuMemPoolGetAttribute].fn_ptr =
         stub_cuMemPoolGetAttribute;
+    cuda_library_entry[OVERRIDE_cuMemPoolTrimTo].fn_ptr = stub_cuMemPoolTrimTo;
 
     test_pool_owner_beats_stream_device(&async_list);
     test_partial_pool_refund(&async_list);

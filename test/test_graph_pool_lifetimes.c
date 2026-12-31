@@ -715,6 +715,43 @@ static void test_futile_trim(void) {
     destroy(graph, exec); clean();
 }
 
+/* A stream-ordered pool on device 0 that keeps what is freed into it. */
+static cuuint64_t pool_bytes;
+static int pool_trims;
+static CUresult pool_get(CUmemoryPool *pool, CUdevice dev) {
+    REQUIRE(dev == 0); *pool = (CUmemoryPool)0x55; return CUDA_SUCCESS;
+}
+static CUresult pool_attribute(CUmemoryPool pool, CUmemPool_attribute attr, void *value) {
+    REQUIRE(pool == (CUmemoryPool)0x55);
+    *(cuuint64_t *)value = attr == CU_MEMPOOL_ATTR_RELEASE_THRESHOLD ? UINT64_MAX : pool_bytes;
+    return CUDA_SUCCESS;
+}
+static CUresult pool_trim(CUmemoryPool pool, size_t keep) {
+    REQUIRE(pool == (CUmemoryPool)0x55 && keep == 0); pool_trims++; pool_bytes = 0; return CUDA_SUCCESS;
+}
+static CUresult pool_alloc_async(CUdeviceptr *ptr, size_t bytes, CUstream stream) {
+    REQUIRE(stream == (CUstream)10); *ptr = 0x7000 * MIB; pool_bytes = bytes; return CUDA_SUCCESS;
+}
+
+/** Trim graph backing and freed stream-ordered pool memory together when neither alone makes room. */
+static void test_graph_and_pool_trim(void) {
+    CUgraph graph = make_graph();
+    REQUIRE(add(graph, 300, 1, NULL) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(graph);
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    reserved = 300 * MIB; gpu_done = 1;
+    destroy(graph, exec);
+    REQUIRE(used == 556 * MIB);
+    CUdeviceptr ptr;
+    REQUIRE(cuMemAllocAsync(&ptr, 200 * MIB, (CUstream)10) == CUDA_SUCCESS);
+    REQUIRE(cuMemFreeAsync(ptr, (CUstream)10) == CUDA_SUCCESS);
+    REQUIRE(used == 756 * MIB);
+    int before = trim_calls;
+    REQUIRE(reserve_device_memory(0, 600 * MIB) == CUDA_SUCCESS);
+    REQUIRE(trim_calls == before + 1 && pool_trims == 1 && used == 856 * MIB);
+    release_device_memory(0, 600 * MIB); clean();
+}
+
 /** Exercise pooled quota and pointer lifetimes through production CUDA wrappers. */
 int main(void) {
     setup_graph_queries();
@@ -730,6 +767,10 @@ int main(void) {
     DRIVER(cuDeviceGetGraphMemAttribute, driver_reserved);
     DRIVER(cuThreadExchangeStreamCaptureMode, driver_exchange_mode);
     DRIVER(cuDeviceGraphMemTrim, driver_trim);
+    DRIVER(cuDeviceGetMemPool, pool_get);
+    DRIVER(cuMemPoolGetAttribute, pool_attribute);
+    DRIVER(cuMemPoolTrimTo, pool_trim);
+    DRIVER(cuMemAllocAsync, pool_alloc_async);
     DRIVER(cuStreamGetCaptureInfo_v3, driver_capture);
     DRIVER(cuStreamBeginCapture_v2, driver_begin_capture);
     DRIVER(cuStreamEndCapture, driver_end_capture);
@@ -753,6 +794,7 @@ int main(void) {
 #endif
     test_persistent_and_pending(); test_trim_pressure(); test_futile_trim();
     test_trim_during_global_capture();
+    test_graph_and_pool_trim();
     for (int mode = 0; mode < 3; mode++) test_output_admission(mode);
     for (int mode = 0; mode < 2; mode++) test_upload_only_output(mode);
     test_upload_then_launch_output();
