@@ -197,9 +197,11 @@ static pthread_mutex_t mod_graph_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mod_graph_cond = PTHREAD_COND_INITIALIZER;
 static int mod_graph_inflight = 0;
 static int mod_graph_quiesced = 0;
-/* Loads in progress whose samples leave pool memory out. Only gated calls
- * that can place memory no pool reports wait for them. */
+/* Loads whose samples leave pool memory out: only calls that can place
+ * memory in no pool wait for them (module_graph_enter_whole_load). */
 static int mod_graph_loads_open = 0;
+/* A device used more pools than are read: pool calls wait for open loads. */
+static int mod_graph_pools_unread = 0;
 
 static void reset_memory_ops_after_fork(void) {
     mem_op_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
@@ -211,6 +213,7 @@ static void reset_memory_ops_after_fork(void) {
     mod_graph_inflight = 0;
     mod_graph_quiesced = 0;
     mod_graph_loads_open = 0;
+    mod_graph_pools_unread = 0;
 }
 
 static void register_memory_ops_atfork(void) {
@@ -301,7 +304,9 @@ static void module_graph_enter_gate(int whole_load) {
     pthread_once(&mem_op_atfork_once, register_memory_ops_atfork);
     pthread_mutex_lock(&mod_graph_mutex);
     pthread_cleanup_push(unlock_gate_mutex_cleanup, &mod_graph_mutex);
-    while (mod_graph_quiesced > 0 || (whole_load && mod_graph_loads_open > 0)) {
+    while (mod_graph_quiesced > 0 ||
+           ((whole_load || __atomic_load_n(&mod_graph_pools_unread, __ATOMIC_RELAXED)) &&
+            mod_graph_loads_open > 0)) {
         pthread_cond_wait(&mod_graph_cond, &mod_graph_mutex);
     }
     no_cancel_enter();
@@ -314,8 +319,6 @@ void module_graph_enter(void) {
     module_graph_enter_gate(0);
 }
 
-/* For calls that can place memory no pool reports, such as a graph's first
- * launch or upload: they wait for a module load in progress to finish. */
 void module_graph_enter_whole_load(void) {
     module_graph_enter_gate(1);
 }
@@ -356,23 +359,9 @@ void module_graph_quiesce_leave(void) {
     pthread_mutex_unlock(&mod_graph_mutex);
 }
 
-/* Turns a quiesce into an open load: gated calls run again, except those
- * that wait for the whole load. */
-void module_graph_quiesce_open_load(void) {
+void module_graph_load_open(int open) {
     pthread_mutex_lock(&mod_graph_mutex);
-    mod_graph_loads_open++;
-    mod_graph_quiesced--;
-    if (mod_graph_quiesced == 0) {
-        pthread_cond_broadcast(&mod_graph_cond);
-    }
-    pthread_mutex_unlock(&mod_graph_mutex);
-}
-
-void module_graph_close_load(void) {
-    pthread_mutex_lock(&mod_graph_mutex);
-    if (mod_graph_loads_open > 0) {
-        mod_graph_loads_open--;
-    }
+    mod_graph_loads_open += open ? 1 : -1;
     if (mod_graph_loads_open == 0) {
         pthread_cond_broadcast(&mod_graph_cond);
     }
@@ -2945,21 +2934,15 @@ typedef struct async_pool_limit_entry {
     CUmemoryPool pool;
     size_t charged;
     size_t live_chunks;
-    /* The pool is gone but its live chunks still hold memory, which no
-     * attribute reports any more. */
-    int destroyed;
+    int destroyed;  /* its live chunks hold memory that no pool reports */
     struct async_pool_limit_entry *next;
 } async_pool_limit_entry;
 
+/* Pools each device has allocated from, kept after their last free while
+ * they may still cache backing. Guarded by mutex. */
 #define POOL_SNAPSHOT_MAX 32
-
-/* Pools each device has allocated from, kept after their last free because
- * the backing they cache stays in NVML until a sync releases it. A device
- * with more pools than fit is not read (pool_memory_snapshot). Guarded by
- * mutex. */
 static CUmemoryPool seen_pools[CUDA_DEVICE_MAX_COUNT][POOL_SNAPSHOT_MAX];
 static size_t seen_pool_count[CUDA_DEVICE_MAX_COUNT];
-static int seen_pools_overflow[CUDA_DEVICE_MAX_COUNT];
 
 static void seen_pool_add(CUdevice dev, CUmemoryPool pool) {
     if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
@@ -2971,7 +2954,7 @@ static void seen_pool_add(CUdevice dev, CUmemoryPool pool) {
         }
     }
     if (seen_pool_count[dev] == POOL_SNAPSHOT_MAX) {
-        seen_pools_overflow[dev] = 1;
+        __atomic_store_n(&mod_graph_pools_unread, 1, __ATOMIC_RELAXED);
         return;
     }
     seen_pools[dev][seen_pool_count[dev]++] = pool;
@@ -2994,7 +2977,6 @@ static pthread_once_t async_pool_limits_atfork_once = PTHREAD_ONCE_INIT;
 
 static void reset_async_pool_limits_after_fork(void) {
     memset(seen_pool_count, 0, sizeof(seen_pool_count));
-    memset(seen_pools_overflow, 0, sizeof(seen_pools_overflow));
     while (async_pool_limits != NULL) {
         async_pool_limit_entry *next = async_pool_limits->next;
         free(async_pool_limits);
@@ -3077,65 +3059,51 @@ void async_pool_limit_forget(CUmemoryPool pool) {
     pthread_mutex_unlock(&mutex);
 }
 
-/* Reads the memory the stream-ordered pools and the graph pool of dev hold
- * (backing) and what HAMi-core charges for them (charged). Pool calls in
- * other threads change both by the same amount in NVML terms, so a module
- * sample that leaves both out does not see them. Returns -1 when the pools
- * cannot be read, as while a global capture runs or a destroyed pool still
- * has memory in use. */
+/* What the stream-ordered pools and the graph pool of dev hold (backing) and
+ * what is charged for them (charged). -1 when they cannot be read. */
 int pool_memory_snapshot(CUdevice dev, int64_t *backing, int64_t *charged) {
-    CUmemoryPool pools[POOL_SNAPSHOT_MAX];
-    size_t n = 0;
-    uint64_t owed = 0;
-    int readable = dev >= 0 && dev < CUDA_DEVICE_MAX_COUNT &&
-        CUDA_FIND_ENTRY(cuda_library_entry, cuMemPoolGetAttribute) != NULL &&
-        CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetGraphMemAttribute) != NULL;
-    if (!readable) {
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT ||
+        CUDA_FIND_ENTRY(cuda_library_entry, cuMemPoolGetAttribute) == NULL ||
+        CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetGraphMemAttribute) == NULL) {
         return -1;
     }
+    uint64_t held = 0, owed = 0;
+    cuuint64_t v = 0;
+    CUstreamCaptureMode mode;
     pthread_mutex_lock(&mutex);
-    readable = !seen_pools_overflow[dev];
-    n = seen_pool_count[dev];
-    memcpy(pools, seen_pools[dev], n * sizeof(pools[0]));
-    for (async_pool_limit_entry *e = async_pool_limits; e != NULL; e = e->next) {
-        if (e->dev == dev) {
-            owed += e->charged;
-            readable = readable && !e->destroyed;
-        }
-    }
+    int readable = 1;
     graph_lock();
     for (capture_link *l = capture_links; l != NULL; l = l->next) {
         if (l->mode == CU_STREAM_CAPTURE_MODE_GLOBAL || l->thread == graph_thread_id) {
             readable = 0;
         }
     }
-    owed += graph_charged[dev];
+    owed = graph_charged[dev];
     graph_unlock();
-    pthread_mutex_unlock(&mutex);
-    CUstreamCaptureMode mode;
-    if (!readable || !graph_query_begin(&mode)) {
-        return -1;
-    }
-    uint64_t held = 0;
-    for (size_t i = 0; i < n && readable; i++) {
-        cuuint64_t v = 0;
-        readable = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolGetAttribute, pools[i],
-                                      CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &v) == CUDA_SUCCESS;
+    if (readable && graph_query_begin(&mode)) {
+        for (async_pool_limit_entry *e = async_pool_limits; e != NULL; e = e->next) {
+            readable = readable && (e->dev != dev || !e->destroyed);
+            for (size_t i = 0; e->dev == dev && i < seen_pool_count[dev]; i++) {
+                owed += seen_pools[dev][i] == e->pool ? e->charged : 0;
+            }
+        }
+        for (size_t i = 0; i < seen_pool_count[dev] && readable; i++) {
+            readable = CUDA_OVERRIDE_CALL(cuda_library_entry, cuMemPoolGetAttribute, seen_pools[dev][i],
+                                          CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &v) == CUDA_SUCCESS;
+            held += v;
+        }
+        readable = readable &&
+            CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetGraphMemAttribute, dev,
+                               CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT, &v) == CUDA_SUCCESS;
         held += v;
+        graph_query_end(mode);
+    } else {
+        readable = 0;
     }
-    cuuint64_t graph_held = 0;
-    if (readable) {
-        readable = CUDA_OVERRIDE_CALL(cuda_library_entry, cuDeviceGetGraphMemAttribute, dev,
-                                      CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT,
-                                      &graph_held) == CUDA_SUCCESS;
-    }
-    graph_query_end(mode);
-    if (!readable) {
-        return -1;
-    }
-    *backing = (int64_t)(held + graph_held);
+    pthread_mutex_unlock(&mutex);
+    *backing = (int64_t)held;
     *charged = (int64_t)owed;
-    return 0;
+    return readable ? 0 : -1;
 }
 
 /* Track an allocated async chunk and account it against its (device, pool)'s
@@ -3599,8 +3567,7 @@ CUresult destroy_mem_pool_raw(CUmemoryPool pool) {
         return CUDA_ERROR_NOT_SUPPORTED;
     }
     CUresult res;
-    /* Memory the pool still holds stays in NVML after this, in no pool, so
-     * a module load in progress finishes first. */
+    /* Memory still in use stays on the device in no pool. */
     module_graph_enter_whole_load();
     no_cancel_enter();
     pthread_mutex_lock(&mutex);

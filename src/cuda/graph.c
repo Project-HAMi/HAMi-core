@@ -791,8 +791,7 @@ static CUresult submit_graph(cuda_sym_t submit, CUgraphExec exec, CUstream strea
             if (threads > 0) rate_limiter(threads, 1, accounting_stream);
         }
     }
-    /* A launch can place memory no pool reports, such as the graph's
-     * upload, so it waits for a module load in progress. */
+    /* An upload places memory in no pool. */
     module_graph_enter_whole_load();
     CUresult res = graph_exec_begin(exec, accounting_stream, upload, &state);
     if (res != CUDA_SUCCESS) {
@@ -814,8 +813,7 @@ CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
     return submit_graph((cuda_sym_t)CUDA_FIND_ENTRY(cuda_library_entry, cuGraphLaunch), hGraphExec, hStream, 0, 0);
 }
 
-/* The pools cannot be read while a global capture runs, so one starts only
- * after a module load in progress. */
+/* Pools cannot be read during a global capture. */
 static void capture_begin_enter(CUstreamCaptureMode mode) {
     if (mode == CU_STREAM_CAPTURE_MODE_GLOBAL) {
         module_graph_enter_whole_load();
@@ -935,7 +933,7 @@ CUresult cuGraphExecDestroy(CUgraphExec hGraphExec) {
 
 /** Prepare allocation accounting for the graph an executable graph is updated from. */
 static CUresult exec_update_begin(CUgraph graph, graph_exec_state **state) {
-    module_graph_enter();
+    module_graph_enter_whole_load();
     CUresult res = graph_exec_prepare(graph, state);
     if (res != CUDA_SUCCESS) module_graph_leave();
     return res;

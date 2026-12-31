@@ -20,11 +20,8 @@ typedef struct {
     int sampled;
     int locked;
     int graph_quiesced;
-    /* Other gated calls may run during the native call: the samples then
-     * leave pool memory out (sample_outside_pools). */
-    int load_open;
-    /* What the pools held less what was charged for them at the first sample:
-     * before plus this is the sample with pools in. */
+    int load_open;  /* pool calls in other threads may run during the load */
+    /* before + pools_offset is the baseline with pool memory in. */
     int64_t pools_offset;
     /* Set for a kernel's first use: begin_module_load checks it again under
      * the lock and skips sampling if another thread already used it here. */
@@ -49,7 +46,7 @@ static void module_load_scope_cleanup(void *arg) {
         scope->graph_quiesced = 0;
     }
     if (scope->load_open) {
-        module_graph_close_load();
+        module_graph_load_open(0);
         scope->load_open = 0;
     }
     if (scope->locked) {
@@ -101,14 +98,8 @@ static int sample_unaccounted_self_bytes(CUdevice dev, int64_t *out,
 
 #define SAMPLE_NO_POOLS (-2)
 
-/* An unaccounted sample without the memory the pools hold and without what
- * HAMi-core charges for it. A stream-ordered alloc or free, or a pool release
- * at a sync, in another thread changes both by the same amount, so it does not
- * reach the sample, and those calls need not wait for a load. A graph launch
- * and a pool destroy still wait: they can leave memory in no pool. The pools
- * are read on both sides of the sample and the sample is taken again if they
- * moved in between. offset gets what the pools held less what was charged for
- * them. */
+/* A sample without pool memory, so pool calls in other threads during a load
+ * do not change it. Taken again if the pools moved while it was read. */
 static int sample_outside_pools(CUdevice dev, int64_t *out, int64_t *offset,
                                 uint64_t *teardown_gen) {
     for (int i = 0; i < 3; i++) {
@@ -116,6 +107,7 @@ static int sample_outside_pools(CUdevice dev, int64_t *out, int64_t *offset,
         if (pool_memory_snapshot(dev, &held, &owed) != 0) {
             return SAMPLE_NO_POOLS;
         }
+        *offset = held - owed;
         if (sample_unaccounted_self_bytes(dev, &raw, teardown_gen) != 0) {
             return -1;
         }
@@ -124,7 +116,6 @@ static int sample_outside_pools(CUdevice dev, int64_t *out, int64_t *offset,
         }
         if (held == held_after && owed == owed_after) {
             *out = raw - held + owed;
-            *offset = held - owed;
             return 0;
         }
     }
@@ -176,17 +167,15 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int open
             return;
         }
         scope->ctx_id = graph_context_id(scope->ctx);
-        int pools = open_load ? sample_outside_pools(scope->dev, &scope->before,
-                                                     &scope->pools_offset,
-                                                     &scope->teardown_snapshot)
-                              : SAMPLE_NO_POOLS;
-        if (pools == SAMPLE_NO_POOLS) {
-            scope->sampled = sample_with_retry(scope->dev, attempts, &scope->before,
-                                               &scope->teardown_snapshot) == 0;
-        } else {
-            scope->sampled = pools == 0;
-            scope->load_open = scope->sampled;
+        int rc = open_load ? sample_outside_pools(scope->dev, &scope->before, &scope->pools_offset,
+                                                  &scope->teardown_snapshot)
+                           : SAMPLE_NO_POOLS;
+        open_load = rc == 0;
+        if (rc == SAMPLE_NO_POOLS) {
+            scope->pools_offset = 0;
+            rc = sample_with_retry(scope->dev, attempts, &scope->before, &scope->teardown_snapshot);
         }
+        scope->sampled = rc == 0;
         if (scope->sampled) {
             /* An earlier placement on this device whose own sample failed is
              * charged first, and its bytes leave this baseline. */
@@ -194,7 +183,6 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int open
             if (scope->kernel != NULL &&
                 !module_kernel_unused(scope->kernel, scope->ctx, &scope->library)) {
                 scope->kernel_used = 1;
-                scope->load_open = 0;
                 return;
             }
         }
@@ -206,8 +194,10 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int open
             pre_load_failed[scope->dev] = !scope->sampled;
         }
     }
-    if (scope->load_open) {
-        module_graph_quiesce_open_load();
+    if (open_load && scope->sampled) {
+        module_graph_load_open(1);
+        scope->load_open = 1;
+        module_graph_quiesce_leave();
         scope->graph_quiesced = 0;
     }
 }
@@ -301,27 +291,25 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
     size_t heap = heap_backed_by_use(scope);
     int64_t after = 0;
     size_t size = 0;
-    int measured;
+    int rc = SAMPLE_NO_POOLS;
     if (scope->load_open) {
+        int64_t offset;
         module_graph_quiesce_enter();
         scope->graph_quiesced = 1;
-        int64_t offset = 0;
-        int pools = sample_outside_pools(scope->dev, &after, &offset, NULL);
-        if (pools == SAMPLE_NO_POOLS) {
-            /* The pools cannot be read any more, as when the device went past
-             * POOL_SNAPSHOT_MAX pools during the load: pool changes since the
-             * baseline may be in this delta. */
-            measured = sample_unaccounted_self_bytes(scope->dev, &after, NULL) == 0;
-            scope->before += scope->pools_offset;
-            scope->pools_offset = 0;
-        } else {
-            measured = pools == 0;
-        }
-        module_graph_close_load();
+        rc = sample_outside_pools(scope->dev, &after, &offset, NULL);
+        module_graph_load_open(0);
         scope->load_open = 0;
-    } else {
-        measured = sample_unaccounted_self_bytes(scope->dev, &after, NULL) == 0;
+        if (rc == -1) {
+            /* Charged later from the pools as they are now. */
+            scope->pools_offset = offset;
+        }
     }
+    if (rc == SAMPLE_NO_POOLS) {
+        rc = sample_unaccounted_self_bytes(scope->dev, &after, NULL);
+        scope->before += scope->pools_offset;
+        scope->pools_offset = 0;
+    }
+    int measured = rc == 0;
     if (measured) {
         if (after > scope->before) {
             size = (size_t)(after - scope->before);
@@ -759,7 +747,6 @@ typedef struct {
     module_load_scope_t lock;  /* only its lock and quiesce state are used */
     module_live_ctx_t ctx[CUDA_DEVICE_MAX_COUNT];
     int64_t before[CUDA_DEVICE_MAX_COUNT];
-    int64_t pools_offset[CUDA_DEVICE_MAX_COUNT];
     int sampled[CUDA_DEVICE_MAX_COUNT];
     size_t n;
 } eager_load_t;
@@ -768,26 +755,12 @@ static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
     allocator_no_cancel_enter();
     size_t size[CUDA_DEVICE_MAX_COUNT] = {0};
     int measured[CUDA_DEVICE_MAX_COUNT] = {0};
-    if (e->lock.load_open) {
-        module_graph_quiesce_enter();
-        e->lock.graph_quiesced = 1;
-    }
     for (size_t i = 0; i < e->n; i++) {
         int64_t after = 0;
-        int64_t offset = 0;
         if (!e->sampled[i]) {
             continue;
         }
-        int sampled = SAMPLE_NO_POOLS;
-        if (e->lock.load_open) {
-            sampled = sample_outside_pools(e->ctx[i].dev, &after, &offset, NULL);
-        }
-        if (sampled == SAMPLE_NO_POOLS) {
-            sampled = sample_unaccounted_self_bytes(e->ctx[i].dev, &after, NULL);
-            e->before[i] += e->pools_offset[i];
-            e->pools_offset[i] = 0;
-        }
-        if (sampled != 0) {
+        if (sample_unaccounted_self_bytes(e->ctx[i].dev, &after, NULL) != 0) {
             LOG_WARN("failed to sample post-load GPU memory on dev=%d", e->ctx[i].dev);
             continue;
         }
@@ -795,10 +768,6 @@ static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
         if (after > e->before[i]) {
             size[i] = (size_t)(after - e->before[i]);
         }
-    }
-    if (e->lock.load_open) {
-        module_graph_close_load();
-        e->lock.load_open = 0;
     }
     if (e->lock.graph_quiesced) {
         module_graph_quiesce_leave();
@@ -837,7 +806,7 @@ static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
             if (e->sampled[j] && !measured[j]) {
                 /* The next sample on that device charges it. */
                 module_pending_set(e->ctx[j].dev, (CUmodule)lib, NULL, e->ctx[j].ctx,
-                                   e->ctx[j].id, 1, e->before[j] + e->pools_offset[j], NULL);
+                                   e->ctx[j].id, 1, e->before[j], NULL);
             }
         }
     }
@@ -870,33 +839,14 @@ static CUresult load_library_eager(CUlibrary *library, CUresult (*call)(void *),
     e.lock.locked = 1;
     module_graph_quiesce_enter();
     e.lock.graph_quiesced = 1;
-    int pools_read = 1;
     for (size_t i = 0; i < e.n; i++) {
-        int sampled = pools_read ? sample_outside_pools(e.ctx[i].dev, &e.before[i],
-                                                        &e.pools_offset[i], NULL)
-                                 : SAMPLE_NO_POOLS;
-        if (sampled == SAMPLE_NO_POOLS) {
-            /* One device without pool readings keeps every device's load
-             * whole under the gate, measured with pools in. */
-            pools_read = 0;
-            sampled = sample_unaccounted_self_bytes(e.ctx[i].dev, &e.before[i], NULL);
-        }
-        e.sampled[i] = sampled == 0;
+        e.sampled[i] = sample_unaccounted_self_bytes(e.ctx[i].dev, &e.before[i], NULL) == 0;
         if (e.sampled[i]) {
-            e.before[i] -= (int64_t)module_pending_resolve(e.ctx[i].dev, e.before[i] + e.pools_offset[i]);
+            e.before[i] -= (int64_t)module_pending_resolve(e.ctx[i].dev, e.before[i]);
         } else {
             LOG_WARN("failed to sample pre-load GPU memory on dev=%d, skipping its library accounting",
                      e.ctx[i].dev);
         }
-    }
-    for (size_t i = 0; !pools_read && i < e.n; i++) {
-        e.before[i] += e.pools_offset[i];
-        e.pools_offset[i] = 0;
-    }
-    if (pools_read) {
-        module_graph_quiesce_open_load();
-        e.lock.graph_quiesced = 0;
-        e.lock.load_open = 1;
     }
     res = call(arg);
     if (res == CUDA_SUCCESS && library != NULL && *library != NULL) {
