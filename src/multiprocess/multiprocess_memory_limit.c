@@ -553,6 +553,18 @@ static int scan_uuid_slots(const uint8_t raw_uuid[16], unsigned int n,
     return result;
 }
 
+/* The NVML index the shared table gives a GPU UUID, without asking NVML.
+ * For a process whose own NVML lookup failed: the table is the one the
+ * other processes sharing the region matched against, so they all charge
+ * the GPU to the same slot. -1 when the table does not list it. */
+int shared_table_index_for_uuid(const uint8_t raw_uuid[16]) {
+    if (region_info.shared_region == NULL) return -1;
+    unsigned int n = (unsigned int)region_info.shared_region->device_num;
+    if (n > CUDA_DEVICE_MAX_COUNT) n = CUDA_DEVICE_MAX_COUNT;
+    int incomplete;
+    return scan_uuid_slots(raw_uuid, n, &incomplete);
+}
+
 /* Re-collects the table when a GPU's query left a slot empty, at most once per
  * UUID_RECOLLECT_INTERVAL_MS, so a GPU that recovers is picked up later while
  * one that fails for good does not force an NVML scan on every lookup. Only
@@ -2296,6 +2308,9 @@ int nvml_index_for_cuda_device(int cudadev) {
             index < CUDA_DEVICE_MAX_COUNT) {
             return (int)index;
         }
+        /* Falling back to identity here while another process matched the
+         * UUID would charge one GPU to two slots. */
+        return shared_table_index_for_uuid(b);
     }
     return -1;
 }

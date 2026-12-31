@@ -803,6 +803,15 @@ add_test(NAME nvml_map_uuid_nvml_retry
     COMMAND test_nvml_map_restore_retry uuid_nvml_retry)
 add_test(NAME nvml_map_mig_visible_devices
     COMMAND test_nvml_map_restore_retry mig_visible_devices)
+add_test(NAME nvml_map_nvml_down_shared_table
+    COMMAND test_nvml_map_restore_retry nvml_down_shared_table)
+# Unset CUDA_VISIBLE_DEVICES: CUDA lists the GPUs fastest first, NVML by PCI.
+add_test(NAME nvml_map_unset_visible_devices
+    COMMAND test_nvml_map_restore_retry unset_visible_devices)
+add_test(NAME nvml_map_unset_visible_devices_nvml_down
+    COMMAND test_nvml_map_restore_retry unset_visible_devices_nvml_down)
+add_test(NAME nvml_map_unset_shared_gpu_lookup_fails
+    COMMAND test_nvml_map_restore_retry unset_shared_gpu_lookup_fails)
 add_test(NAME nvml_uuid_table_replaced_gpu1
     COMMAND test_nvml_map_restore_retry replaced_gpu1)
 add_test(NAME nvml_uuid_table_stale_count
@@ -818,9 +827,11 @@ set_tests_properties(nvml_map_restore_retry nvml_map_restore_populated
     nvml_uuid_table_legacy_slots_gpu1_fails nvml_map_uuid_selectors
     nvml_map_uuid_shared_gpu nvml_map_uuid_lookup_fails nvml_map_uuid_nvml_down
     nvml_map_uuid_nvml_retry
-    nvml_map_mig_visible_devices
+    nvml_map_mig_visible_devices nvml_map_unset_visible_devices
+    nvml_map_unset_visible_devices_nvml_down nvml_map_unset_shared_gpu_lookup_fails
     nvml_uuid_table_replaced_gpu1 nvml_uuid_table_stale_count
     nvml_uuid_table_miss_while_init_fails nvml_uuid_table_verified_slot_overwritten
+    nvml_map_nvml_down_shared_table
     PROPERTIES TIMEOUT 10
     ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:nvml_retry_fixture>")
 

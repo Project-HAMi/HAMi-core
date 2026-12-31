@@ -22,6 +22,7 @@
 static int init_calls;
 static int uuid1_calls;
 static int count_calls;
+static int init_ok;   /* an nvmlInit_v2 has succeeded */
 
 /* Called inside nvmlInit_v2, after the hook's nvml_preInit has run. */
 static void (*init_hook)(void);
@@ -39,11 +40,15 @@ nvmlReturn_t nvmlInit_v2(void) {
     int first = init_calls++ == 0;
     if (init_hook != NULL) init_hook();
     const char *fails = getenv("NVML_FIXTURE_INIT_FAILS_FIRST");
-    if (fails != NULL) {
-        return init_calls <= atoi(fails) ? NVML_ERROR_DRIVER_NOT_LOADED : NVML_SUCCESS;
-    }
-    if (getenv("NVML_FIXTURE_INIT_OK") != NULL) return NVML_SUCCESS;
-    return first ? NVML_ERROR_DRIVER_NOT_LOADED : NVML_SUCCESS;
+    nvmlReturn_t ret;
+    if (fails != NULL)
+        ret = init_calls <= atoi(fails) ? NVML_ERROR_DRIVER_NOT_LOADED : NVML_SUCCESS;
+    else if (getenv("NVML_FIXTURE_INIT_OK") != NULL)
+        ret = NVML_SUCCESS;
+    else
+        ret = first ? NVML_ERROR_DRIVER_NOT_LOADED : NVML_SUCCESS;
+    if (ret == NVML_SUCCESS) init_ok = 1;
+    return ret;
 }
 
 nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count) {
@@ -85,6 +90,7 @@ nvmlReturn_t nvmlDeviceGetUUID(nvmlDevice_t device, char *uuid, unsigned int len
 nvmlReturn_t nvmlDeviceGetHandleByUUID(const char *uuid, nvmlDevice_t *device) {
     char want[NVML_DEVICE_UUID_V2_BUFFER_SIZE];
 
+    if (!init_ok) return NVML_ERROR_UNINITIALIZED;   /* as real NVML */
     if (getenv("NVML_FIXTURE_BY_UUID_FAILS") != NULL) return NVML_ERROR_UNKNOWN;
     for (unsigned int i = 0; i < 2; i++) {
         snprintf(want, sizeof(want), "GPU-0000000%u-0000-0000-0000-000000000000", i);
