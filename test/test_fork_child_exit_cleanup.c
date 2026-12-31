@@ -239,6 +239,47 @@ cleanup:
     return result;
 }
 
+/*
+ * A holder killed between sem_timedwait() and recording its pid leaves the
+ * semaphore taken with owner_pid 0.  The next locker must take it over
+ * instead of waiting out every retry and exiting.
+ */
+static int test_ownerless_lock_is_recovered(void) {
+    int sem_value = -1;
+    int status;
+    pid_t probe;
+
+    if (sem_wait(&region->sem) != 0) {
+        fprintf(stderr, "sem_wait failed: %s\n", strerror(errno));
+        return -1;
+    }
+    probe = fork();
+    if (probe < 0) {
+        fprintf(stderr, "fork(probe) failed: %s\n", strerror(errno));
+        sem_post(&region->sem);
+        return -1;
+    }
+    if (probe == 0) {
+        lock_shrreg();
+        unlock_shrreg();
+        _exit(0);
+    }
+    if (wait_child_bounded(probe, TEST_TIMEOUT_MS, &status) != 0 ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "ownerless lock was not recovered\n");
+        kill_and_reap(probe);
+        sem_post(&region->sem);
+        return -1;
+    }
+    if (sem_getvalue(&region->sem, &sem_value) != 0 || sem_value != 1 ||
+        atomic_load(&region->owner_pid) != 0) {
+        fprintf(stderr, "after recovery sem=%d owner=%zu, want 1 and 0\n",
+                sem_value, atomic_load(&region->owner_pid));
+        return -1;
+    }
+    return 0;
+}
+
 int main(void) {
     char cache_path[] = "/tmp/hami-fork-child-exit.XXXXXX";
     int cache_fd;
@@ -271,7 +312,8 @@ int main(void) {
         return 1;
     }
 
-    if (test_clone_child_exit_does_not_drop_parent_lock() != 0) {
+    if (test_clone_child_exit_does_not_drop_parent_lock() != 0 ||
+        test_ownerless_lock_is_recovered() != 0) {
         unlink(cache_path);
         munmap(region, SHARED_REGION_SIZE_MAGIC);
         munmap(state, sizeof(*state));

@@ -1501,6 +1501,7 @@ static int try_lock_shrreg(void) {
 void lock_shrreg() {
     shared_region_t* region = region_info.shared_region;
     int trials = 0;
+    int ownerless_timeouts = 0;
     while (1) {
         // CRITICAL: Create fresh timeout for each iteration!
         // If created outside loop, timestamp becomes stale after first timeout
@@ -1521,6 +1522,29 @@ void lock_shrreg() {
             if (trials <= 3 || trials % 5 == 0) {  // Log first 3, then every 5th
                 LOG_WARN("Lock shrreg timeout (trial %d/%d), owner=%ld",
                          trials, SEM_WAIT_RETRY_TIMES, current_owner);
+            }
+
+            // A holder killed between sem_timedwait() and recording its pid,
+            // or between clearing owner_pid and sem_post() (exit() of a
+            // multi-threaded process, SIGKILL), leaves the semaphore taken
+            // with no owner.  Live holders cross those gaps at once, so if it
+            // is still ownerless on the next timeout, take the lock over.
+            int sem_value = -1;
+            if (current_owner == 0 && sem_getvalue(&region->sem, &sem_value) == 0 &&
+                sem_value == 0) {
+                size_t expected = 0;
+                if (++ownerless_timeouts >= 2 &&
+                    atomic_compare_exchange_strong_explicit(&region->owner_pid, &expected,
+                                                            (size_t)getpid(),
+                                                            memory_order_acq_rel,
+                                                            memory_order_acquire)) {
+                    LOG_WARN("Lock shrreg has no owner after %d timeouts, taking it over",
+                             ownerless_timeouts);
+                    shrreg_lock_held = 1;
+                    break;
+                }
+            } else {
+                ownerless_timeouts = 0;
             }
 
             // SIGKILL RECOVERY: Check if owner is dead (the ONLY case where exit cleanup fails)
