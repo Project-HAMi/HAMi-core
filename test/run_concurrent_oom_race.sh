@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # Run the cross-process oom_check race test against libvgpu.so.
 # Default: --expect-fixed (limit must hold under concurrent alloc).
-# Exit 77 = no GPU (CTest SKIP_RETURN_CODE).
+# Exit 77 = no GPU or no private cache (CTest SKIP_RETURN_CODE).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LIB="${LIBVGPU:-$ROOT/build/libvgpu.so}"
 BIN="${TEST_BIN:-$ROOT/build/test/test_concurrent_oom_race}"
-CACHE="${CUDA_DEVICE_MEMORY_SHARED_CACHE:-/tmp/hami_oom_race.cache}"
 LIMIT="${CUDA_DEVICE_MEMORY_LIMIT:-1024m}"
 ALLOC="${HAMI_RACE_ALLOC:-600m}"
 ROUNDS="${HAMI_RACE_ROUNDS:-30}"
@@ -27,10 +26,20 @@ if [[ ! -x "$BIN" ]]; then
   exit 1
 fi
 
-mkdir -p /tmp/vgpulock
-rm -f "$CACHE"
+# HAMi loads /overrideEnv after the environment. Skip if it redirects the
+# cache or we cannot check the file, before starting any CUDA workers.
+if [[ -e /overrideEnv ]]; then
+  if [[ ! -f /overrideEnv ]] || ! awk '/^CUDA_DEVICE_MEMORY_SHARED_CACHE=/ { exit 1 }' /overrideEnv; then
+    echo "SKIP: cannot guarantee a private cache with /overrideEnv" >&2
+    exit 77
+  fi
+fi
 
-export LD_PRELOAD="$LIB"
+mkdir -p /tmp/vgpulock
+work=$(mktemp -d)
+CACHE="$work/usage.cache"
+trap 'rm -f -- "$CACHE"; rmdir -- "$work"' EXIT
+
 export CUDA_DEVICE_MEMORY_SHARED_CACHE="$CACHE"
 export CUDA_DEVICE_MEMORY_LIMIT="$LIMIT"
 export HAMI_RACE_ALLOC="$ALLOC"
@@ -44,7 +53,7 @@ if [[ ${#ARGS[@]} -eq 0 ]]; then
 fi
 
 echo "Running: $BIN ${ARGS[*]}"
-echo "  LD_PRELOAD=$LD_PRELOAD"
+echo "  LD_PRELOAD=$LIB"
 echo "  LIMIT=$LIMIT ALLOC=$ALLOC ROUNDS=$ROUNDS"
 echo "  CACHE=$CACHE"
-exec "$BIN" "${ARGS[@]}"
+LD_PRELOAD="$LIB" "$BIN" "${ARGS[@]}"
