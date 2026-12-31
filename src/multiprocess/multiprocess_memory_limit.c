@@ -1528,20 +1528,29 @@ void lock_shrreg() {
             // or between clearing owner_pid and sem_post() (exit() of a
             // multi-threaded process, SIGKILL), leaves the semaphore taken
             // with no owner.  Live holders cross those gaps at once, so if it
-            // is still ownerless on the next timeout, take the lock over.
+            // is still ownerless on the next timeout, put the lost token back
+            // and take the lock the normal way.  Claiming owner_pid first
+            // keeps a second waiter from posting too, and the value is read
+            // again under the claim: another waiter may have recovered it.
             int sem_value = -1;
             if (current_owner == 0 && sem_getvalue(&region->sem, &sem_value) == 0 &&
                 sem_value == 0) {
                 size_t expected = 0;
+                size_t self = (size_t)getpid();
                 if (++ownerless_timeouts >= 2 &&
-                    atomic_compare_exchange_strong_explicit(&region->owner_pid, &expected,
-                                                            (size_t)getpid(),
+                    atomic_compare_exchange_strong_explicit(&region->owner_pid, &expected, self,
                                                             memory_order_acq_rel,
                                                             memory_order_acquire)) {
-                    LOG_WARN("Lock shrreg has no owner after %d timeouts, taking it over",
-                             ownerless_timeouts);
-                    shrreg_lock_held = 1;
-                    break;
+                    if (sem_getvalue(&region->sem, &sem_value) == 0 && sem_value == 0) {
+                        LOG_WARN("Lock shrreg has no owner after %d timeouts, releasing it",
+                                 ownerless_timeouts);
+                        sem_post(&region->sem);
+                    }
+                    atomic_compare_exchange_strong_explicit(&region->owner_pid, &self, 0,
+                                                            memory_order_release,
+                                                            memory_order_relaxed);
+                    ownerless_timeouts = 0;
+                    continue;
                 }
             } else {
                 ownerless_timeouts = 0;

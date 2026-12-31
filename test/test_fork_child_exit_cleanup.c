@@ -25,6 +25,8 @@
 
 typedef struct {
     _Atomic int probe_entered;
+    _Atomic int in_lock;   /* holders inside the ownerless-recovery test */
+    _Atomic int overlaps;  /* times two of them held it at once */
 } test_state_t;
 
 static test_state_t *state;
@@ -241,34 +243,53 @@ cleanup:
 
 /*
  * A holder killed between sem_timedwait() and recording its pid leaves the
- * semaphore taken with owner_pid 0.  The next locker must take it over
+ * semaphore taken with owner_pid 0.  The next lockers must recover it
  * instead of waiting out every retry and exiting.
- */
+ *
+ * Several waiters find the lock ownerless: it is recovered once, they take it
+ * one at a time, and exactly one token is left. */
 static int test_ownerless_lock_is_recovered(void) {
+    enum { WAITERS = 3 };
+    pid_t probes[WAITERS];
     int sem_value = -1;
     int status;
-    pid_t probe;
+    int failed = 0;
 
     if (sem_wait(&region->sem) != 0) {
         fprintf(stderr, "sem_wait failed: %s\n", strerror(errno));
         return -1;
     }
-    probe = fork();
-    if (probe < 0) {
-        fprintf(stderr, "fork(probe) failed: %s\n", strerror(errno));
+    for (int i = 0; i < WAITERS; i++) {
+        probes[i] = fork();
+        if (probes[i] < 0) {
+            fprintf(stderr, "fork(probe) failed: %s\n", strerror(errno));
+            for (int j = 0; j < i; j++) kill_and_reap(probes[j]);
+            sem_post(&region->sem);
+            return -1;
+        }
+        if (probes[i] == 0) {
+            lock_shrreg();
+            if (atomic_fetch_add(&state->in_lock, 1) != 0) atomic_fetch_add(&state->overlaps, 1);
+            sleep_ms(50);
+            atomic_fetch_sub(&state->in_lock, 1);
+            unlock_shrreg();
+            _exit(0);
+        }
+    }
+    for (int i = 0; i < WAITERS; i++) {
+        if (wait_child_bounded(probes[i], TEST_TIMEOUT_MS, &status) != 0 ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            kill_and_reap(probes[i]);
+            failed = 1;
+        }
+    }
+    if (failed) {
+        fprintf(stderr, "ownerless lock was not recovered\n");
         sem_post(&region->sem);
         return -1;
     }
-    if (probe == 0) {
-        lock_shrreg();
-        unlock_shrreg();
-        _exit(0);
-    }
-    if (wait_child_bounded(probe, TEST_TIMEOUT_MS, &status) != 0 ||
-        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        fprintf(stderr, "ownerless lock was not recovered\n");
-        kill_and_reap(probe);
-        sem_post(&region->sem);
+    if (atomic_load(&state->overlaps) != 0) {
+        fprintf(stderr, "two waiters held the recovered lock at once\n");
         return -1;
     }
     if (sem_getvalue(&region->sem, &sem_value) != 0 || sem_value != 1 ||
