@@ -43,7 +43,7 @@ static void init_with_timer(const char *path) {
 int main(void) {
     char path[] = "/tmp/hami_cache_lock_signal.XXXXXX";
     int fd = mkstemp(path);
-    int status;
+    int status, seen = 0;
     char byte;
     pid_t child;
 
@@ -62,7 +62,8 @@ int main(void) {
     }
     close(alarm_pipe[1]);
     /* Hold the lock over several alarms. read() returns 0 if the child exits. */
-    for (int i = 0; i < ALARMS_BEFORE_UNLOCK && read(alarm_pipe[0], &byte, 1) == 1; i++) {
+    while (seen < ALARMS_BEFORE_UNLOCK && read(alarm_pipe[0], &byte, 1) == 1) {
+        seen++;
     }
     /* Closing the file releases the lock. */
     close(fd);
@@ -74,6 +75,10 @@ int main(void) {
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         fprintf(stderr, "initialization ended the application (status 0x%x)\n",
                 (unsigned)status);
+        return 1;
+    }
+    if (seen < ALARMS_BEFORE_UNLOCK) {
+        fprintf(stderr, "initialization did not wait for the lock\n");
         return 1;
     }
     return 0;
