@@ -268,6 +268,7 @@ static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuStreamCreate);
     DLSYM_HOOK_FUNC(cuStreamDestroy_v2);
     DLSYM_HOOK_FUNC(cuStreamSynchronize);
+    DLSYM_HOOK_FUNC(cuEventSynchronize);
     DLSYM_HOOK_FUNC(cuDeviceGet);
     DLSYM_HOOK_FUNC(cuCtxGetDevice);
     DLSYM_HOOK_FUNC(cuCtxGetDevice_v2);

@@ -142,7 +142,9 @@ uint64_t graph_sync_begin(void) { return 1; }
 void graph_synchronized(CUcontext ctx, CUstream stream, int whole, uint64_t serial) {
     (void)ctx; (void)whole; (void)serial; REQUIRE(stream == seen_stream);
 }
-void async_pool_limit_synced(void) {}
+static int pool_refreshes;
+void async_pool_limit_synced(void) { pool_refreshes++; }
+CUresult graph_stream_destroy(CUstream stream) { return record_stream(stream); }
 
 /** Record copy arguments and the forwarded stream. */
 static CUresult native_copy(CUdeviceptr dst, CUdeviceptr src, size_t size, CUstream stream) {
@@ -339,6 +341,18 @@ int main(void) {
             check_extended_streams(streams[i]);
         }
     }
+    /* An event wait and a stream destroy refund what the pools released,
+     * only when they succeed (#601). */
+    cuda_library_entry[OVERRIDE_cuEventSynchronize].fn_ptr = record_stream;
+    for (int error = 0; error < 2; error++) {
+        native_result = error ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
+        pool_refreshes = calls = 0;
+        REQUIRE(cuEventSynchronize((CUevent)55) == native_result);
+        REQUIRE(cuStreamDestroy_v2((CUstream)77) == native_result);
+        REQUIRE(calls == 2 && pool_refreshes == (error ? 0 : 2));
+        checks++;
+    }
+    native_result = CUDA_SUCCESS;
     cuda_library_entry[OVERRIDE_cuGraphInstantiateWithParams_ptsz].fn_ptr = NULL;
     calls = completions = launches = 0;
     CUgraphExec missing = NULL;
