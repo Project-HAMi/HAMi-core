@@ -748,6 +748,13 @@ int main(void) {
                             prefetch_on13, 3);
     const char *enabled[] = {"cuGraphNodeSetEnabled", NULL, NULL};
     failures += check("graph node toggle", "cuGraphNodeSetEnabled", enabled, 12000, "cuGraphNodeSetEnabled");
+    /* The driver answers cuGraphInstantiate with _v2 from 11000, also on CUDA 12 and 13. */
+    const char *instantiate[] = {"cuGraphInstantiate", "cuGraphInstantiate_v2", NULL};
+    static const Case instantiate_on[] = {
+        {10000, "cuGraphInstantiate"}, {10999, "cuGraphInstantiate"},
+        {11000, "cuGraphInstantiate_v2"}, {12000, "cuGraphInstantiate_v2"},
+        {13000, "cuGraphInstantiate_v2"}};
+    failures += check_cases("cuGraphInstantiate", instantiate, "graph instantiate", instantiate_on, 5);
     failures += check_symbol_status();
     failures += check_proc_address_abi();
     failures += check_graph_stream_flags();

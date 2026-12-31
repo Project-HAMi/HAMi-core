@@ -707,9 +707,9 @@ static CUresult track_exec(CUresult res, graph_exec_state *state, CUgraph graph,
 }
 
 /** Prepare graph-accounting state before native graph instantiation. */
-CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, CUgraphNode *phErrorNode,
-                            char *logBuffer, size_t bufferSize) {
-    LOG_DEBUG("cuGraphInstantiate");
+static CUresult instantiate_graph(cuda_sym_t instantiate, CUgraphExec *phGraphExec, CUgraph hGraph,
+                                  CUgraphNode *phErrorNode, char *logBuffer, size_t bufferSize) {
+    if (instantiate == NULL) return CUDA_ERROR_NOT_SUPPORTED;
     graph_exec_state *state;
     module_graph_enter();
     CUresult res = graph_exec_prepare(hGraph, &state);
@@ -717,11 +717,23 @@ CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, CUgraphNod
         module_graph_leave();
         return res;
     }
-    res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphInstantiate, phGraphExec, hGraph,
-                                      phErrorNode, logBuffer, bufferSize);
+    res = instantiate(phGraphExec, hGraph, phErrorNode, logBuffer, bufferSize);
     res = track_exec(res, state, hGraph, phGraphExec);
     module_graph_leave();
     return res;
+}
+
+CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, CUgraphNode *phErrorNode,
+                            char *logBuffer, size_t bufferSize) {
+    return instantiate_graph((cuda_sym_t)CUDA_FIND_ENTRY(cuda_library_entry, cuGraphInstantiate),
+                             phGraphExec, hGraph, phErrorNode, logBuffer, bufferSize);
+}
+
+/* CUDA 11 headers map cuGraphInstantiate to this export. */
+CUresult cuGraphInstantiate_v2(CUgraphExec *phGraphExec, CUgraph hGraph, CUgraphNode *phErrorNode,
+                               char *logBuffer, size_t bufferSize) {
+    return instantiate_graph((cuda_sym_t)CUDA_FIND_ENTRY(cuda_library_entry, cuGraphInstantiate_v2),
+                             phGraphExec, hGraph, phErrorNode, logBuffer, bufferSize);
 }
 
 /** Prepare graph-accounting state before instantiating a graph with flags. */

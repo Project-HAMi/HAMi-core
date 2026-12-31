@@ -356,6 +356,7 @@ typedef enum {
     CUDA_OVERRIDE_ENUM(cuGraphRemoveDependencies_v2),
     CUDA_OVERRIDE_ENUM(cuGraphDestroyNode),
     CUDA_OVERRIDE_ENUM(cuGraphInstantiate),
+    CUDA_OVERRIDE_ENUM(cuGraphInstantiate_v2),
     CUDA_OVERRIDE_ENUM(cuGraphInstantiateWithFlags),
     CUDA_OVERRIDE_ENUM(cuGraphInstantiateWithParams),
     CUDA_OVERRIDE_ENUM(cuGraphInstantiateWithParams_ptsz),
@@ -408,6 +409,7 @@ CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *paramsArray, int n
 CUresult cuGetProcAddress( const char* symbol, void** pfn, int  cudaVersion, cuuint64_t flags );
 #undef cuGraphInstantiate
 CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, CUgraphNode *phErrorNode, char *logBuffer, size_t bufferSize);
+CUresult cuGraphInstantiate_v2(CUgraphExec *phGraphExec, CUgraph hGraph, CUgraphNode *phErrorNode, char *logBuffer, size_t bufferSize);
 #undef cuGraphExecUpdate
 CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph, CUgraphNode *hErrorNode_out,
                            CUgraphExecUpdateResult *updateResult_out);
