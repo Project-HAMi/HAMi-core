@@ -38,6 +38,7 @@ static int g_window_ticks[CUDA_DEVICE_MAX_COUNT];
 static int64_t g_window_peak_used[CUDA_DEVICE_MAX_COUNT];
 static int64_t g_after_refill[CUDA_DEVICE_MAX_COUNT];
 extern int pidfound;
+extern int env_utilization_switch;
 int cuda_to_nvml_map_array[CUDA_DEVICE_MAX_COUNT];
 
 /* Limit CUDA launches are charged against, 0 until the device has token capacity. */
@@ -107,6 +108,9 @@ void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
   for (;;) {
       int rk = get_recent_kernel();
       if (rk < 0) {
+          /* GPU_CORE_UTILIZATION_POLICY=disable never throttles, not even
+           * with vGPUmonitor's priority pause. */
+          if (env_utilization_switch == 2) return;
           sleep(1);
           continue;
       }

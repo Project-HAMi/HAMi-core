@@ -15,6 +15,7 @@
 #include "multiprocess/multiprocess_utilization_watcher.c"  // NOLINT(build/include)
 
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
+int env_utilization_switch;
 static _Atomic int fake_recent_kernel;
 static CUdevice current_device;
 static CUresult device_result;
@@ -179,6 +180,18 @@ int main(void) {
     pthread_join(tid, NULL);
     check(seen_decayed == 2, "token wait refreshes decayed recent_kernel");
     check(seen_negative == -1, "token wait keeps negative recent_kernel");
+
+    env_utilization_switch = 2;  /* GPU_CORE_UTILIZATION_POLICY=disable */
+    cached_util_switch = 0;
+    fake_recent_kernel = -1;
+    pthread_create(&tid, NULL, release, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    rate_limiter(10, 1, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    pthread_join(tid, NULL);
+    long waited_ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    check(waited_ms < 150, "policy disable: negative recent_kernel does not block");
+    env_utilization_switch = 0;
 
     printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
