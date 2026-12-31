@@ -27,6 +27,9 @@ static CudaFuncMapEntry g_func_map[] = {
     {"cuGraphKernelNodeSetParams", 10000, 11999, "cuGraphKernelNodeSetParams"},
     {"cuGraphKernelNodeSetParams", 12000, 99999, "cuGraphKernelNodeSetParams_v2"},
 
+    {"cuGraphInstantiate", 10000, 10999, "cuGraphInstantiate"},
+    {"cuGraphInstantiate", 11000, 99999, "cuGraphInstantiate_v2"},
+
     {"cuGraphExecUpdate", 10000, 11999, "cuGraphExecUpdate"},
     {"cuGraphExecUpdate", 12000, 99999, "cuGraphExecUpdate_v2"},
 

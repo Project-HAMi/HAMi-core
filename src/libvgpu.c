@@ -495,6 +495,7 @@ static void build_cuda_hook_index(void) {
     DLSYM_HOOK_FUNC(cuGraphRemoveDependencies_v2);
     DLSYM_HOOK_FUNC(cuGraphDestroyNode);
     DLSYM_HOOK_FUNC(cuGraphInstantiate);
+    DLSYM_HOOK_FUNC(cuGraphInstantiate_v2);
     DLSYM_HOOK_FUNC(cuGraphInstantiateWithFlags);
     DLSYM_HOOK_FUNC(cuGraphInstantiateWithParams);
     DLSYM_HOOK_FUNC(cuGraphUpload);

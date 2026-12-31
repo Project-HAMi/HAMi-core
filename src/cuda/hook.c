@@ -323,6 +323,7 @@ cuda_entry_t cuda_library_entry[] = {
     {.name = "cuGraphRemoveDependencies_v2"},
     {.name = "cuGraphDestroyNode"},
     {.name = "cuGraphInstantiate"},
+    {.name = "cuGraphInstantiate_v2"},
     {.name = "cuGraphInstantiateWithFlags"},
     {.name = "cuGraphInstantiateWithParams"},
     {.name = "cuGraphInstantiateWithParams_ptsz"},

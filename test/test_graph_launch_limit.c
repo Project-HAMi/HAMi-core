@@ -89,6 +89,24 @@ static void test_uncharged_launches(void) {
     destroy(graph, exec);
 }
 
+static CUresult driver_instantiate_v2(CUgraphExec *exec, CUgraph graph, CUgraphNode *error,
+                                      char *log, size_t size) {
+    (void)error; (void)log; (void)size;
+    return driver_instantiate(exec, graph, 0);
+}
+
+/** cuGraphInstantiate_v2, the CUDA 11 header spelling, is charged like the other spellings. */
+static void test_instantiate_v2_charged(void) {
+    CUgraph graph = make_graph();
+    add_kernel(graph, 4, 128);
+    CUgraphExec exec;
+    REQUIRE(cuGraphInstantiate_v2(&exec, graph, NULL, NULL, 0) == CUDA_SUCCESS);
+    reset_limits();
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(limited_launches == 1 && limited_threads == 4 * 128);
+    destroy(graph, exec);
+}
+
 /** Destroying executable graphs keeps the remaining ones charged their own cost. */
 static void test_destroy_keeps_other_costs(void) {
     enum { N = 2000 };
@@ -513,6 +531,7 @@ int main(void) {
     setup_graph_queries();
 #define DRIVER(name, fn) cuda_library_entry[CUDA_OVERRIDE_ENUM(name)].fn_ptr = (void *)(fn)
     DRIVER(cuGraphInstantiateWithFlags, driver_instantiate);
+    DRIVER(cuGraphInstantiate_v2, driver_instantiate_v2);
     DRIVER(cuGraphLaunch, driver_submit);
     DRIVER(cuGraphUpload, driver_submit);
     DRIVER(cuGraphDestroy, driver_destroy);
@@ -536,6 +555,7 @@ int main(void) {
     pidfound = 1;
     test_launch_charges_kernel_threads();
     test_uncharged_launches();
+    test_instantiate_v2_charged();
     test_destroy_keeps_other_costs();
 #if CUDA_VERSION >= 12030
     test_conditional_bodies();
