@@ -63,6 +63,7 @@ static _Thread_local int shrreg_lock_held;
  * owner recorded (or the owner cleared but the semaphore not posted). */
 static pthread_mutex_t shrreg_gate = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local int shrreg_gate_held, shrreg_gate_kept, shrreg_gate_cancel;
+static _Atomic int shrreg_exiting;
 /* This process's own charges, so it can register its slot again after a restore. */
 static struct {
     _Atomic uint64_t total, context_size, module_size, data_size;
@@ -1467,8 +1468,9 @@ void exit_handler() {
         }
     }
     // Keep the gate until _exit, so no other thread of ours is cut off halfway
-    // through taking or releasing the lock.  Bounded, so a thread stuck
-    // waiting for another process cannot hang the exit.
+    // through taking or releasing the lock.  Both waits are bounded: if the
+    // gate is not had in time, exit goes on as it did without it.
+    atomic_store(&shrreg_exiting, 1);
     if (!shrreg_gate_held) {
         struct timespec ts;
         get_timespec(SEM_WAIT_TIME, &ts);
@@ -1503,7 +1505,17 @@ static void set_shrreg_lock_owner(shared_region_t *region) {
 
 static int shrreg_gate_enter(int wait) {
     if (shrreg_gate_held) return 0;
-    if (wait ? pthread_mutex_lock(&shrreg_gate) : pthread_mutex_trylock(&shrreg_gate)) return -1;
+    if (!wait) {
+        if (pthread_mutex_trylock(&shrreg_gate) != 0) return -1;
+    } else {
+        // Once exit has the gate, a late caller must not wait forever.
+        struct timespec ts;
+        for (;;) {
+            get_timespec(SEM_WAIT_TIME, &ts);
+            if (pthread_mutex_timedlock(&shrreg_gate, &ts) == 0) break;
+            if (atomic_load(&shrreg_exiting)) return -1;
+        }
+    }
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &shrreg_gate_cancel);
     shrreg_gate_held = 1;
     return 0;
@@ -1838,6 +1850,7 @@ void child_reinit_flag() {
     shrreg_lock_held = 0;
     shrreg_gate = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
     shrreg_gate_held = shrreg_gate_kept = 0;
+    atomic_store(&shrreg_exiting, 0);
     atomic_flag_clear_explicit(&postinit_local_lock, memory_order_release);
     memset(ctx_activate, 0, sizeof(ctx_activate));
     /* The child may have inherited g_uuid_table_lock held by a thread that does

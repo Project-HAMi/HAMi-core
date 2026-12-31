@@ -308,7 +308,9 @@ static int test_exit_with_busy_threads(void) {
         if (child == 0) {
             pthread_t threads[8];
             ensure_initialized();
-            for (int i = 0; i < 8; i++) pthread_create(&threads[i], NULL, lock_loop, NULL);
+            for (int i = 0; i < 8; i++) {
+                if (pthread_create(&threads[i], NULL, lock_loop, NULL) != 0) _exit(2);
+            }
             sleep_ms(20 + round);
             exit(0);
         }
@@ -317,9 +319,49 @@ static int test_exit_with_busy_threads(void) {
             fprintf(stderr, "exit with busy threads hung (round %d)\n", round);
             return -1;
         }
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "exit with busy threads: child status %d (round %d)\n", status, round);
+            return -1;
+        }
         if (expect_lock_free("after exit with busy threads") != 0) return -1;
     }
     return 0;
+}
+
+void exit_handler(void);
+
+static void *lock_once(void *unused) {
+    (void)unused;
+    lock_shrreg();
+    unlock_shrreg();
+    return NULL;
+}
+
+/* After the exit handler has run, a late lock_shrreg() from another thread
+ * (an atexit callback joining a worker) must return, not hang the exit. */
+static int test_late_lock_after_exit_handler(void) {
+    int status;
+    pid_t child = fork();
+
+    if (child < 0) return -1;
+    if (child == 0) {
+        pthread_t late;
+        ensure_initialized();
+        exit_handler();
+        if (pthread_create(&late, NULL, lock_once, NULL) != 0) _exit(2);
+        pthread_join(late, NULL);
+        _exit(0);
+    }
+    if (wait_child_bounded(child, TEST_TIMEOUT_MS, &status) != 0) {
+        kill_and_reap(child);
+        fprintf(stderr, "late lock_shrreg() after the exit handler hung\n");
+        return -1;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "late lock child status %d\n", status);
+        return -1;
+    }
+    return expect_lock_free("after a late lock");
 }
 
 int main(void) {
@@ -356,7 +398,7 @@ int main(void) {
 
     if (test_clone_child_exit_does_not_drop_parent_lock() != 0 ||
         test_paused_holder_keeps_lock(0) != 0 || test_paused_holder_keeps_lock(1) != 0 ||
-        test_exit_with_busy_threads() != 0) {
+        test_exit_with_busy_threads() != 0 || test_late_lock_after_exit_handler() != 0) {
         unlink(cache_path);
         munmap(region, SHARED_REGION_SIZE_MAGIC);
         munmap(state, sizeof(*state));
