@@ -1859,6 +1859,7 @@ CUresult graph_capture_info(CUstream hStream, CUstreamCaptureStatus *cap, cuuint
 static void graph_capture_drop_locked(cuuint64_t capid, int ctx_gone);
 static pthread_key_t capture_exit_key;
 static pthread_once_t capture_exit_once = PTHREAD_ONCE_INIT;
+static int capture_exit_ready;
 
 /** A thread's exit ends the captures of its per-thread default streams. */
 static void capture_thread_exit(void *unused) {
@@ -1879,7 +1880,7 @@ static void capture_thread_exit(void *unused) {
 }
 
 static void capture_exit_init(void) {
-    pthread_key_create(&capture_exit_key, capture_thread_exit);
+    capture_exit_ready = pthread_key_create(&capture_exit_key, capture_thread_exit) == 0;
 }
 
 /** Register a capture scope before entering the native capture call. */
@@ -1889,8 +1890,12 @@ int graph_capture_prepare(CUstream stream, CUstreamCaptureMode mode, uint64_t *t
     l->stream = stream;
     l->mode = mode;
     if (stream == CU_STREAM_PER_THREAD) {
+        /* Without the exit hook the capture could never be dropped. */
         pthread_once(&capture_exit_once, capture_exit_init);
-        pthread_setspecific(capture_exit_key, (void *)1);
+        if (!capture_exit_ready || pthread_setspecific(capture_exit_key, (void *)1) != 0) {
+            free(l);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
         CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetCurrent, &l->ctx);
         if (res != CUDA_SUCCESS) {
             free(l);
