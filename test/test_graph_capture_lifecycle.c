@@ -186,6 +186,22 @@ static void check_thread_identity(void) {
     end_result = CUDA_SUCCESS;
 }
 
+/** Exit while a per-thread capture is still open. */
+static void *abandon_capture(void *unused) {
+    (void)unused;
+    REQUIRE(cuStreamBeginCapture_v2(CU_STREAM_PER_THREAD, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
+    REQUIRE(graph_record(capture, 0, 200 * MIB, 2, capture_id) == CUDA_SUCCESS);
+    return NULL;
+}
+
+/** Refund and forget a per-thread capture when its thread exits. */
+static void check_thread_exit(void) {
+    pthread_t thread;
+    REQUIRE(pthread_create(&thread, NULL, abandon_capture, NULL) == 0);
+    REQUIRE(pthread_join(thread, NULL) == 0);
+    REQUIRE(used == 256 * MIB && !graph_capture_in_progress());
+}
+
 /** Keep independent per-thread captures isolated across contexts on one host thread. */
 static void check_context_identity(void) {
     current_context = 1;
@@ -298,7 +314,8 @@ int main(void) {
     REQUIRE(cuStreamEndCapture((CUstream)10, &graph) == CUDA_SUCCESS);
     REQUIRE(cuStreamBeginCapture_ptsz(NULL) == CUDA_SUCCESS);
     REQUIRE(cuStreamEndCapture_ptsz(NULL, &graph) == CUDA_SUCCESS);
-    check_failed_end(); check_capture_to_graph(); check_thread_identity(); check_context_identity();
+    check_failed_end(); check_capture_to_graph(); check_thread_identity(); check_thread_exit();
+    check_context_identity();
     check_context_failure(); check_transition_serialization();
     puts("PASS: capture identity, terminal errors, and allocation transition ordering");
     return 0;
