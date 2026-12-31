@@ -29,12 +29,17 @@ static unsigned int fake_device_count;
 static nvmlReturn_t fake_count_v2_result = NVML_SUCCESS;
 static unsigned int fake_sm_util[MAX_FAKE_DEVICES];
 static nvmlReturn_t handle_result[MAX_FAKE_DEVICES];
+static nvmlReturn_t compute_procs_result[MAX_FAKE_DEVICES];
+static int compute_procs_empty[MAX_FAKE_DEVICES];
 static nvmlReturn_t sample_result[MAX_FAKE_DEVICES];
 static nvml_ull fake_used_mem[MAX_FAKE_DEVICES];
 static unsigned int handle_requests[MAX_FAKE_DEVICES + 1];
 static unsigned int handle_request_count;
 static unsigned int legacy_handle_requests;
-static shrreg_proc_slot_t test_slot;
+static int shrreg_lock_held;
+static shared_region_t test_region;
+shared_region_info_t region_info = {.shared_region = &test_region};
+#define test_slot (test_region.procs[0])
 
 static unsigned int index_of(nvmlDevice_t device) {
     return (unsigned int)(uintptr_t)device - HANDLE_BASE;
@@ -80,6 +85,13 @@ nvmlReturn_t nvmlDeviceGetComputeRunningProcesses(nvmlDevice_t device,
                                                   unsigned int *infoCount,
                                                   nvmlProcessInfo_v1_t *infos) {
     unsigned int idx = index_of(device);
+    if (compute_procs_result[idx] != NVML_SUCCESS) {
+        return compute_procs_result[idx];
+    }
+    if (compute_procs_empty[idx]) {
+        *infoCount = 0;
+        return NVML_SUCCESS;
+    }
     if (*infoCount < 1) {
         *infoCount = 1;
         return NVML_ERROR_INSUFFICIENT_SIZE;
@@ -114,8 +126,13 @@ nvmlReturn_t nvmlDeviceGetProcessesUtilizationInfo(
     return NVML_ERROR_NOT_SUPPORTED;
 }
 
-void lock_shrreg(void) {}
-void unlock_shrreg(void) {}
+void lock_shrreg(void) {
+    shrreg_lock_held++;
+}
+
+void unlock_shrreg(void) {
+    shrreg_lock_held--;
+}
 
 shrreg_proc_slot_t *find_proc_by_hostpid(int hostpid) {
     return hostpid == TEST_HOSTPID ? &test_slot : NULL;
@@ -159,12 +176,17 @@ static void reset_fakes(unsigned int device_count) {
     for (unsigned int i = 0; i < MAX_FAKE_DEVICES; i++) {
         fake_sm_util[i] = 10u * (i + 1);
         fake_used_mem[i] = (i + 1) * 100ULL * MIB;
+        handle_result[i] = NVML_SUCCESS;
+        compute_procs_result[i] = NVML_SUCCESS;
+        compute_procs_empty[i] = 0;
+        sample_result[i] = NVML_SUCCESS;
     }
     memset(handle_requests, 0, sizeof(handle_requests));
     handle_request_count = 0;
     legacy_handle_requests = 0;
     memset(&test_slot, 0, sizeof(test_slot));
     test_slot.hostpid = TEST_HOSTPID;
+    atomic_store(&test_region.proc_num, 1);
 }
 
 static void run_case(const char *name, unsigned int device_count,
@@ -259,6 +281,37 @@ int main(void) {
     fake_sm_util[1] = 30;
     get_used_gpu_utilization(util, &sysprocnum);
     check(util[1] == -1 && util[0] == 30, "a missing handle affects only its device");
+
+    /* Per-device locked refresh: unmapped devices and failed queries are preserved;
+     * idle devices (NVML_ERROR_NOT_FOUND / infoCount == 0) are cleared. */
+    printf("--- per-device refresh semantics ---\n");
+    reset_fakes(2);
+    static const unsigned int only_gpu1[] = {1};
+    set_visible_devices(only_gpu1, 1);
+    test_slot.device_util[0].sm_util = 77;
+    test_slot.device_util[1].sm_util = 55;
+    test_slot.monitorused[0] = 999 * MIB;
+    test_slot.monitorused[1] = 888 * MIB;
+    get_used_gpu_utilization(util, &sysprocnum);
+    check(shrreg_lock_held == 0, "lock_shrreg balanced after refresh");
+    check(test_slot.device_util[0].sm_util == 77, "unmapped NVML device sm_util is preserved");
+    check(test_slot.device_util[1].sm_util == fake_sm_util[1], "mapped NVML device sm_util is updated");
+    check(test_slot.monitorused[1] == 888 * MIB, "unmapped CUDA device monitorused is preserved");
+
+    sample_result[1] = NVML_ERROR_UNKNOWN;
+    compute_procs_result[1] = NVML_ERROR_UNKNOWN;
+    get_used_gpu_utilization(util, &sysprocnum);
+    check(test_slot.device_util[1].sm_util == fake_sm_util[1], "NVML error preserves prior sm_util");
+    check(test_slot.monitorused[0] == fake_used_mem[1], "NVML error preserves prior monitorused");
+
+    sample_result[1] = NVML_ERROR_NOT_FOUND;
+    compute_procs_result[1] = NVML_SUCCESS;
+    compute_procs_empty[1] = 1;
+    get_used_gpu_utilization(util, &sysprocnum);
+    check(test_slot.device_util[1].sm_util == 0, "NVML_ERROR_NOT_FOUND clears idle sm_util");
+    check(test_slot.monitorused[0] == 0, "empty compute process list clears stale monitorused");
+    check(test_slot.device_util[0].sm_util == 77, "clearing GPU 1 idle state leaves GPU 0 untouched");
+    check(test_slot.monitorused[1] == 888 * MIB, "clearing CUDA 0 idle state leaves CUDA 1 untouched");
 
     /* nvml_to_cuda_map must return -1 on NVML errors and clamp devcount (issue #447). */
     printf("--- nvml_to_cuda_map error and bounds cases ---\n");

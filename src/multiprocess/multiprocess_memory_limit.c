@@ -50,7 +50,7 @@ int pidfound;
 
 int ctx_activate[CUDA_DEVICE_MAX_COUNT];
 
-static shared_region_info_t region_info = {0, -1, PTHREAD_ONCE_INIT, NULL, 0, NULL};
+shared_region_info_t region_info = {0, -1, PTHREAD_ONCE_INIT, NULL, 0, NULL};
 /* Identity of the file behind region_info.fd. A forked child inherits it and
    uses it to tell whether the inherited fd number still refers to that file. */
 static dev_t region_file_dev;
@@ -1081,24 +1081,6 @@ int set_gpu_device_sm_utilization(int32_t pid, int dev, unsigned int smUtil) {
         }
     }
     return 0;
-}
-
-// Lock-free utilization initialization
-int init_gpu_device_utilization(){
-    int i,dev;
-    ensure_initialized();
-
-    int proc_num = atomic_load_explicit(&region_info.shared_region->proc_num, memory_order_acquire);
-    for (i=0; i < proc_num; i++) {
-        for (dev=0;dev<CUDA_DEVICE_MAX_COUNT;dev++){
-            atomic_store_explicit(
-                &region_info.shared_region->procs[i].device_util[dev].sm_util,
-                0,
-                memory_order_relaxed);
-            atomic_store_explicit(&region_info.shared_region->procs[i].monitorused[dev], 0, memory_order_relaxed);
-        }
-    }
-    return 1;
 }
 
 // Lock-free memory add using atomics with seqlock for consistent reads
@@ -2491,14 +2473,23 @@ int wait_status_all(int status){
 // NVML reports host PIDs on older drivers and container PIDs on newer ones,
 // so fall back to the slot's own-namespace pid when no hostpid matches.
 shrreg_proc_slot_t *find_proc_by_hostpid(int hostpid) {
-    int i;
-    for (i=0;i<region_info.shared_region->proc_num;i++) {
-        if (region_info.shared_region->procs[i].hostpid == hostpid) 
-            return &region_info.shared_region->procs[i];
+    if (hostpid <= 0 || region_info.shared_region == NULL) {
+        return NULL;
     }
-    for (i=0;i<region_info.shared_region->proc_num;i++) {
-        if (region_info.shared_region->procs[i].pid == hostpid)
-            return &region_info.shared_region->procs[i];
+    shared_region_t *region = region_info.shared_region;
+    int proc_num = atomic_load_explicit(&region->proc_num, memory_order_acquire);
+    if (proc_num < 0 || proc_num > SHARED_REGION_MAX_PROCESS_NUM) {
+        return NULL;
+    }
+    for (int i = 0; i < proc_num; i++) {
+        if (atomic_load_explicit(&region->procs[i].hostpid, memory_order_acquire) == hostpid) {
+            return &region->procs[i];
+        }
+    }
+    for (int i = 0; i < proc_num; i++) {
+        if (atomic_load_explicit(&region->procs[i].pid, memory_order_acquire) == hostpid) {
+            return &region->procs[i];
+        }
     }
     return NULL;
 }

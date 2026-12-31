@@ -476,23 +476,58 @@ int get_used_gpu_utilization(int *userutil,int *sysprocnum) {
       // Now acquire lock only for the brief period needed to update shared memory
       lock_shrreg();
 
-      if (res == NVML_SUCCESS) {
-        for (i=0; i<infcount; i++){
-          proc = find_proc_by_hostpid(infos[i].pid);
-          if (proc != NULL){
-              proc->monitorused[cudadev] = infos[i].usedGpuMemory;
+      shared_region_t *region = region_info.shared_region;
+      int proc_num = region != NULL
+          ? atomic_load_explicit(&region->proc_num, memory_order_acquire) : 0;
+      if (proc_num < 0 || proc_num > SHARED_REGION_MAX_PROCESS_NUM) {
+        proc_num = 0;
+      }
+
+      if (res == NVML_SUCCESS && cudadev >= 0 && cudadev < CUDA_DEVICE_MAX_COUNT) {
+        uint64_t mem[SHARED_REGION_MAX_PROCESS_NUM] = {0};
+        for (i = 0; i < (int)infcount && i < SHARED_REGION_MAX_PROCESS_NUM; i++) {
+          if (infos[i].pid == 0 || infos[i].pid > (unsigned int)INT32_MAX) {
+            continue;
           }
+          proc = find_proc_by_hostpid((int)infos[i].pid);
+          if (proc != NULL && region != NULL) {
+            ptrdiff_t idx = proc - region->procs;
+            if (idx >= 0 && idx < proc_num) {
+              mem[idx] = infos[i].usedGpuMemory;
+            }
+          }
+        }
+        for (i = 0; i < proc_num; i++) {
+          atomic_store_explicit(&region->procs[i].monitorused[cudadev],
+                                mem[i], memory_order_relaxed);
         }
       }
 
-      if (res2 == NVML_SUCCESS) {
-        for (i=0; i<processes_num; i++){
-          proc = find_proc_by_hostpid(processes_sample[i].pid);
-          if (proc != NULL){
+      if ((res2 == NVML_SUCCESS || res2 == NVML_ERROR_NOT_FOUND) &&
+          devi >= 0 && devi < CUDA_DEVICE_MAX_COUNT) {
+        uint64_t sm[SHARED_REGION_MAX_PROCESS_NUM] = {0};
+        if (res2 == NVML_SUCCESS) {
+          for (i = 0; i < (int)processes_num && i < SHARED_REGION_MAX_PROCESS_NUM; i++) {
+            if (processes_sample[i].pid == 0 ||
+                processes_sample[i].pid > (unsigned int)INT32_MAX) {
+              continue;
+            }
+            proc = find_proc_by_hostpid((int)processes_sample[i].pid);
+            if (proc != NULL) {
               sum += processes_sample[i].smUtil;
-              // device_util[] is NVML indexed like uuids[] and used[]
-              proc->device_util[devi].sm_util = processes_sample[i].smUtil;
+              if (region != NULL) {
+                ptrdiff_t idx = proc - region->procs;
+                if (idx >= 0 && idx < proc_num) {
+                  sm[idx] = processes_sample[i].smUtil;
+                }
+              }
+            }
           }
+        }
+        for (i = 0; i < proc_num; i++) {
+          // device_util[] is NVML indexed like uuids[] and used[]
+          atomic_store_explicit(&region->procs[i].device_util[devi].sm_util,
+                                sm[i], memory_order_relaxed);
         }
       }
 
@@ -550,7 +585,6 @@ void* utilization_watcher() {
         }
         cached_util_switch = get_utilization_switch();
         LOG_INFO("init_utilization_watcher: util_switch=%d", cached_util_switch);
-        init_gpu_device_utilization();
         get_used_gpu_utilization(userutil,&sysprocnum);
 
         // Calculate independently for each device
