@@ -64,7 +64,7 @@ void SHRREG_SEQUENCE_POINT_CALLBACK(int sequence);
 #define FACTOR 32
 
 #define MAJOR_VERSION 1
-#define MINOR_VERSION 3
+#define MINOR_VERSION 4
 
 typedef struct {
     _Atomic uint64_t context_size;
@@ -90,7 +90,9 @@ typedef struct {
     device_util_t device_util[CUDA_DEVICE_MAX_COUNT];
     _Atomic int32_t status;
     _Atomic uint64_t seqlock;      // Sequence lock for consistent snapshots
-    uint64_t unused[2];
+    /* Registration identity in former padding; trusted in regions since 1.4. */
+    _Atomic uint64_t start_time;
+    _Atomic uint64_t start_time_pid;
 } shrreg_proc_slot_t;
 
 typedef char uuid[96];
