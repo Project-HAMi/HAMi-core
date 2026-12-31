@@ -358,7 +358,7 @@ static CUresult driver_stream_id(CUstream stream, cuuint64_t *id) {
 }
 /** Return simulated graph-pool backing or the configured native query failure. */
 static CUresult driver_reserved(CUdevice dev, CUgraphMem_attribute attr, void *value) {
-    REQUIRE(capturing == NULL && atomic_load(&global_captures) == 0);
+    REQUIRE(capturing == NULL);
     REQUIRE(!external_capture || interaction_mode == CU_STREAM_CAPTURE_MODE_RELAXED);
     pool_queries++;
     REQUIRE(dev == 0 && attr == CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT);

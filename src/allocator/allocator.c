@@ -1374,8 +1374,9 @@ static void graph_poll_active(void) {
 
 /** Refresh retained graph-pool backing and conservatively preserve charges on query failure. */
 static void graph_refresh_pool(unsigned int trim_mask) {
+    /* Trim and the graph memory attributes are legal during any capture. */
     for (capture_link *l = capture_links; l != NULL; l = l->next) {
-        if (l->mode == CU_STREAM_CAPTURE_MODE_GLOBAL || l->thread == graph_thread_id) return;
+        if (l->thread == graph_thread_id) return;
     }
     CUstreamCaptureMode mode;
     int relaxed = 0;
