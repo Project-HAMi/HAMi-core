@@ -703,13 +703,32 @@ static void refund_chunk(allocated_list *list, allocated_list_entry *val, int qu
     }
 }
 
+/* The caller's entry for dptr, else the oldest. Context teardown frees its
+ * memory before chunk_context_destroyed() retires its entries, so meanwhile
+ * the driver can hand the address to another context. */
+static allocated_list_entry *find_owned_chunk(allocated_list *list, CUdeviceptr dptr,
+                                              CUcontext ctx, cuuint64_t id) {
+    allocated_list_entry *e = allocated_list_find(list, dptr), *first = e;
+
+    for (; e != NULL; e = list->buckets != NULL ? e->bucket_next : e->next) {
+        if (e->entry->address == dptr && e->free_id == 0 &&
+            e->entry->ctx == ctx && e->entry->ctx_id == id) {
+            return e;
+        }
+    }
+    return first;
+}
+
 int remove_chunk(allocated_list *a_list, CUdeviceptr dptr) {
     static uint64_t next_free_id;  /* Protected by mutex. Zero means unclaimed. */
     uint64_t free_id = 0;
+    CUcontext owner;
+    cuuint64_t owner_id;
 
     memory_op_enter();
+    current_chunk_owner(&owner, &owner_id);
     pthread_mutex_lock(&mutex);
-    allocated_list_entry *val = allocated_list_find(a_list, dptr);
+    allocated_list_entry *val = find_owned_chunk(a_list, dptr, owner, owner_id);
     if (val == NULL && device_allocasync != NULL) {
         val = allocated_list_find(device_allocasync, dptr);
         if (val != NULL) {
