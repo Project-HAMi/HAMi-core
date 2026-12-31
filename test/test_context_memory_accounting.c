@@ -235,6 +235,24 @@ static void test_green_context_memory(void) {
     EXPECT(charged == 0);
 }
 
+/* The driver can reuse a destroyed context's address before its chunks are
+ * retired. A free in the new owner refunds the new chunk, not the dead one. */
+static void test_reuse_before_teardown_retires(void) {
+    CUdeviceptr dead, live;
+
+    use_context(0x90, 11);
+    dead = alloc(64 * MIB);
+    next_address = dead;
+    use_context(0xa0, 12);
+    live = alloc(8 * MIB);
+    EXPECT(live == dead);
+    EXPECT(free_raw(live) == CUDA_SUCCESS);
+    EXPECT(charged == 64 * MIB);
+    chunk_context_destroyed((CUcontext)0x90, 11);
+    EXPECT(charged == 0);
+    EXPECT(device_overallocated->length == 0);
+}
+
 int main(void) {
     log_utils_init();
     allocator_init();
@@ -247,6 +265,7 @@ int main(void) {
     test_primary_reset_and_release();
     test_reused_address_refunds_its_own_size();
     test_green_context_memory();
+    test_reuse_before_teardown_retires();
 
     use_context(0x80, 9);
     CUdeviceptr ptr = alloc(64 * MIB);
