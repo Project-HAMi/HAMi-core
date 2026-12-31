@@ -45,8 +45,6 @@ static int oom_check_impl(const int dev, size_t addon, int already_locked) {
     if (new_allocated > limit) {
         int cleared;
 
-        LOG_ERROR("Device %d OOM %lu / %lu", d, new_allocated, limit);
-
         if (already_locked) {
             cleared = clear_proc_slot_nolock(1);
         } else {
