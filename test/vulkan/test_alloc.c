@@ -1,7 +1,11 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE  /* RTLD_NEXT */
+#endif
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
@@ -12,6 +16,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <linux/kcmp.h>
 #include <vulkan/vulkan.h>
 
@@ -34,7 +39,7 @@ static const size_t BUDGET = 1ull << 30; /* 1 GiB */
 size_t hami_budget_of(int dev) { (void)dev; return BUDGET; }
 /* Memory-op gate stubs: reserve and release must run inside the gate, and
  * every enter must be matched by one leave. */
-static int g_gate_depth = 0;
+static __thread int g_gate_depth = 0;  /* per thread, like the real gate */
 void hami_budget_op_enter(void) { g_gate_depth++; }
 void hami_budget_op_leave(void) { g_gate_depth--; }
 
@@ -43,17 +48,27 @@ static size_t g_used_dev[2] = { 0, 0 };
 int hami_budget_reserve(int dev, size_t size) {
     CHECK(g_gate_depth > 0, "reserve runs inside the memory-op gate");
     CHECK(dev >= 0 && dev < 2, "reserve on a known GPU");
-    if (g_used_dev[dev] + size > BUDGET) {
+    if (__atomic_load_n(&g_used_dev[dev], __ATOMIC_ACQUIRE) + size > BUDGET) {
         return 0;
     }
-    g_used_dev[dev] += size;
-    g_used += size;
+    __atomic_add_fetch(&g_used_dev[dev], size, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&g_used, size, __ATOMIC_ACQ_REL);
     return 1;
 }
+/* Once armed, the next release takes 200 ms: the exit case arms it when
+ * only the reclaim thread can release. */
+static int g_armed = 0;
+static int g_in_pass = 0;
 void hami_budget_release(int dev, size_t size) {
     CHECK(g_gate_depth > 0, "release runs inside the memory-op gate");
-    g_used_dev[dev] -= size;
-    g_used -= size;
+    if (__atomic_exchange_n(&g_armed, 0, __ATOMIC_ACQ_REL)) {
+        __atomic_store_n(&g_in_pass, 1, __ATOMIC_SEQ_CST);
+        usleep(200000);
+        __atomic_store_n(&g_in_pass, 0, __ATOMIC_SEQ_CST);
+    }
+    /* The reclaim thread can release while the test thread reads. */
+    __atomic_sub_fetch(&g_used_dev[dev], size, __ATOMIC_ACQ_REL);
+    __atomic_sub_fetch(&g_used, size, __ATOMIC_ACQ_REL);
 }
 
 /* Reclaim hook stub: keeps what the layer registers, so a test can call it
@@ -109,6 +124,49 @@ hami_vkGetMemoryFdKHR(VkDevice, const VkMemoryGetFdInfoKHR*, int*);
 void hami_vk_release_device_memory(VkDevice device);
 void hami_vk_prune_closed_exports(void);
 
+/* The layer starts its reclaim thread with pthread_create. Most checks need
+ * a closed export to stay charged until an explicit call, so the thread is
+ * refused unless a test allows it (in a child), and g_workers_done counts
+ * the reclaim threads that have ended. The test's own threads use
+ * start_thread. */
+static int g_allow_reclaim_thread = 0;
+static int g_workers_started = 0;
+static int g_workers_done = 0;
+typedef int (*create_fn)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+static int start_thread(pthread_t *t, void *(*fn)(void *), void *arg) {
+    create_fn real = (create_fn)dlsym(RTLD_NEXT, "pthread_create");
+    return real ? real(t, NULL, fn, arg) : EAGAIN;
+}
+struct worker {
+    void *(*fn)(void *);
+    void *arg;
+};
+static void *run_worker(void *p) {
+    struct worker w = *(struct worker *)p;
+    free(p);
+    void *r = w.fn(w.arg);
+    __atomic_add_fetch(&g_workers_done, 1, __ATOMIC_SEQ_CST);
+    return r;
+}
+int pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) {
+    (void)a;
+    struct worker *w = g_allow_reclaim_thread ? malloc(sizeof(*w)) : NULL;
+    if (!w) return EAGAIN;
+    w->fn = fn;
+    w->arg = arg;
+    int err = start_thread(t, run_worker, w);
+    if (err) free(w);
+    else __atomic_add_fetch(&g_workers_started, 1, __ATOMIC_SEQ_CST);
+    return err;
+}
+
+static size_t used_now(void) { return __atomic_load_n(&g_used, __ATOMIC_ACQUIRE); }
+
+static void check_child(pid_t pid, const char *msg) {
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, msg);
+}
+
 /* Every export is a new open file that supports poll, like the driver's
  * (/dev/nvidiactl for OPAQUE_FD, a dma-buf file for DMA_BUF). */
 static VkResult VKAPI_CALL fake_get_fd(VkDevice d, const VkMemoryGetFdInfoKHR *i, int *fd) {
@@ -146,7 +204,17 @@ static int same_file_check_available(void) {
  * this fd number, as an application thread could between the layer's
  * check of its instance and its use. */
 static int g_swap_epoll_fd = -1;
+/* When set, the next EPOLL_CTL_ADD (the layer holds g_mem_lock there)
+ * reports on g_locked_pipe and waits on g_release_pipe. */
+static int g_block_add = 0;
+static int g_locked_pipe[2];
+static int g_release_pipe[2];
 int epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
+    if (op == EPOLL_CTL_ADD && __atomic_exchange_n(&g_block_add, 0, __ATOMIC_ACQ_REL)) {
+        char c = 1;
+        CHECK(write(g_locked_pipe[1], &c, 1) == 1, "report the lock is held");
+        CHECK(read(g_release_pipe[0], &c, 1) == 1, "wait for the release");
+    }
     if (op == EPOLL_CTL_ADD && g_swap_epoll_fd >= 0) {
         int fresh = (int)syscall(SYS_epoll_create1, EPOLL_CLOEXEC);
         CHECK(fresh >= 0 && dup2(fresh, g_swap_epoll_fd) == g_swap_epoll_fd, "swap the epoll fd");
@@ -448,7 +516,7 @@ static void run_fd_cases(VkDevice dev, hami_device_dispatch_t *d,
     close(fd);
     struct mover m = { lo, hi, 0, 0, 0 };
     pthread_t th;
-    CHECK(pthread_create(&th, NULL, move_fd, &m) == 0, "start the dup2 thread");
+    CHECK(start_thread(&th, move_fd, &m) == 0, "start the dup2 thread");
     int dropped = 0;
     while (!dropped && !__atomic_load_n(&m.failed, __ATOMIC_RELAXED) &&
            __atomic_load_n(&m.moves, __ATOMIC_RELAXED) < 200000) {
@@ -466,7 +534,168 @@ static void run_fd_cases(VkDevice dev, hami_device_dispatch_t *d,
     printf("ok (%s): a concurrent dup2 never drops the charge of an open export\n", mode);
 }
 
+/* The application frees A while its exported fd is open, closes the fd and
+ * makes no further Vulkan call. The reclaim thread releases the charge and
+ * ends; the next export starts a new one. Run in a child so the thread does
+ * not run during the other tests. */
+static void run_reclaim_thread_case(VkDevice dev, const VkMemoryAllocateInfo *info) {
+    fflush(stdout);
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (pid == 0) {
+        g_allow_reclaim_thread = 1;
+        size_t base = used_now();
+        VkMemoryGetFdInfoKHR gi = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+        };
+        VkDeviceMemory a;
+        int fd = -1;
+        for (int round = 1; round <= 2; round++) {
+            CHECK(hami_vkAllocateMemory(dev, info, NULL, &a) == VK_SUCCESS, "A: 512 MiB");
+            gi.memory = a;
+            CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &fd) == VK_SUCCESS, "export A");
+            hami_vkFreeMemory(dev, a, NULL);
+            CHECK(used_now() == base + (512ull << 20), "the open fd keeps A charged");
+            close(fd);
+            for (int i = 0; i < 300 && used_now() != base; i++) usleep(10000);
+            CHECK(used_now() == base, "the reclaim thread released the closed export");
+            for (int i = 0; i < 300 && __atomic_load_n(&g_workers_done, __ATOMIC_SEQ_CST) < round; i++) usleep(10000);
+            CHECK(__atomic_load_n(&g_workers_done, __ATOMIC_SEQ_CST) == round, "the idle reclaim thread ends");
+        }
+        _exit(0);
+    }
+    check_child(pid, "reclaim thread case");
+    printf("ok: the reclaim thread releases a closed export, ends when idle and starts again\n");
+}
+
+static int g_last_fd = -1;
+static int g_exit_case = 0;
+
+/* Stands in for HAMi-core's exit handler: registered at the start of main,
+ * before any export, so it runs after the layer's. */
+static void core_exit_handler(void) {
+    if (!g_exit_case) return;
+    if (__atomic_load_n(&g_in_pass, __ATOMIC_SEQ_CST)) _exit(3);
+    size_t held = used_now();
+    close(g_last_fd);
+    /* The stopped thread ends at its next wakeup; no pass may run first. */
+    for (int i = 0; i < 300 && !__atomic_load_n(&g_workers_done, __ATOMIC_SEQ_CST); i++) usleep(10000);
+    if (!__atomic_load_n(&g_workers_done, __ATOMIC_SEQ_CST)) _exit(5);
+    _exit(used_now() == held ? 0 : 4);
+}
+
+/* exit() while the reclaim thread is in a pass: the pass ends before
+ * HAMi-core's exit handler runs, and no pass starts after it. */
+static void run_exit_case(VkDevice dev, const VkMemoryAllocateInfo *info) {
+    fflush(stdout);
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (pid == 0) {
+        g_allow_reclaim_thread = 1;
+        VkMemoryGetFdInfoKHR gi = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+        };
+        VkDeviceMemory a, b;
+        int fd = -1;
+        CHECK(hami_vkAllocateMemory(dev, info, NULL, &a) == VK_SUCCESS, "A: 512 MiB");
+        gi.memory = a;
+        CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &fd) == VK_SUCCESS, "export A");
+        hami_vkFreeMemory(dev, a, NULL);
+        CHECK(hami_vkAllocateMemory(dev, info, NULL, &b) == VK_SUCCESS, "B: 512 MiB");
+        gi.memory = b;
+        CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &g_last_fd) == VK_SUCCESS, "export B, kept open");
+        CHECK(__atomic_load_n(&g_workers_started, __ATOMIC_SEQ_CST) == 1, "two exports start one reclaim thread");
+        hami_vkFreeMemory(dev, b, NULL);
+        __atomic_store_n(&g_armed, 1, __ATOMIC_SEQ_CST);  /* this thread makes no further call */
+        close(fd);
+        for (int i = 0; i < 300 && !__atomic_load_n(&g_in_pass, __ATOMIC_SEQ_CST); i++) usleep(10000);
+        CHECK(__atomic_load_n(&g_in_pass, __ATOMIC_SEQ_CST), "the reclaim thread is in a pass");
+        g_exit_case = 1;  /* only now: a failed check above must keep its status */
+        exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status), "exit case child");
+    CHECK(WEXITSTATUS(status) != 3, "exit waits for the pass in progress");
+    CHECK(WEXITSTATUS(status) != 4, "no pass runs after exit stopped the thread");
+    CHECK(WEXITSTATUS(status) != 5, "the stopped thread ends");
+    CHECK(WEXITSTATUS(status) == 0, "exit case child");
+    printf("ok: exit waits for a reclaim pass in progress and stops the thread\n");
+}
+
+struct export_job {
+    VkDevice dev;
+    VkMemoryGetFdInfoKHR gi;
+    int fd;
+    VkResult res;
+};
+
+static void *export_in_thread(void *arg) {
+    struct export_job *j = arg;
+    j->res = hami_vkGetMemoryFdKHR(j->dev, &j->gi, &j->fd);
+    return NULL;
+}
+
+/* fork() while another thread holds the layer's lock, as the reclaim thread
+ * can: the child must not deadlock, and must not release the parent's
+ * charges. */
+static void run_fork_case(VkDevice dev, const VkMemoryAllocateInfo *info) {
+    size_t base = used_now();
+    VkMemoryAllocateInfo small = *info;
+    small.allocationSize = 256ull << 20;
+    VkMemoryGetFdInfoKHR gi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+    };
+    VkDeviceMemory a, b;
+    int fd = -1;
+    CHECK(hami_vkAllocateMemory(dev, info, NULL, &a) == VK_SUCCESS, "A: 512 MiB");
+    gi.memory = a;
+    CHECK(hami_vkGetMemoryFdKHR(dev, &gi, &fd) == VK_SUCCESS, "export A");
+    hami_vkFreeMemory(dev, a, NULL);
+
+    /* Another thread exports B and stops while it holds the lock. A's fd is
+     * closed only then, so that export does not release A first. */
+    CHECK(hami_vkAllocateMemory(dev, &small, NULL, &b) == VK_SUCCESS, "B: 256 MiB");
+    struct export_job job = { dev, gi, -1, VK_ERROR_UNKNOWN };
+    job.gi.memory = b;
+    CHECK(pipe(g_locked_pipe) == 0 && pipe(g_release_pipe) == 0, "pipes");
+    __atomic_store_n(&g_block_add, 1, __ATOMIC_SEQ_CST);
+    pthread_t t;
+    CHECK(start_thread(&t, export_in_thread, &job) == 0, "start the exporting thread");
+    char c;
+    CHECK(read(g_locked_pipe[0], &c, 1) == 1, "the other thread holds the lock");
+    close(fd);
+    fflush(stdout);
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (pid == 0) {
+        alarm(5);  /* a deadlock ends the child with SIGALRM */
+        hami_vk_prune_closed_exports();
+        CHECK(used_now() == base + (768ull << 20), "the child does not release the parent's charge");
+        VkDeviceMemory m;
+        CHECK(hami_vkAllocateMemory(dev, &small, NULL, &m) == VK_SUCCESS, "the child allocates");
+        hami_vkFreeMemory(dev, m, NULL);
+        CHECK(used_now() == base + (768ull << 20), "the child's own allocation is released");
+        _exit(0);
+    }
+    CHECK(write(g_release_pipe[1], &c, 1) == 1, "release the other thread");
+    CHECK(pthread_join(t, NULL) == 0 && job.res == VK_SUCCESS, "the other thread's export");
+    check_child(pid, "the child did not deadlock and kept the parent's charge");
+    close(job.fd);
+    hami_vkFreeMemory(dev, b, NULL);
+    hami_vk_prune_closed_exports();
+    CHECK(used_now() == base, "the parent released A and B");
+    close(g_locked_pipe[0]);
+    close(g_locked_pipe[1]);
+    close(g_release_pipe[0]);
+    close(g_release_pipe[1]);
+    printf("ok: a child forked while the lock is held does not deadlock or release the parent's charges\n");
+}
+
 int main(void) {
+    CHECK(atexit(core_exit_handler) == 0, "register the stand-in exit handler");
     /* A dispatchable handle points at its dispatch key, read on registration. */
     static void *dev_obj[1] = {(void *)0x1};
     VkDevice dev = (VkDevice)dev_obj;
@@ -619,6 +848,10 @@ int main(void) {
     hami_vk_prune_closed_exports();
     CHECK(g_used == 0, "nothing left charged");
     printf("ok: a charged export fails until the reclaim hook is registered, then registers it\n");
+
+    run_reclaim_thread_case(dev, &info);
+    run_exit_case(dev, &info);
+    run_fork_case(dev, &info);
 
     run_fd_cases(dev, d, &info, "epoll");
 

@@ -10,6 +10,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <string.h>
+#include <signal.h>
+#include <time.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
@@ -341,7 +343,8 @@ static void prune_closed_fds(void) {
 
 /* Registered with HAMi-core: a CUDA or Vulkan reservation that fails its
  * limit check first releases exports the application has closed, so it does
- * not need another Vulkan call in this process to get the quota back. */
+ * not need another Vulkan call in this process to get the quota back. The
+ * reclaim thread runs it too. */
 static void reclaim_closed_exports(void) {
     hami_budget_op_enter();
     prune_closed_fds();
@@ -363,6 +366,90 @@ static int ensure_reclaim_hook(void) {
     pthread_mutex_unlock(&g_reclaim_lock);
     return ok;
 }
+
+static int g_thread_started = 0;
+static int g_stop_registered = 0;
+/* Held by the reclaim thread for each pass. */
+static pthread_mutex_t g_stop_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_stopped = 0;
+static __thread int t_reclaimer = 0;
+
+/* Releases closed exports about once a second while any is tracked, so
+ * another process of the pod gets the quota back even when this process
+ * makes no further memory call. Ends once none is tracked, so it does not
+ * keep the process alive after the application's threads have ended. */
+static void *reclaim_thread(void *arg) {
+    (void)arg;
+    t_reclaimer = 1;
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, NULL);  /* signals go to the application's threads */
+    const struct timespec period = { 1, 0 };
+    for (;;) {
+        nanosleep(&period, NULL);
+        pthread_mutex_lock(&g_mem_lock);
+        int any = g_fd_head != NULL;
+        if (!any) g_thread_started = 0;  /* the next tracked export starts a new one */
+        pthread_mutex_unlock(&g_mem_lock);
+        if (!any) return NULL;
+        /* The gate before g_stop_lock: the gate can wait for a sampler that
+         * calls exit, and exit then waits for g_stop_lock. */
+        hami_budget_op_enter();
+        pthread_mutex_lock(&g_stop_lock);
+        int stopped = g_stopped;
+        if (!stopped) prune_closed_fds();
+        pthread_mutex_unlock(&g_stop_lock);
+        hami_budget_op_leave();
+        if (stopped) return NULL;
+    }
+    return NULL;
+}
+
+/* atexit handler. Waits for a pass in progress and stops the thread, so
+ * HAMi-core's exit cleanup and the pass do not both release the shared
+ * lock. Skipped on the reclaim thread itself (lock_shrreg can call exit). */
+static void stop_reclaim_thread(void) {
+    if (t_reclaimer) return;
+    pthread_mutex_lock(&g_stop_lock);
+    g_stopped = 1;
+    pthread_mutex_unlock(&g_stop_lock);
+}
+
+/* Called by the tracked export that set g_thread_started. */
+static void start_reclaim_thread(void) {
+    /* A charged export has initialized HAMi-core, so its exit handler is
+     * already registered and runs after this one. */
+    if (!g_stop_registered) g_stop_registered = atexit(stop_reclaim_thread) == 0;
+    if (!g_stop_registered) {
+        HAMI_TRACE("start_reclaim_thread: cannot register the exit handler");
+        return;
+    }
+    pthread_t th;
+    int err = pthread_create(&th, NULL, reclaim_thread, NULL);
+    if (err != 0) {
+        HAMI_TRACE("start_reclaim_thread: cannot start (%d)", err);
+        return;
+    }
+    pthread_detach(th);
+}
+
+/* A forked child has no reclaim thread and does not own the parent's
+ * Vulkan objects. It gets fresh locks and no records; their charges belong
+ * to the parent and are not released here. */
+static void alloc_after_fork_child(void) {
+    pthread_mutex_init(&g_mem_lock, NULL);
+    pthread_mutex_init(&g_reclaim_lock, NULL);
+    pthread_mutex_init(&g_stop_lock, NULL);
+    g_mem_head = NULL;
+    g_fd_head = NULL;
+    __atomic_store_n(&g_thread_started, 0, __ATOMIC_RELAXED);
+}
+
+static void alloc_register_atfork(void) {
+    pthread_atfork(NULL, NULL, alloc_after_fork_child);
+}
+
+static pthread_once_t g_atfork_once = PTHREAD_ONCE_INIT;
 
 /* g_mem_lock held. The record of `mem` on `device`, or NULL. Non-dispatchable
  * handles are only unique per device, so the device is matched too. */
@@ -468,6 +555,8 @@ hami_vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pInfo,
         HAMI_TRACE("hami_vkAllocateMemory: device dispatch missing -> VK_ERROR_INITIALIZATION_FAILED");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+
+    pthread_once(&g_atfork_once, alloc_register_atfork);
 
     /* Allocate the tracking records first: once the driver has handed out
      * memory, every allocation must be tracked so vkFreeMemory releases it. */
@@ -597,6 +686,7 @@ hami_vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo, i
     }
     fd_entry_t *f = calloc(1, sizeof(*f));
     int err = f ? 0 : ENOMEM;
+    int tracked = 0, start = 0;
     pthread_mutex_lock(&g_mem_lock);
     m = find_mem_locked(device, pGetFdInfo->memory);  /* it may have been freed meanwhile */
     if (f && m) {
@@ -620,6 +710,9 @@ hami_vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo, i
             f->next = g_fd_head;
             g_fd_head = f;
             f = NULL;
+            tracked = 1;
+            start = !g_thread_started;  /* under g_mem_lock, like the thread's exit */
+            g_thread_started = 1;
         }
     }
     pthread_mutex_unlock(&g_mem_lock);
@@ -631,7 +724,8 @@ hami_vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo, i
         return err == EMFILE || err == ENFILE || err == ENOSPC ? VK_ERROR_TOO_MANY_OBJECTS
                                                                 : VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    HAMI_TRACE("hami_vkGetMemoryFdKHR: memory exported as fd %d (tracked=%d)", *pFd, m != NULL);
+    if (start) start_reclaim_thread();
+    HAMI_TRACE("hami_vkGetMemoryFdKHR: memory exported as fd %d (tracked=%d)", *pFd, tracked);
     return r;
 }
 
