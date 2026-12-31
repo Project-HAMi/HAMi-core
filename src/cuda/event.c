@@ -20,6 +20,9 @@ typedef struct {
     int sampled;
     int locked;
     int graph_quiesced;
+    int load_open;  /* pool calls in other threads may run during the load */
+    /* before + pools_offset is the baseline with pool memory in. */
+    int64_t pools_offset;
     /* Set for a kernel's first use: begin_module_load checks it again under
      * the lock and skips sampling if another thread already used it here. */
     const void *kernel;
@@ -41,6 +44,10 @@ static void module_load_scope_cleanup(void *arg) {
     if (scope->graph_quiesced) {
         module_graph_quiesce_leave();
         scope->graph_quiesced = 0;
+    }
+    if (scope->load_open) {
+        module_graph_load_open(0);
+        scope->load_open = 0;
     }
     if (scope->locked) {
         module_load_unlock();
@@ -89,6 +96,32 @@ static int sample_unaccounted_self_bytes(CUdevice dev, int64_t *out,
     return ret;
 }
 
+#define SAMPLE_NO_POOLS (-2)
+
+/* A sample without pool memory, so pool calls in other threads during a load
+ * do not change it. Taken again if the pools moved or could not be read. */
+static int sample_outside_pools(CUdevice dev, int64_t *out, int64_t *offset,
+                                uint64_t *teardown_gen) {
+    for (int i = 0; i < 3; i++) {
+        int64_t held, owed, held_after, owed_after, raw;
+        if (pool_memory_snapshot(dev, &held, &owed) != 0) {
+            continue;
+        }
+        *offset = held - owed;
+        if (sample_unaccounted_self_bytes(dev, &raw, teardown_gen) != 0) {
+            return -1;
+        }
+        if (pool_memory_snapshot(dev, &held_after, &owed_after) != 0) {
+            continue;
+        }
+        if (held == held_after && owed == owed_after) {
+            *out = raw - held + owed;
+            return 0;
+        }
+    }
+    return SAMPLE_NO_POOLS;
+}
+
 /* A limit change retries a failed sample, so one dropped reading does not
  * leave the change unmeasured. */
 #define LIMIT_SAMPLE_ATTEMPTS 3
@@ -106,7 +139,7 @@ static int sample_with_retry(CUdevice dev, int attempts, int64_t *out,
     return -1;
 }
 
-static void begin_module_load(module_load_scope_t *scope, int attempts) {
+static void begin_module_load(module_load_scope_t *scope, int attempts, int open_load) {
     /* module_load_lock protects the warning state across all cuModuleLoad* calls. */
     static int pre_load_failed[CUDA_DEVICE_MAX_COUNT];
 
@@ -134,12 +167,19 @@ static void begin_module_load(module_load_scope_t *scope, int attempts) {
             return;
         }
         scope->ctx_id = graph_context_id(scope->ctx);
-        scope->sampled = sample_with_retry(scope->dev, attempts, &scope->before,
-                                           &scope->teardown_snapshot) == 0;
+        int rc = open_load ? sample_outside_pools(scope->dev, &scope->before, &scope->pools_offset,
+                                                  &scope->teardown_snapshot)
+                           : SAMPLE_NO_POOLS;
+        open_load = rc == 0;
+        if (rc == SAMPLE_NO_POOLS) {
+            scope->pools_offset = 0;
+            rc = sample_with_retry(scope->dev, attempts, &scope->before, &scope->teardown_snapshot);
+        }
+        scope->sampled = rc == 0;
         if (scope->sampled) {
             /* An earlier placement on this device whose own sample failed is
              * charged first, and its bytes leave this baseline. */
-            scope->before -= (int64_t)module_pending_resolve(scope->dev, scope->before);
+            scope->before -= (int64_t)module_pending_resolve(scope->dev, scope->before + scope->pools_offset);
             if (scope->kernel != NULL &&
                 !module_kernel_unused(scope->kernel, scope->ctx, &scope->library)) {
                 scope->kernel_used = 1;
@@ -153,6 +193,12 @@ static void begin_module_load(module_load_scope_t *scope, int attempts) {
         if (valid_dev) {
             pre_load_failed[scope->dev] = !scope->sampled;
         }
+    }
+    if (open_load && scope->sampled) {
+        module_graph_load_open(1);
+        scope->load_open = 1;
+        module_graph_quiesce_leave();
+        scope->graph_quiesced = 0;
     }
 }
 
@@ -245,7 +291,25 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
     size_t heap = heap_backed_by_use(scope);
     int64_t after = 0;
     size_t size = 0;
-    int measured = sample_unaccounted_self_bytes(scope->dev, &after, NULL) == 0;
+    int rc = SAMPLE_NO_POOLS;
+    if (scope->load_open) {
+        int64_t offset;
+        module_graph_quiesce_enter();
+        scope->graph_quiesced = 1;
+        rc = sample_outside_pools(scope->dev, &after, &offset, NULL);
+        module_graph_load_open(0);
+        scope->load_open = 0;
+        if (rc == -1) {
+            /* Charged later from the pools as they are now. */
+            scope->pools_offset = offset;
+        }
+    }
+    if (rc == SAMPLE_NO_POOLS) {
+        rc = sample_unaccounted_self_bytes(scope->dev, &after, NULL);
+        scope->before += scope->pools_offset;
+        scope->pools_offset = 0;
+    }
+    int measured = rc == 0;
     if (measured) {
         if (after > scope->before) {
             size = (size_t)(after - scope->before);
@@ -261,7 +325,7 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
         void *record = scope->record != NULL ? scope->record : module_record_reserve();
         scope->record = NULL;
         module_pending_set(scope->dev, (CUmodule)handle, scope->kernel, scope->ctx,
-                           scope->ctx_id, 0, scope->before + (int64_t)heap, record);
+                           scope->ctx_id, 0, scope->before + scope->pools_offset + (int64_t)heap, record);
     }
     if (scope->kernel != NULL) {
         /* Marked under the load lock, so no other thread samples it too. */
@@ -521,7 +585,7 @@ static CUresult set_limit_accounted(CUlimit limit, size_t value, int64_t estimat
     module_load_scope_t scope = {0};
     CUresult res;
     pthread_cleanup_push(module_load_scope_cleanup, &scope);
-    begin_module_load(&scope, LIMIT_SAMPLE_ATTEMPTS);
+    begin_module_load(&scope, LIMIT_SAMPLE_ATTEMPTS, 0);
     /* Read the old limit under the lock, so a rollback restores the limit
      * another thread may have just set instead of an older one. */
     CUresult old_res = CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetLimit) == NULL
@@ -570,7 +634,7 @@ CUresult cuModuleLoad(CUmodule *module, const char *fname) {
     module_load_scope_t scope = {0};
     CUresult res;
     pthread_cleanup_push(module_load_scope_cleanup, &scope);
-    begin_module_load(&scope, 1);
+    begin_module_load(&scope, 1, 1);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuModuleLoad, module, fname);
     res = finish_module_load(&scope, module, res);
     pthread_cleanup_pop(1);
@@ -582,7 +646,7 @@ CUresult cuModuleLoadData(CUmodule *module, const void *image) {
     module_load_scope_t scope = {0};
     CUresult res;
     pthread_cleanup_push(module_load_scope_cleanup, &scope);
-    begin_module_load(&scope, 1);
+    begin_module_load(&scope, 1, 1);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuModuleLoadData, module, image);
     res = finish_module_load(&scope, module, res);
     pthread_cleanup_pop(1);
@@ -595,7 +659,7 @@ CUresult cuModuleLoadDataEx(CUmodule *module, const void *image, unsigned int nu
     module_load_scope_t scope = {0};
     CUresult res;
     pthread_cleanup_push(module_load_scope_cleanup, &scope);
-    begin_module_load(&scope, 1);
+    begin_module_load(&scope, 1, 1);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuModuleLoadDataEx, module, image,
                              numOptions, options, optionValues);
     res = finish_module_load(&scope, module, res);
@@ -608,7 +672,7 @@ CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin) {
     module_load_scope_t scope = {0};
     CUresult res;
     pthread_cleanup_push(module_load_scope_cleanup, &scope);
-    begin_module_load(&scope, 1);
+    begin_module_load(&scope, 1, 1);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuModuleLoadFatBinary, module, fatCubin);
     res = finish_module_load(&scope, module, res);
     pthread_cleanup_pop(1);
@@ -808,7 +872,7 @@ static CUresult load_library(CUlibrary *library, CUresult (*call)(void *), void 
     module_load_scope_t scope = {0};
     CUresult res;
     pthread_cleanup_push(module_load_scope_cleanup, &scope);
-    begin_module_load(&scope, 1);
+    begin_module_load(&scope, 1, 1);
     res = call(arg);
     void *handle = (res == CUDA_SUCCESS && library != NULL) ? (void *)*library : NULL;
     CUresult out = finish_code_load(&scope, handle, res, unload_library_native);
@@ -1028,7 +1092,7 @@ CUresult module_kernel_first_use(const void *kernel, CUstream stream,
         scope.ctx_pushed = 1;
     }
     pthread_cleanup_push(module_load_scope_cleanup, &scope);
-    begin_module_load(&scope, 1);
+    begin_module_load(&scope, 1, 1);
     /* Another thread may have used it while this one waited for the lock. */
     if (scope.ctx == NULL || scope.kernel_used || scope.library == NULL) {
         module_load_scope_cleanup(&scope);

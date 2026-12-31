@@ -190,6 +190,9 @@ static int post_load_nvml_calls;
 static int post_load_admit_armed;
 static int post_load_admit_locked;
 static int native_load_sleep_us;
+static void *(*during_load)(void *);  /* run in another thread inside the native load */
+static int during_load_ok;            /* it was through before the load ended */
+static int sync_releases_pool;
 static int fake_capturing;
 static cuuint64_t fake_capture_id;
 static CUgraph fake_capture_graph;
@@ -627,6 +630,16 @@ static CUresult alloc_fake_module(CUmodule *module) {
     if (native_load_sleep_us > 0) {
         usleep((useconds_t)native_load_sleep_us);
     }
+    if (during_load != NULL) {
+        struct timespec until;
+        void *ret = NULL;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += 2;
+        if (pthread_create(&midload_worker, NULL, during_load, NULL) != 0) {
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        during_load_ok = pthread_timedjoin_np(midload_worker, &ret, &until) == 0 && ret == NULL;
+    }
     for (size_t i = 0; i < sizeof(fake_modules) / sizeof(fake_modules[0]); i++) {
         if (!fake_modules[i].live) {
             uintptr_t h = next_mod_handle++;
@@ -865,6 +878,11 @@ static CUresult stub_ctx_pop(CUcontext *pctx) {
 }
 
 static CUresult stub_stream_synchronize(CUstream stream) {
+    if (sync_releases_pool) {
+        /* All of the pool's memory was freed, so it gives its backing back. */
+        fake_nvml_used -= fake_pool_reserved_high;
+        fake_pool_reserved_high = 0;
+    }
     if (stream == (CUstream)(uintptr_t)0x1) {
         pthread_mutex_lock(&inflight_gate);
         stream_sync_entered = 1;
@@ -1122,7 +1140,8 @@ static CUresult stub_device_get_mempool(CUmemoryPool *pool, CUdevice dev) {
 static CUresult stub_mempool_get_attr(CUmemoryPool pool,
                                       CUmemPool_attribute attr, void *value) {
     (void)pool;
-    if (attr == CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH) {
+    if (attr == CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH ||
+        attr == CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT) {
         *(size_t *)value = fake_pool_reserved_high;
         return CUDA_SUCCESS;
     }
@@ -2485,6 +2504,75 @@ static void *check_oom_worker(void *arg) {
     (void)arg;
     (void)check_oom();
     return NULL;
+}
+
+static void *async_alloc_free_worker(void *arg) {
+    CUstream s = (CUstream)(uintptr_t)0x1;
+    CUdeviceptr ptr = 0;
+    (void)arg;
+    return (void *)(uintptr_t)(allocate_async_raw(&ptr, 4 * MIB, s) != CUDA_SUCCESS ||
+                               free_raw_async(ptr, s) != CUDA_SUCCESS);
+}
+
+/* #458: a slow load must not hold stream-ordered alloc and free in other
+ * threads for its whole length. */
+static int test_async_alloc_not_held_by_slow_load(void) {
+    CUmodule mod = NULL;
+
+    next_module_size = 64 * MIB;
+    during_load = async_alloc_free_worker;
+    REQUIRE(cuModuleLoadData(&mod, "slow_jit") == CUDA_SUCCESS);
+    REQUIRE(during_load_ok);
+    REQUIRE(current_module_size() == 64 * MIB);
+    REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
+    return 0;
+}
+
+static void *stream_sync_worker(void *arg) {
+    (void)arg;
+    return (void *)(uintptr_t)(cuStreamSynchronize((CUstream)(uintptr_t)0x2) != CUDA_SUCCESS);
+}
+
+/* Cached pool memory given back at a sync during a load leaves the module's
+ * charge as it is. */
+static int test_pool_release_during_load(void) {
+    CUstream s = (CUstream)(uintptr_t)0x2;
+    CUdeviceptr ptr = 0;
+    CUmodule mod = NULL;
+
+    REQUIRE(allocate_async_raw(&ptr, 32 * MIB, s) == CUDA_SUCCESS);
+    REQUIRE(free_raw_async(ptr, s) == CUDA_SUCCESS);
+    sync_releases_pool = 1;
+    next_module_size = 64 * MIB;
+    during_load = stream_sync_worker;
+    REQUIRE(cuModuleLoadData(&mod, "pool_release") == CUDA_SUCCESS);
+    REQUIRE(during_load_ok);
+    REQUIRE(current_module_size() == 64 * MIB);
+    REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
+    return 0;
+}
+
+/* A cuMemAlloc block freed with cuMemFreeAsync during a load is refunded at
+ * once, but the driver can keep it past the load. */
+static int test_nonpool_free_during_load(void) {
+    CUdeviceptr ptr = 0x5000000;
+    CUmodule mod = NULL;
+    void *worker_ret = NULL;
+
+    REQUIRE(reserve_device_memory(TEST_DEV, 32 * MIB) == CUDA_SUCCESS);
+    REQUIRE(add_chunk_only(ptr, 32 * MIB, TEST_DEV) == 0);
+    fake_nvml_used += 32 * MIB;
+    next_module_size = 64 * MIB;
+    spawn_async_free_during_load = ptr;
+    CUresult res = cuModuleLoadData(&mod, "nonpool_free");
+    spawn_async_free_during_load = 0;
+    REQUIRE(pthread_join(midload_worker, &worker_ret) == 0 && worker_ret == NULL);
+    fake_nvml_used -= 32 * MIB;
+    REQUIRE(res == CUDA_SUCCESS);
+    REQUIRE(current_module_size() == 64 * MIB);
+    REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    return 0;
 }
 
 /* 16 (B6): check_oom() trimming retained graph pool must stay inside
@@ -5246,6 +5334,10 @@ static int run_tests(void) {
 #endif
     extra_fails += run_isolated_case(test_b6_check_oom_trim_atomic,
                                      "b6_check_oom_trim_atomic");
+    extra_fails += run_isolated_case(test_async_alloc_not_held_by_slow_load,
+                                     "async_alloc_not_held_by_slow_load");
+    extra_fails += run_isolated_case(test_pool_release_during_load, "pool_release_during_load");
+    extra_fails += run_isolated_case(test_nonpool_free_during_load, "nonpool_free_during_load");
 #if CUDA_VERSION >= 12000
     extra_fails += run_isolated_case(test_l1_eager_library_load, "l1_eager_library_load");
     extra_fails += run_isolated_case(test_l2_eager_library_over_limit,
