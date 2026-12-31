@@ -337,8 +337,8 @@ static void *lock_once(void *unused) {
     return NULL;
 }
 
-/* After the exit handler has run, a late lock_shrreg() from another thread
- * (an atexit callback joining a worker) must return, not hang the exit. */
+/* After the exit handler has run, late lock_shrreg() calls from another thread
+ * (an atexit callback joining a worker) must not wait. */
 static int test_late_lock_after_exit_handler(void) {
     int status;
     pid_t child = fork();
@@ -346,11 +346,16 @@ static int test_late_lock_after_exit_handler(void) {
     if (child < 0) return -1;
     if (child == 0) {
         pthread_t late;
+        struct timespec t0, t1;
         ensure_initialized();
         exit_handler();
-        if (pthread_create(&late, NULL, lock_once, NULL) != 0) _exit(2);
-        pthread_join(late, NULL);
-        _exit(0);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < 2; i++) {
+            if (pthread_create(&late, NULL, lock_once, NULL) != 0) _exit(2);
+            pthread_join(late, NULL);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        _exit((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < 500 ? 0 : 3);
     }
     if (wait_child_bounded(child, TEST_TIMEOUT_MS, &status) != 0) {
         kill_and_reap(child);
@@ -362,6 +367,44 @@ static int test_late_lock_after_exit_handler(void) {
         return -1;
     }
     return expect_lock_free("after a late lock");
+}
+
+static _Atomic int holder_locked, holder_release;
+
+static void *hold_until_released(void *unused) {
+    (void)unused;
+    lock_shrreg();
+    atomic_store(&holder_locked, 1);
+    while (!atomic_load(&holder_release)) sleep_ms(1);
+    unlock_shrreg();
+    return NULL;
+}
+
+/* A raw clone() child, taken while another thread of the parent holds the
+ * lock, must get the lock once the parent releases it. */
+static int test_clone_child_locks_after_parent_thread(void) {
+    pthread_t holder;
+    int status;
+    pid_t child;
+
+    if (pthread_create(&holder, NULL, hold_until_released, NULL) != 0) return -1;
+    while (!atomic_load(&holder_locked)) sleep_ms(1);
+    child = clone_without_atfork();
+    if (child == 0) {
+        lock_shrreg();
+        unlock_shrreg();
+        _exit(0);
+    }
+    atomic_store(&holder_release, 1);
+    pthread_join(holder, NULL);
+    if (child < 0) return -1;
+    if (wait_child_bounded(child, TEST_TIMEOUT_MS, &status) != 0) {
+        kill_and_reap(child);
+        fprintf(stderr, "clone child could not lock after the parent thread unlocked\n");
+        return -1;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return -1;
+    return expect_lock_free("after the clone child's lock");
 }
 
 int main(void) {
@@ -398,7 +441,8 @@ int main(void) {
 
     if (test_clone_child_exit_does_not_drop_parent_lock() != 0 ||
         test_paused_holder_keeps_lock(0) != 0 || test_paused_holder_keeps_lock(1) != 0 ||
-        test_exit_with_busy_threads() != 0 || test_late_lock_after_exit_handler() != 0) {
+        test_exit_with_busy_threads() != 0 || test_late_lock_after_exit_handler() != 0 ||
+        test_clone_child_locks_after_parent_thread() != 0) {
         unlink(cache_path);
         munmap(region, SHARED_REGION_SIZE_MAGIC);
         munmap(state, sizeof(*state));
