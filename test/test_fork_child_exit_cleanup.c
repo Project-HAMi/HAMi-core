@@ -17,6 +17,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #include "multiprocess/multiprocess_memory_limit.h"
@@ -25,8 +26,6 @@
 
 typedef struct {
     _Atomic int probe_entered;
-    _Atomic int in_lock;   /* holders inside the ownerless-recovery test */
-    _Atomic int overlaps;  /* times two of them held it at once */
 } test_state_t;
 
 static test_state_t *state;
@@ -241,62 +240,84 @@ cleanup:
     return result;
 }
 
-/*
- * A holder killed between sem_timedwait() and recording its pid leaves the
- * semaphore taken with owner_pid 0.  The next lockers must recover it
- * instead of waiting out every retry and exiting.
- *
- * Several waiters find the lock ownerless: it is recovered once, they take it
- * one at a time, and exactly one token is left. */
-static int test_ownerless_lock_is_recovered(void) {
-    enum { WAITERS = 3 };
-    pid_t probes[WAITERS];
+static int expect_lock_free(const char *when) {
     int sem_value = -1;
-    int status;
-    int failed = 0;
+    size_t owner = atomic_load(&region->owner_pid);
 
-    if (sem_wait(&region->sem) != 0) {
-        fprintf(stderr, "sem_wait failed: %s\n", strerror(errno));
+    if (sem_getvalue(&region->sem, &sem_value) != 0 || sem_value != 1 || owner != 0) {
+        fprintf(stderr, "%s: sem=%d owner=%zu, want 1 and 0\n", when, sem_value, owner);
         return -1;
     }
-    for (int i = 0; i < WAITERS; i++) {
-        probes[i] = fork();
-        if (probes[i] < 0) {
-            fprintf(stderr, "fork(probe) failed: %s\n", strerror(errno));
-            for (int j = 0; j < i; j++) kill_and_reap(probes[j]);
-            sem_post(&region->sem);
-            return -1;
-        }
-        if (probes[i] == 0) {
-            lock_shrreg();
-            if (atomic_fetch_add(&state->in_lock, 1) != 0) atomic_fetch_add(&state->overlaps, 1);
-            sleep_ms(50);
-            atomic_fetch_sub(&state->in_lock, 1);
-            unlock_shrreg();
-            _exit(0);
-        }
+    return 0;
+}
+
+/* A live holder paused with the semaphore taken but no owner recorded (just
+ * after acquiring, or just before posting on release) still holds the lock:
+ * a waiter must not get in, however long the pause. */
+static int test_paused_holder_keeps_lock(int releasing) {
+    int status;
+    pid_t probe;
+
+    if (sem_wait(&region->sem) != 0) return -1;
+    if (releasing) {
+        atomic_store(&region->owner_pid, (size_t)getpid());
+        atomic_store(&region->owner_pid, 0);
     }
-    for (int i = 0; i < WAITERS; i++) {
-        if (wait_child_bounded(probes[i], TEST_TIMEOUT_MS, &status) != 0 ||
-            !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            kill_and_reap(probes[i]);
-            failed = 1;
-        }
-    }
-    if (failed) {
-        fprintf(stderr, "ownerless lock was not recovered\n");
+    probe = fork();
+    if (probe < 0) {
         sem_post(&region->sem);
         return -1;
     }
-    if (atomic_load(&state->overlaps) != 0) {
-        fprintf(stderr, "two waiters held the recovered lock at once\n");
+    if (probe == 0) {
+        lock_shrreg();
+        unlock_shrreg();
+        _exit(0);
+    }
+    sleep_ms(2500);  /* more than two 1 s lock timeouts */
+    if (waitpid(probe, &status, WNOHANG) != 0) {
+        fprintf(stderr, "waiter took a lock a paused holder still has (%s)\n",
+                releasing ? "release" : "acquire");
+        sem_post(&region->sem);
         return -1;
     }
-    if (sem_getvalue(&region->sem, &sem_value) != 0 || sem_value != 1 ||
-        atomic_load(&region->owner_pid) != 0) {
-        fprintf(stderr, "after recovery sem=%d owner=%zu, want 1 and 0\n",
-                sem_value, atomic_load(&region->owner_pid));
+    sem_post(&region->sem);  /* the holder resumes and releases */
+    if (wait_child_bounded(probe, TEST_TIMEOUT_MS, &status) != 0 ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        kill_and_reap(probe);
         return -1;
+    }
+    return expect_lock_free(releasing ? "after release pause" : "after acquire pause");
+}
+
+static void *lock_loop(void *unused) {
+    (void)unused;
+    for (;;) {
+        lock_shrreg();
+        unlock_shrreg();
+    }
+    return NULL;
+}
+
+/* exit() with other threads taking and releasing the lock must leave it free. */
+static int test_exit_with_busy_threads(void) {
+    for (int round = 0; round < 20; round++) {
+        int status;
+        pid_t child = fork();
+
+        if (child < 0) return -1;
+        if (child == 0) {
+            pthread_t threads[8];
+            ensure_initialized();
+            for (int i = 0; i < 8; i++) pthread_create(&threads[i], NULL, lock_loop, NULL);
+            sleep_ms(20 + round);
+            exit(0);
+        }
+        if (wait_child_bounded(child, TEST_TIMEOUT_MS * 3, &status) != 0) {
+            kill_and_reap(child);
+            fprintf(stderr, "exit with busy threads hung (round %d)\n", round);
+            return -1;
+        }
+        if (expect_lock_free("after exit with busy threads") != 0) return -1;
     }
     return 0;
 }
@@ -334,7 +355,8 @@ int main(void) {
     }
 
     if (test_clone_child_exit_does_not_drop_parent_lock() != 0 ||
-        test_ownerless_lock_is_recovered() != 0) {
+        test_paused_holder_keeps_lock(0) != 0 || test_paused_holder_keeps_lock(1) != 0 ||
+        test_exit_with_busy_threads() != 0) {
         unlink(cache_path);
         munmap(region, SHARED_REGION_SIZE_MAGIC);
         munmap(state, sizeof(*state));

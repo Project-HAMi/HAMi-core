@@ -58,6 +58,11 @@ static ino_t region_file_ino;
 static atomic_flag postinit_local_lock = ATOMIC_FLAG_INIT;
 static _Thread_local int postinit_lock_held;
 static _Thread_local int shrreg_lock_held;
+/* One thread of the process at a time works the shrreg lock.  exit() keeps
+ * this gate, so no other thread is cut off with the semaphore taken but no
+ * owner recorded (or the owner cleared but the semaphore not posted). */
+static pthread_mutex_t shrreg_gate = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int shrreg_gate_held, shrreg_gate_kept, shrreg_gate_cancel;
 /* This process's own charges, so it can register its slot again after a restore. */
 static struct {
     _Atomic uint64_t total, context_size, module_size, data_size;
@@ -1461,6 +1466,15 @@ void exit_handler() {
             }
         }
     }
+    // Keep the gate until _exit, so no other thread of ours is cut off halfway
+    // through taking or releasing the lock.  Bounded, so a thread stuck
+    // waiting for another process cannot hang the exit.
+    if (!shrreg_gate_held) {
+        struct timespec ts;
+        get_timespec(SEM_WAIT_TIME, &ts);
+        if (pthread_mutex_timedlock(&shrreg_gate, &ts) == 0) shrreg_gate_held = 1;
+    }
+    shrreg_gate_kept = shrreg_gate_held;
 
     // 2. Mark our process slot as exiting (atomic, no lock needed).
     // Keep the PID: atexit runs before the driver tears the context down, so
@@ -1487,10 +1501,27 @@ static void set_shrreg_lock_owner(shared_region_t *region) {
     SEQ_POINT_MARK(SEQ_UPDATE_OWNER_OK);
 }
 
+static int shrreg_gate_enter(int wait) {
+    if (shrreg_gate_held) return 0;
+    if (wait ? pthread_mutex_lock(&shrreg_gate) : pthread_mutex_trylock(&shrreg_gate)) return -1;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &shrreg_gate_cancel);
+    shrreg_gate_held = 1;
+    return 0;
+}
+
+static void shrreg_gate_leave(void) {
+    if (!shrreg_gate_held || shrreg_gate_kept) return;
+    shrreg_gate_held = 0;
+    pthread_mutex_unlock(&shrreg_gate);
+    pthread_setcancelstate(shrreg_gate_cancel, NULL);
+}
+
 static int try_lock_shrreg(void) {
     shared_region_t *region = region_info.shared_region;
+    if (shrreg_gate_enter(0) != 0) return -1;
     SEQ_POINT_MARK(SEQ_BEFORE_ACQUIRE_SEMLOCK);
     if (sem_trywait(&region->sem) != 0) {
+        shrreg_gate_leave();
         return -1;
     }
     SEQ_POINT_MARK(SEQ_ACQUIRE_SEMLOCK_OK);
@@ -1501,7 +1532,7 @@ static int try_lock_shrreg(void) {
 void lock_shrreg() {
     shared_region_t* region = region_info.shared_region;
     int trials = 0;
-    int ownerless_timeouts = 0;
+    shrreg_gate_enter(1);
     while (1) {
         // CRITICAL: Create fresh timeout for each iteration!
         // If created outside loop, timestamp becomes stale after first timeout
@@ -1522,38 +1553,6 @@ void lock_shrreg() {
             if (trials <= 3 || trials % 5 == 0) {  // Log first 3, then every 5th
                 LOG_WARN("Lock shrreg timeout (trial %d/%d), owner=%ld",
                          trials, SEM_WAIT_RETRY_TIMES, current_owner);
-            }
-
-            // A holder killed between sem_timedwait() and recording its pid,
-            // or between clearing owner_pid and sem_post() (exit() of a
-            // multi-threaded process, SIGKILL), leaves the semaphore taken
-            // with no owner.  Live holders cross those gaps at once, so if it
-            // is still ownerless on the next timeout, put the lost token back
-            // and take the lock the normal way.  Claiming owner_pid first
-            // keeps a second waiter from posting too, and the value is read
-            // again under the claim: another waiter may have recovered it.
-            int sem_value = -1;
-            if (current_owner == 0 && sem_getvalue(&region->sem, &sem_value) == 0 &&
-                sem_value == 0) {
-                size_t expected = 0;
-                size_t self = (size_t)getpid();
-                if (++ownerless_timeouts >= 2 &&
-                    atomic_compare_exchange_strong_explicit(&region->owner_pid, &expected, self,
-                                                            memory_order_acq_rel,
-                                                            memory_order_acquire)) {
-                    if (sem_getvalue(&region->sem, &sem_value) == 0 && sem_value == 0) {
-                        LOG_WARN("Lock shrreg has no owner after %d timeouts, releasing it",
-                                 ownerless_timeouts);
-                        sem_post(&region->sem);
-                    }
-                    atomic_compare_exchange_strong_explicit(&region->owner_pid, &self, 0,
-                                                            memory_order_release,
-                                                            memory_order_relaxed);
-                    ownerless_timeouts = 0;
-                    continue;
-                }
-            } else {
-                ownerless_timeouts = 0;
             }
 
             // SIGKILL RECOVERY: Check if owner is dead (the ONLY case where exit cleanup fails)
@@ -1602,6 +1601,7 @@ void unlock_shrreg() {
 
     sem_post(&region->sem);
     SEQ_POINT_MARK(SEQ_RELEASE_SEMLOCK_OK);
+    shrreg_gate_leave();
 }
 
 int lock_postinit() {
@@ -1836,6 +1836,8 @@ void child_reinit_flag() {
     region_info.pid = getpid();
     postinit_lock_held = 0;
     shrreg_lock_held = 0;
+    shrreg_gate = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    shrreg_gate_held = shrreg_gate_kept = 0;
     atomic_flag_clear_explicit(&postinit_local_lock, memory_order_release);
     memset(ctx_activate, 0, sizeof(ctx_activate));
     /* The child may have inherited g_uuid_table_lock held by a thread that does
