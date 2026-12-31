@@ -99,20 +99,20 @@ static int sample_unaccounted_self_bytes(CUdevice dev, int64_t *out,
 #define SAMPLE_NO_POOLS (-2)
 
 /* A sample without pool memory, so pool calls in other threads during a load
- * do not change it. Taken again if the pools moved while it was read. */
+ * do not change it. Taken again if the pools moved or could not be read. */
 static int sample_outside_pools(CUdevice dev, int64_t *out, int64_t *offset,
                                 uint64_t *teardown_gen) {
     for (int i = 0; i < 3; i++) {
         int64_t held, owed, held_after, owed_after, raw;
         if (pool_memory_snapshot(dev, &held, &owed) != 0) {
-            return SAMPLE_NO_POOLS;
+            continue;
         }
         *offset = held - owed;
         if (sample_unaccounted_self_bytes(dev, &raw, teardown_gen) != 0) {
             return -1;
         }
         if (pool_memory_snapshot(dev, &held_after, &owed_after) != 0) {
-            return SAMPLE_NO_POOLS;
+            continue;
         }
         if (held == held_after && owed == owed_after) {
             *out = raw - held + owed;
