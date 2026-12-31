@@ -977,6 +977,7 @@ static CUresult synchronize_context(CUcontext ctx, int explicit_api) {
         return res;
     memory_op_enter();
     graph_synchronized(ctx, NULL, 1, submitted);
+    async_pool_limit_synced();
     memory_op_leave();
     return res;
 }

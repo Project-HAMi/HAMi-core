@@ -142,6 +142,7 @@ uint64_t graph_sync_begin(void) { return 1; }
 void graph_synchronized(CUcontext ctx, CUstream stream, int whole, uint64_t serial) {
     (void)ctx; (void)whole; (void)serial; REQUIRE(stream == seen_stream);
 }
+void async_pool_limit_synced(void) {}
 
 /** Record copy arguments and the forwarded stream. */
 static CUresult native_copy(CUdeviceptr dst, CUdeviceptr src, size_t size, CUstream stream) {

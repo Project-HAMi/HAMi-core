@@ -852,6 +852,29 @@ static void test_free_keeps_fragmented_memory(allocated_list *list) {
     check_u64("final trim refunds all", g_usage[0], 0);
 }
 
+/* A synchronization lets the driver release freed memory past the threshold,
+ * so the charge drops to what the pool still holds. */
+static void test_sync_refunds_released_memory(allocated_list *list) {
+    CUdeviceptr p = 0;
+
+    reset_state(list);
+    g_limit[0] = 100 * MIB;
+    g_pool_threshold[0] = 32 * MIB;
+    g_pool_high[0] = g_pool_reserved[0] = g_pool_live[0] = 64 * MIB;
+    check_eq("sync alloc", cuMemAllocAsync(&p, 64 * MIB, g_stream0), CUDA_SUCCESS);
+    g_pool_live[0] = 0;
+    check_eq("sync free", cuMemFreeAsync(p, g_stream0), CUDA_SUCCESS);
+    check_u64("free before sync stays charged", g_usage[0], 64 * MIB);
+    g_pool_reserved[0] = 32 * MIB;
+    async_pool_limit_synced();
+    check_u64("sync refunds released memory", g_usage[0], 32 * MIB);
+    check_u64("sync aggregate limit", list->limit, 32 * MIB);
+    check_eq("sync does not trim", g_trim_calls, 0);
+    g_pool_reserved[0] = 0;
+    check_eq("sync final trim", cuMemPoolTrimTo(g_pool0_a, 0), CUDA_SUCCESS);
+    check_u64("sync final trim refunds all", g_usage[0], 0);
+}
+
 /* A failed attribute query keeps the charge: the pool may still hold it. */
 static void test_retained_unknown(allocated_list *list) {
     CUdeviceptr p = 0;
@@ -1234,6 +1257,7 @@ int main(void) {
     test_retained_threshold_and_destroy(&async_list);
     test_retained_unknown(&async_list);
     test_free_keeps_fragmented_memory(&async_list);
+    test_sync_refunds_released_memory(&async_list);
     test_partial_reuse(&async_list);
     test_free_after_pool_destroy(&async_list);
     test_retained_trimmed_for_graph(&async_list);

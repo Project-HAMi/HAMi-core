@@ -3169,25 +3169,25 @@ static size_t async_pool_limit_release(CUdevice dev, CUmemoryPool pool, size_t s
 
 /*
  * Refunds what a pool no longer retains after a trim, a lower release
- * threshold, or its destruction (destroyed: it retains nothing). Entries with
- * no live chunk and no charge left are dropped.
+ * threshold, or its destruction (destroyed: it retains nothing). A NULL pool
+ * refreshes every pool that keeps freed memory, after a synchronization.
+ * Entries with no live chunk and no charge left are dropped.
  */
 static void async_pool_limit_refresh(CUmemoryPool pool, int destroyed) {
     size_t refund[CUDA_DEVICE_MAX_COUNT] = {0};
-    size_t retained;
 
-    if (pool == NULL || __atomic_load_n(&async_pool_limits, __ATOMIC_RELAXED) == NULL) {
+    if (__atomic_load_n(&async_pool_limits, __ATOMIC_RELAXED) == NULL) {
         return;
     }
     /* The charge dropped here must reach the shared region. */
     no_cancel_enter();
     pthread_mutex_lock(&async_pool_mutex);
-    retained = destroyed ? 0 : async_pool_retained(pool);
     async_pool_limit_entry **pp = &async_pool_limits;
     while (*pp != NULL) {
         async_pool_limit_entry *cur = *pp;
-        if (cur->pool == pool) {
-            size_t amount = async_pool_limit_settle(cur, retained);
+        if (pool == NULL ? !cur->destroyed && cur->charged > cur->live : cur->pool == pool) {
+            size_t amount = async_pool_limit_settle(
+                cur, destroyed ? 0 : async_pool_retained(cur->pool));
 
             cur->destroyed |= destroyed;
 
@@ -3215,12 +3215,18 @@ static void async_pool_limit_refresh(CUmemoryPool pool, int destroyed) {
 }
 
 void async_pool_limit_trimmed(CUmemoryPool pool) {
-    async_pool_limit_refresh(pool, 0);
+    if (pool != NULL) async_pool_limit_refresh(pool, 0);
 }
 
 void async_pool_limit_forget(CUmemoryPool pool) {
-    seen_pool_remove(pool);  /* mutex is held */
-    async_pool_limit_refresh(pool, 1);
+    if (pool != NULL) {
+        seen_pool_remove(pool);  /* mutex is held */
+        async_pool_limit_refresh(pool, 1);
+    }
+}
+
+void async_pool_limit_synced(void) {
+    async_pool_limit_refresh(NULL, 0);
 }
 
 /*

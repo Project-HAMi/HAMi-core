@@ -134,6 +134,7 @@ void graph_synchronized(CUcontext ctx, CUstream stream, int whole_context,
     EXPECT(memory_op_depth == 1 && !stream && whole_context && submitted == 42);
     synced = ctx;
 }
+void async_pool_limit_synced(void) {}
 int add_gpu_device_memory_usage(int32_t pid, int dev, size_t usage, int type) {
     (void)pid; (void)type;
     if (memory_op_depth == 0) outside_gate = 1;

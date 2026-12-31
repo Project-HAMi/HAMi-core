@@ -21,6 +21,7 @@ CUresult cuStreamSynchronize(CUstream hstream) {
     if (res == CUDA_SUCCESS) {
         memory_op_enter();
         graph_synchronized(NULL, hstream, 0, submitted);
+        async_pool_limit_synced();
         memory_op_leave();
     }
     return res;
