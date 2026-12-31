@@ -507,6 +507,44 @@ static void test_trim_pressure(void) {
     release_device_memory(0, 600 * MIB); clean();
 }
 
+/** Hold a global-mode capture on another thread until the test releases it. */
+static void *hold_global_capture(void *unused) {
+    (void)unused;
+    CUgraph graph;
+    REQUIRE(cuStreamBeginCapture_v2((CUstream)20, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS);
+    pthread_mutex_lock(&submit_gate);
+    capture_ready = 1; pthread_cond_broadcast(&submit_cond);
+    while (!capture_finish) pthread_cond_wait(&submit_cond, &submit_gate);
+    pthread_mutex_unlock(&submit_gate);
+    REQUIRE(cuStreamEndCapture((CUstream)20, &graph) == CUDA_SUCCESS);
+    REQUIRE(cuGraphDestroy(graph) == CUDA_SUCCESS);
+    return NULL;
+}
+
+/** Trim retained backing while another thread holds a global-mode capture. */
+static void test_trim_during_global_capture(void) {
+    CUgraph graph = make_graph();
+    REQUIRE(add(graph, 300, 1, NULL) == CUDA_SUCCESS);
+    CUgraphExec exec = instantiate(graph);
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    reserved = 300 * MIB; gpu_done = 1;
+    destroy(graph, exec);
+    REQUIRE(used == 556 * MIB);
+    pthread_t thread;
+    REQUIRE(pthread_create(&thread, NULL, hold_global_capture, NULL) == 0);
+    pthread_mutex_lock(&submit_gate);
+    while (!capture_ready) pthread_cond_wait(&submit_cond, &submit_gate);
+    pthread_mutex_unlock(&submit_gate);
+    REQUIRE(reserve_device_memory(0, 600 * MIB) == CUDA_SUCCESS);
+    REQUIRE(used == 856 * MIB);
+    release_device_memory(0, 600 * MIB);
+    pthread_mutex_lock(&submit_gate);
+    capture_finish = 1; pthread_cond_broadcast(&submit_cond);
+    pthread_mutex_unlock(&submit_gate);
+    REQUIRE(pthread_join(thread, NULL) == 0);
+    clean();
+}
+
 /** Reject a second live output before Launch, Upload, or parameter-based upload. */
 static void test_output_admission(int mode) {
     CUgraph a = make_graph(), b = make_graph(); CUdeviceptr p, q;
@@ -686,6 +724,7 @@ int main(void) {
     DRIVER(cuGraphExecUpdate, driver_exec_update_legacy);
     DRIVER(cuStreamDestroy_v2, driver_destroy_stream);
     test_persistent_and_pending(); test_trim_pressure(); test_futile_trim();
+    test_trim_during_global_capture();
     for (int mode = 0; mode < 3; mode++) test_output_admission(mode);
     for (int mode = 0; mode < 2; mode++) test_upload_only_output(mode);
     test_upload_then_launch_output();
