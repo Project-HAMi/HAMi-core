@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <semaphore.h>
 #include <unistd.h>
 #include <time.h>
@@ -2157,16 +2158,25 @@ fail:
     exit(EXIT_FAILURE);
 }
 
+static int record_kernel_interval_from_env(void) {
+    const char *value = getenv("RECORD_KERNEL_INTERVAL");
+    if (value == NULL) return 1;
+
+    char *end;
+    errno = 0;
+    long seconds = strtol(value, &end, 10);
+    if (end == value || errno == ERANGE || seconds < 0 || seconds > INT_MAX) return 1;
+    while (isspace((unsigned char)*end)) end++;
+    return *end == '\0' ? (int)seconds : 1;
+}
+
 void initialized() {
     /* A process started from SSH, su -, sudo or cron has no limit variables.
        Load the override file first, so try_create_shrreg() below sees them. */
     load_env_from_file(ENV_OVERRIDE_FILE);
     log_utils_init();  /* the file may set LIBCUDA_LOG_LEVEL */
     pthread_mutex_init(&_kernel_mutex, NULL);
-    char* _record_kernel_interval_env = getenv("RECORD_KERNEL_INTERVAL");
-    if (_record_kernel_interval_env) {
-        _record_kernel_interval = atoi(_record_kernel_interval_env);
-    }
+    _record_kernel_interval = record_kernel_interval_from_env();
     memset(self_used, 0, sizeof(self_used));
     try_create_shrreg();
     init_proc_slot_withlock();

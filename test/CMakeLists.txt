@@ -714,6 +714,8 @@ set_tests_properties(reused_pid_slot PROPERTIES TIMEOUT 20)
 add_test(NAME last_kernel_time
     COMMAND test_last_kernel_time)
 set_tests_properties(last_kernel_time PROPERTIES TIMEOUT 20)
+add_test(NAME last_kernel_interval_invalid COMMAND test_last_kernel_time -1 1)
+add_test(NAME last_kernel_interval_zero COMMAND test_last_kernel_time 0 0)
 
 add_test(NAME app_signal_handlers COMMAND test_app_signal_handlers)
 set_tests_properties(app_signal_handlers PROPERTIES TIMEOUT 20)

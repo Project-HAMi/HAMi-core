@@ -20,6 +20,8 @@
 
 #include "multiprocess/multiprocess_memory_limit.h"
 
+extern int _record_kernel_interval;
+
 static shared_region_t *region;
 static int failures;
 
@@ -66,7 +68,11 @@ static int run_child(int launch) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 3 && setenv("RECORD_KERNEL_INTERVAL", argv[1], 1) != 0) {
+        perror("setenv");
+        return 1;
+    }
     char cache_path[] = "/tmp/hami-last-kernel.XXXXXX";
     int cache_fd = mkstemp(cache_path);
 
@@ -85,6 +91,11 @@ int main(void) {
     log_utils_init();
     uint64_t before_create = (uint64_t)time(NULL);
     ensure_initialized();
+    if (argc == 3) {
+        EXPECT(_record_kernel_interval == atoi(argv[2]),
+               "RECORD_KERNEL_INTERVAL='%s' selected %d, expected %s",
+               argv[1], _record_kernel_interval, argv[2]);
+    }
 
     int fd = open(cache_path, O_RDWR);
     if (fd < 0) {
