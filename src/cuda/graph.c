@@ -919,8 +919,11 @@ static CUresult end_capture(cuda_sym_t end, CUstream stream, CUgraph *graph, int
     if (!ended && graph_capture_info(accounting_stream, &cap, &current_id, &current_graph) == CUDA_SUCCESS)
         ended = cap == CU_STREAM_CAPTURE_STATUS_NONE || (id != 0 && current_id != 0 && id != current_id);
     if (ended) {
-        graph_capture_finish(token);
+        CUgraph target = graph_capture_finish(token);
         graph_capture_end(id, res == CUDA_SUCCESS && graph != NULL ? *graph : NULL);
+        /* A failed capture destroys the graph it recorded into, even one
+         * cuStreamBeginCaptureToGraph was given, with its memory nodes. */
+        if (res != CUDA_SUCCESS && target != NULL) graph_release(target);
     }
     pthread_mutex_unlock(&mutex);
     module_graph_leave();
