@@ -95,6 +95,29 @@ static void release_half(void) {
     release_device_memory(0, LIMIT / 2);
 }
 
+/* Capture only the reservation, so a failed expectation still goes to stderr. */
+static int reserve_and_check_log(size_t bytes, int expected_errors) {
+    FILE *log = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    if (log == NULL || saved < 0 || dup2(fileno(log), STDERR_FILENO) < 0)
+        exit(1);
+    int ret = reserve_device_memory(0, bytes);
+    fflush(stderr);
+    if (dup2(saved, STDERR_FILENO) < 0)
+        exit(1);
+    close(saved);
+
+    char line[512];
+    int errors = 0;
+    rewind(log);
+    while (fgets(line, sizeof(line), log) != NULL) {
+        if (strstr(line, "Device 0 OOM") != NULL) errors++;
+    }
+    fclose(log);
+    expect("OOM log lines per reservation", errors, expected_errors);
+    return ret;
+}
+
 int main(void) {
     char cache_path[] = "/tmp/hami-limit-refusals.XXXXXX";
     int cache_fd = mkstemp(cache_path);
@@ -136,7 +159,7 @@ int main(void) {
 
     /* Each refused call counts once, on the GPU its UUID names, whatever its
      * retries; never on the CUDA index the map gives. */
-    expect("reserve over limit", reserve_device_memory(0, LIMIT) != 0, 1);
+    expect("reserve over limit", reserve_and_check_log(LIMIT, 1) != 0, 1);
     expect("refusals after reserve", refusals(2), 1);
     expect("CUDA index untouched", refusals(0), 0);
     expect("oom_check over limit", oom_check(0, LIMIT), 1);
@@ -147,7 +170,7 @@ int main(void) {
 
     /* A call that the reclaim hook lets through on retry is not counted. */
     allocator_set_reclaim_hook(release_half);
-    expect("reserve after reclaim", reserve_device_memory(0, LIMIT * 3 / 4), 0);
+    expect("reserve after reclaim", reserve_and_check_log(LIMIT * 3 / 4, 0), 0);
     allocator_set_reclaim_hook(NULL);
     expect("refusals after reclaim", refusals(2), 3);
     release_device_memory(0, LIMIT * 3 / 4);

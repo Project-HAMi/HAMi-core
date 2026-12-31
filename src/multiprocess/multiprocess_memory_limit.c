@@ -2327,6 +2327,8 @@ void count_memory_refusal(int cudadev) {
 
     if (region == NULL || cudadev < 0 || cudadev >= CUDA_DEVICE_MAX_COUNT)
         return;
+    /* Log the final refusal once, even if the NVML index is unknown. */
+    LOG_ERROR("Device %d OOM (memory limit %" PRIu64 " bytes)", cudadev, region->limit[cudadev]);
     dev = refusal_device_index(cudadev);
     if (dev >= CUDA_DEVICE_MAX_COUNT)
         return;
