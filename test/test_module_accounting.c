@@ -2580,6 +2580,29 @@ static int test_pool_release_during_load(void) {
     return 0;
 }
 
+/* A cuMemAlloc block freed with cuMemFreeAsync during a load is refunded at
+ * once, but the driver can keep it past the load. */
+static int test_nonpool_free_during_load(void) {
+    CUdeviceptr ptr = 0x5000000;
+    CUmodule mod = NULL;
+    void *worker_ret = NULL;
+
+    REQUIRE(reserve_device_memory(TEST_DEV, 32 * MIB) == CUDA_SUCCESS);
+    REQUIRE(add_chunk_only(ptr, 32 * MIB, TEST_DEV) == 0);
+    fake_nvml_used += 32 * MIB;
+    next_module_size = 64 * MIB;
+    spawn_async_free_during_load = ptr;
+    CUresult res = cuModuleLoadData(&mod, "nonpool_free");
+    spawn_async_free_during_load = 0;
+    REQUIRE(pthread_join(midload_worker, &worker_ret) == 0 && worker_ret == NULL);
+    fake_nvml_used -= 32 * MIB;
+    REQUIRE(res == CUDA_SUCCESS);
+    REQUIRE(current_module_size() == 64 * MIB);
+    REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    return 0;
+}
+
 /* 16 (B6): check_oom() trimming retained graph pool must stay inside
  * memory_op_enter so trim and rebalance cannot split across a module sample. */
 static int test_b6_check_oom_trim_atomic(void) {
@@ -5342,6 +5365,7 @@ static int run_tests(void) {
     extra_fails += run_isolated_case(test_async_alloc_not_held_by_slow_load,
                                      "async_alloc_not_held_by_slow_load");
     extra_fails += run_isolated_case(test_pool_release_during_load, "pool_release_during_load");
+    extra_fails += run_isolated_case(test_nonpool_free_during_load, "nonpool_free_during_load");
 #if CUDA_VERSION >= 12000
     extra_fails += run_isolated_case(test_l1_eager_library_load, "l1_eager_library_load");
     extra_fails += run_isolated_case(test_l2_eager_library_over_limit,

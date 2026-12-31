@@ -197,8 +197,8 @@ static pthread_mutex_t mod_graph_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mod_graph_cond = PTHREAD_COND_INITIALIZER;
 static int mod_graph_inflight = 0;
 static int mod_graph_quiesced = 0;
-/* Loads whose samples leave pool memory out: only calls that can place
- * memory in no pool wait for them (module_graph_enter_whole_load). */
+/* Loads whose samples leave pool memory out: only calls that can place or
+ * free memory in no pool wait for them (module_graph_enter_whole_load). */
 static int mod_graph_loads_open = 0;
 /* A device used more pools than are read: pool calls wait for open loads. */
 static int mod_graph_pools_unread = 0;
@@ -1060,7 +1060,11 @@ int remove_chunk_async(
 
 /** Keep asynchronous free tracking within the capture transition lock. */
 int free_raw_async(CUdeviceptr dptr, CUstream hStream) {
-    module_graph_enter();
+    pthread_mutex_lock(&mutex);
+    int pooled = allocated_list_find(device_allocasync, dptr) != NULL;
+    pthread_mutex_unlock(&mutex);
+    /* The driver can release a cuMemAlloc block after the refund here. */
+    module_graph_enter_gate(!pooled);
     memory_op_enter();
     graph_charge_entry *entry = graph_free_begin(dptr);
     pthread_mutex_lock(&mutex);
