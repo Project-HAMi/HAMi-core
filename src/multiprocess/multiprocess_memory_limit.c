@@ -2077,7 +2077,11 @@ void try_create_shrreg() {
         LOG_ERROR("Fail to map shrreg %s: errno=%d", shr_reg_file, errno);
         goto fail;
     }
-    if (lockf(fd, F_LOCK, SHARED_REGION_SIZE_MAGIC) != 0) {
+    int locked;
+    do {
+        locked = lockf(fd, F_LOCK, SHARED_REGION_SIZE_MAGIC);
+    } while (locked != 0 && errno == EINTR);
+    if (locked != 0) {
         LOG_ERROR("Fail to lock shrreg %s: errno=%d", shr_reg_file, errno);
         goto fail;
     }

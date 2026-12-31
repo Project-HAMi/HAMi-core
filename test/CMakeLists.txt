@@ -75,6 +75,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_limit_env_parsing"
             OR TEST_TARGET_NAME STREQUAL "test_override_env"
             OR TEST_TARGET_NAME STREQUAL "test_slurm_job_cache"
+            OR TEST_TARGET_NAME STREQUAL "test_cache_lock_signal"
             OR TEST_TARGET_NAME STREQUAL "test_pid_discovery"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_lookup"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_init"
@@ -157,6 +158,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 OR TEST_TARGET_NAME STREQUAL "test_app_signal_handlers"
                 OR TEST_TARGET_NAME STREQUAL "test_nvml_map_restore_retry"
                 OR TEST_TARGET_NAME STREQUAL "test_slurm_job_cache"
+                OR TEST_TARGET_NAME STREQUAL "test_cache_lock_signal"
                 OR TEST_TARGET_NAME STREQUAL "test_core_nocuda")
             # A file nothing creates, so no override can move the cache path
             # this test inspects.
@@ -501,6 +503,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_limit_env_parsing"
             OR TEST_TARGET_NAME STREQUAL "test_override_env"
             OR TEST_TARGET_NAME STREQUAL "test_slurm_job_cache"
+            OR TEST_TARGET_NAME STREQUAL "test_cache_lock_signal"
             OR TEST_TARGET_NAME STREQUAL "test_pid_discovery"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_lookup"
             OR TEST_TARGET_NAME STREQUAL "test_hostpid_broker_init"
@@ -653,6 +656,11 @@ set_tests_properties(override_env PROPERTIES TIMEOUT 20)
 add_test(NAME slurm_job_cache
     COMMAND test_slurm_job_cache)
 set_tests_properties(slurm_job_cache PROPERTIES TIMEOUT 20)
+
+# A signal that interrupts the wait for the cache file lock must not end the app.
+add_test(NAME cache_lock_signal
+    COMMAND test_cache_lock_signal)
+set_tests_properties(cache_lock_signal PROPERTIES TIMEOUT 20)
 
 # Opening a directory for append fails even as root. Invalid overrides must
 # still fall back to the global SM limit in FILEDEBUG builds.
