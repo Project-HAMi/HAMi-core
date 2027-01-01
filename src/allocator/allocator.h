@@ -276,12 +276,13 @@ CUresult module_charge_library_resident(CUmodule handle, CUcontext ctx, cuuint64
 void module_release_unloaded(CUmodule handle);
 /* A placement whose post-call sample failed, charged by the next sample on
  * its device; resolve returns what it charged (src/allocator/allocator.c).
- * A pool-adjusted baseline (pooled) is resolved against the pool-adjusted
- * sample when the caller has one (have_adjusted), and against the raw sample
- * otherwise. */
+ * A pool-adjusted baseline (pooled) is resolved only against the
+ * pool-adjusted sample (have_adjusted); without one the record stays
+ * pending. */
 void module_pending_set(CUdevice dev, CUmodule handle, const void *kernel, CUcontext ctx,
                         cuuint64_t ctx_id, int every_context, int64_t before, int pooled,
-                        int64_t pools_offset, void *record);
+                        void *record);
+int module_pending_is_pooled(CUdevice dev);
 size_t module_pending_resolve(CUdevice dev, int have_adjusted, int64_t now_adjusted,
                               int64_t now_raw);
 /* Whether the driver loads modules eagerly (src/cuda/event.c). */

@@ -3979,7 +3979,6 @@ typedef struct {
     cuuint64_t ctx_id;
     int every_context;      /* an eager load, split among the device's contexts */
     int pooled;             /* before is pool-adjusted */
-    int64_t pools_offset;   /* before + pools_offset is the raw baseline */
     int64_t before;
     module_alloc_entry_t *record;
 } module_pending_t;
@@ -4576,7 +4575,7 @@ void module_context_placed(CUcontext ctx, cuuint64_t id, CUdevice dev, void *rec
 
 void module_pending_set(CUdevice dev, CUmodule handle, const void *kernel, CUcontext ctx,
                         cuuint64_t ctx_id, int every_context, int64_t before, int pooled,
-                        int64_t pools_offset, void *record) {
+                        void *record) {
     if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT || handle == NULL) {
         free(record);
         return;
@@ -4587,10 +4586,19 @@ void module_pending_set(CUdevice dev, CUmodule handle, const void *kernel, CUcon
     lock_module_list();
     module_alloc_entry_t *old = module_pending[dev].record;
     module_pending[dev] = (module_pending_t){1, handle, kernel, ctx, ctx_id, every_context,
-                                             pooled, pools_offset, before,
-                                             (module_alloc_entry_t *)record};
+                                             pooled, before, (module_alloc_entry_t *)record};
     pthread_mutex_unlock(&module_list_mutex);
     free(old);
+}
+
+int module_pending_is_pooled(CUdevice dev) {
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
+        return 0;
+    }
+    lock_module_list();
+    int pooled = module_pending[dev].active && module_pending[dev].pooled;
+    pthread_mutex_unlock(&module_list_mutex);
+    return pooled;
 }
 
 size_t module_pending_resolve(CUdevice dev, int have_adjusted, int64_t now_adjusted,
@@ -4600,27 +4608,20 @@ size_t module_pending_resolve(CUdevice dev, int have_adjusted, int64_t now_adjus
     }
     lock_module_list();
     module_pending_t p = module_pending[dev];
+    /* A pool-adjusted baseline needs a pool-adjusted sample. Its saved state
+     * cannot be converted with a raw sample once the pool moves, so keep it
+     * pending until a sample without pool memory is available. */
+    if (p.active && p.pooled && !have_adjusted) {
+        pthread_mutex_unlock(&module_list_mutex);
+        return 0;
+    }
     memset(&module_pending[dev], 0, sizeof(module_pending[dev]));
     pthread_mutex_unlock(&module_list_mutex);
     if (!p.active) {
         return 0;
     }
-    /* Resolve in the domain the baseline was stored in: a pool-adjusted
-     * baseline against the pool-adjusted sample when the caller has one,
-     * otherwise against the raw sample with the pool offset it saw when the
-     * placement failed. */
-    int64_t now;
-    int64_t before;
-    if (p.pooled && have_adjusted) {
-        now = now_adjusted;
-        before = p.before;
-    } else if (p.pooled) {
-        now = now_raw;
-        before = p.before + p.pools_offset;
-    } else {
-        now = now_raw;
-        before = p.before;
-    }
+    int64_t now = p.pooled ? now_adjusted : now_raw;
+    int64_t before = p.before;
     size_t size = now > before ? (size_t)(now - before) : 0;
     if (size > 0 && p.every_context) {
         if (p.ctx == NULL) {

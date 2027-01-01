@@ -195,6 +195,9 @@ static int during_load_ok;            /* it was through before the load ended */
 static int sync_releases_pool;
 /* Pool current-backing reads fail until the next library load starts. */
 static int fail_pool_snapshot_until_load;
+/* Fail the next N pool current-backing reads (one sample_outside_pools call
+ * makes up to three), so only that sampling call falls back to raw. */
+static int fail_pool_snapshot_reads;
 static int fake_capturing;
 static cuuint64_t fake_capture_id;
 static CUgraph fake_capture_graph;
@@ -1142,9 +1145,14 @@ static CUresult stub_device_get_mempool(CUmemoryPool *pool, CUdevice dev) {
 static CUresult stub_mempool_get_attr(CUmemoryPool pool,
                                       CUmemPool_attribute attr, void *value) {
     (void)pool;
-    if (fail_pool_snapshot_until_load &&
-        attr == CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT) {
-        return CUDA_ERROR_UNKNOWN;
+    if (attr == CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT) {
+        if (fail_pool_snapshot_reads > 0) {
+            fail_pool_snapshot_reads--;
+            return CUDA_ERROR_UNKNOWN;
+        }
+        if (fail_pool_snapshot_until_load) {
+            return CUDA_ERROR_UNKNOWN;
+        }
     }
     if (attr == CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH ||
         attr == CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT) {
@@ -2691,6 +2699,7 @@ static void reset_fake_libraries(void) {
     fail_sample_after_launch = 0;
     fail_sample_after_lib_load = 0;
     fail_pool_snapshot_until_load = 0;
+    fail_pool_snapshot_reads = 0;
     fail_next_library_unload = 0;
     launch_calls = 0;
     kernel_get_function_calls = 0;
@@ -3935,12 +3944,14 @@ static int test_l34_eager_load_raw_baseline_after_pool_release(void) {
     return 0;
 }
 
-/* L35/L36/L37: an eager load of 128 MiB whose post-load sample fails while a
- * stream sync has released the pool's 32 MiB backing is resolved by the next
- * module load, with the sync's refund before or after that resolution. Either
- * way the library is charged only the 128 MiB it placed. L37 also makes that
- * next module load unable to read pool snapshots, so it resolves from raw
- * samples. */
+/* L35/L36/L37/L39/L40: an eager load of 128 MiB whose post-load sample fails
+ * while a stream sync has released the pool's 32 MiB backing is resolved by
+ * the next module load, with the sync's refund before or after that
+ * resolution. Either way the library is charged only the 128 MiB it placed.
+ * raw_resolver: 1 falls back to a raw baseline (the resolver then re-reads
+ * pool snapshots to obtain its pool-adjusted resolution sample), 2 keeps pool
+ * snapshots unavailable so the pool-adjusted record stays pending until a
+ * later sample can resolve it. */
 static int eager_pending_pool_refund_case(int refund_before_resolve, int raw_resolver) {
     REQUIRE(set_current_device_memory_limit(TEST_DEV, 1024 * MIB) == 0);
     reset_fake_libraries();
@@ -3999,12 +4010,25 @@ static int eager_pending_pool_refund_case(int refund_before_resolve, int raw_res
     }
     CUmodule mod = NULL;
     next_module_size = 32 * MIB;
-    fail_pool_snapshot_until_load = raw_resolver;
+    if (raw_resolver == 1) {
+        fail_pool_snapshot_reads = 3;
+    } else if (raw_resolver == 2) {
+        fail_pool_snapshot_until_load = 1;
+    }
     REQUIRE(cuModuleLoad(&mod, "next.cubin") == CUDA_SUCCESS && mod != NULL);
+    fail_pool_snapshot_reads = 0;
     fail_pool_snapshot_until_load = 0;
+    if (raw_resolver == 2) {
+        /* No pool-adjusted sample for this resolution: the library stays
+         * pending instead of being charged from a stale pool offset. */
+        REQUIRE(library_charge() == 32 * MIB);
+        REQUIRE(cuCtxSetLimit(CU_LIMIT_PRINTF_FIFO_SIZE, 64 * 1024) == CUDA_SUCCESS);
+    }
     /* The library is charged the 128 MiB it placed and the module 32 MiB. */
     LOG_WARN("l3%c: charge=%zu MiB",
-             raw_resolver ? '7' : (refund_before_resolve ? '5' : '6'),
+             raw_resolver == 2 ? '0'
+               : raw_resolver ? (refund_before_resolve ? '9' : '7')
+                              : (refund_before_resolve ? '5' : '6'),
              (size_t)(library_charge() / MIB));
     REQUIRE(library_charge() == (128 + 32) * MIB);
     if (!refund_before_resolve) {
@@ -4040,6 +4064,14 @@ static int test_l37_eager_pending_raw_resolver(void) {
     return eager_pending_pool_refund_case(0, 1);
 }
 
+static int test_l39_eager_pending_raw_resolver_after_refund(void) {
+    return eager_pending_pool_refund_case(1, 1);
+}
+
+static int test_l40_pooled_pending_defers_without_pool_snapshot(void) {
+    return eager_pending_pool_refund_case(1, 2);
+}
+
 typedef struct {
     CUmodule *mod;
     CUresult res;
@@ -4051,11 +4083,12 @@ static void *pending_module_load_worker(void *arg) {
     return NULL;
 }
 
-/* L38: a module load's post-load sample fails while another thread's stream
- * sync has released the pool's 32 MiB backing (its charge still on the
+/* L38/L41: a module load's post-load sample fails while another thread's
+ * stream sync has released the pool's 32 MiB backing (its charge still on the
  * books), so the pending baseline is pool-adjusted. The next cuCtxSetLimit
- * samples raw; it must still charge the module the 128 MiB it placed. */
-static int test_l38_module_pending_raw_limit_resolver(void) {
+ * samples raw; it must still charge the module the 128 MiB it placed, also
+ * when the sync's refund lands before the resolution. */
+static int module_pending_raw_limit_resolver_case(int refund_before_resolve) {
     REQUIRE(set_current_device_memory_limit(TEST_DEV, 1024 * MIB) == 0);
     reset_fake_libraries();
     primary_refcount = 0;
@@ -4096,7 +4129,7 @@ static int test_l38_module_pending_raw_limit_resolver(void) {
     }
     pthread_mutex_unlock(&inflight_gate);
 
-    /* The post-load sample fails; its pool snapshot still gave the offset. */
+    /* The post-load sample fails while the pool-adjusted baseline is kept. */
     fail_next_nvml_sample = 1;
     pthread_mutex_lock(&inflight_gate);
     post_load_mem_op_held = 1;
@@ -4107,16 +4140,26 @@ static int test_l38_module_pending_raw_limit_resolver(void) {
     /* The module is resident and pending on its pool-adjusted baseline. */
     REQUIRE(current_module_size() == 0);
 
-    /* cuCtxSetLimit samples raw: it still charges the module 128 MiB. */
+    if (refund_before_resolve) {
+        pthread_mutex_lock(&inflight_gate);
+        stream_sync_hold = 0;
+        pthread_cond_broadcast(&inflight_cond);
+        pthread_mutex_unlock(&inflight_gate);
+        void *sync_ret = NULL;
+        REQUIRE(pthread_join(syncer, &sync_ret) == 0 && sync_ret == NULL);
+    }
+    /* cuCtxSetLimit samples raw; resolving takes a pool-adjusted sample. */
     REQUIRE(cuCtxSetLimit(CU_LIMIT_PRINTF_FIFO_SIZE, 64 * 1024) == CUDA_SUCCESS);
     REQUIRE(current_module_size() == 128 * MIB);
 
-    pthread_mutex_lock(&inflight_gate);
-    stream_sync_hold = 0;
-    pthread_cond_broadcast(&inflight_cond);
-    pthread_mutex_unlock(&inflight_gate);
-    void *sync_ret = NULL;
-    REQUIRE(pthread_join(syncer, &sync_ret) == 0 && sync_ret == NULL);
+    if (!refund_before_resolve) {
+        pthread_mutex_lock(&inflight_gate);
+        stream_sync_hold = 0;
+        pthread_cond_broadcast(&inflight_cond);
+        pthread_mutex_unlock(&inflight_gate);
+        void *sync_ret = NULL;
+        REQUIRE(pthread_join(syncer, &sync_ret) == 0 && sync_ret == NULL);
+    }
     REQUIRE(current_module_size() == 128 * MIB);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == 128 * MIB);
     REQUIRE(fake_nvml_used == 128 * MIB);
@@ -4126,6 +4169,14 @@ static int test_l38_module_pending_raw_limit_resolver(void) {
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
     REQUIRE(fake_nvml_used == 0);
     return 0;
+}
+
+static int test_l38_module_pending_raw_limit_resolver(void) {
+    return module_pending_raw_limit_resolver_case(0);
+}
+
+static int test_l41_module_pending_raw_limit_resolver_after_refund(void) {
+    return module_pending_raw_limit_resolver_case(1);
 }
 
 /* L11: a load with no current context (a runtime loading before its context
@@ -5742,6 +5793,12 @@ static int run_tests(void) {
                                      "l37_eager_pending_raw_resolver");
     extra_fails += run_isolated_case(test_l38_module_pending_raw_limit_resolver,
                                      "l38_module_pending_raw_limit_resolver");
+    extra_fails += run_isolated_case(test_l39_eager_pending_raw_resolver_after_refund,
+                                     "l39_eager_pending_raw_resolver_after_refund");
+    extra_fails += run_isolated_case(test_l40_pooled_pending_defers_without_pool_snapshot,
+                                     "l40_pooled_pending_defers_without_pool_snapshot");
+    extra_fails += run_isolated_case(test_l41_module_pending_raw_limit_resolver_after_refund,
+                                     "l41_module_pending_raw_limit_resolver_after_refund");
 #if CUDA_VERSION >= 12040
     extra_fails += run_isolated_case(test_l13_enumerated_kernels, "l13_enumerated_kernels");
 #endif

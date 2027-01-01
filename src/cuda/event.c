@@ -124,6 +124,23 @@ static int sample_outside_pools(CUdevice dev, int64_t *out, int64_t *offset,
     return SAMPLE_NO_POOLS;
 }
 
+/* Resolves the device's pending placement against the sample just taken.
+ * A pool-adjusted pending baseline cannot be resolved from a raw sample, so
+ * when the sample was raw take a pool-adjusted one for the resolution and
+ * leave the record pending if none can be taken. */
+static size_t resolve_pending_charge(CUdevice dev, int have_adjusted, int64_t now_adjusted,
+                                     int64_t now_raw) {
+    if (!have_adjusted && module_pending_is_pooled(dev)) {
+        int64_t adjusted = 0;
+        int64_t offset = 0;
+        if (sample_outside_pools(dev, &adjusted, &offset, NULL) == 0) {
+            have_adjusted = 1;
+            now_adjusted = adjusted;
+        }
+    }
+    return module_pending_resolve(dev, have_adjusted, now_adjusted, now_raw);
+}
+
 /* A limit change retries a failed sample, so one dropped reading does not
  * leave the change unmeasured. */
 #define LIMIT_SAMPLE_ATTEMPTS 3
@@ -187,7 +204,7 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int open
             /* An earlier placement on this device whose own sample failed is
              * charged first, and its bytes leave this baseline. */
             int64_t now_raw = pooled ? scope->before + scope->pools_offset : scope->before;
-            scope->before -= (int64_t)module_pending_resolve(scope->dev, pooled, scope->before,
+            scope->before -= (int64_t)resolve_pending_charge(scope->dev, pooled, scope->before,
                                                              now_raw);
             if (scope->kernel != NULL &&
                 !module_kernel_unused(scope->kernel, scope->ctx, &scope->library)) {
@@ -308,12 +325,6 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
         rc = sample_outside_pools(scope->dev, &after, &offset, NULL);
         module_graph_load_open(0);
         scope->load_open = 0;
-        if (rc == -1) {
-            /* A raw resolver compares against the raw baseline, which is the
-             * pool-adjusted one plus the offset the pool had around this
-             * sample. */
-            scope->pools_offset = offset;
-        }
     }
     if (rc == SAMPLE_NO_POOLS) {
         rc = sample_unaccounted_self_bytes(scope->dev, &after, NULL);
@@ -338,7 +349,7 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
         scope->record = NULL;
         module_pending_set(scope->dev, (CUmodule)handle, scope->kernel, scope->ctx,
                            scope->ctx_id, 0, scope->before + (int64_t)heap, scope->pooled,
-                           scope->pools_offset, record);
+                           record);
     }
     if (scope->kernel != NULL) {
         /* Marked under the load lock, so no other thread samples it too. */
@@ -779,12 +790,6 @@ static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
         int rc;
         if (e->pooled[i]) {
             rc = sample_outside_pools(e->ctx[i].dev, &after, &offset, NULL);
-            if (rc == -1) {
-                /* A raw resolver compares against the raw baseline, which is
-                 * the pool-adjusted one plus the offset the pool had around
-                 * this sample. */
-                e->pools_offset[i] = offset;
-            }
             if (rc == SAMPLE_NO_POOLS) {
                 rc = sample_unaccounted_self_bytes(e->ctx[i].dev, &after, NULL);
                 e->before[i] += e->pools_offset[i];
@@ -841,8 +846,7 @@ static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
             if (e->sampled[j] && !measured[j]) {
                 /* The next sample on that device charges it. */
                 module_pending_set(e->ctx[j].dev, (CUmodule)lib, NULL, e->ctx[j].ctx,
-                                   e->ctx[j].id, 1, e->before[j], e->pooled[j],
-                                   e->pools_offset[j], NULL);
+                                   e->ctx[j].id, 1, e->before[j], e->pooled[j], NULL);
             }
         }
     }
@@ -888,7 +892,7 @@ static CUresult load_library_eager(CUlibrary *library, CUresult (*call)(void *),
         e.sampled[i] = rc == 0;
         if (e.sampled[i]) {
             int64_t now_raw = e.pooled[i] ? e.before[i] + e.pools_offset[i] : e.before[i];
-            e.before[i] -= (int64_t)module_pending_resolve(e.ctx[i].dev, e.pooled[i],
+            e.before[i] -= (int64_t)resolve_pending_charge(e.ctx[i].dev, e.pooled[i],
                                                            e.before[i], now_raw);
         } else {
             LOG_WARN("failed to sample pre-load GPU memory on dev=%d, skipping its library accounting",
