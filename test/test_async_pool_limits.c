@@ -918,6 +918,32 @@ static void test_partial_reuse(allocated_list *list) {
     check_u64("partial trim refunds all", g_usage[0], 0);
 }
 
+/* Idle memory that can serve a request is not trimmed for it, even when the
+ * quota left is smaller than the request. If the pool grows anyway, the trim
+ * makes room for the growth. */
+static void test_reuse_before_trim(allocated_list *list) {
+    CUdeviceptr p = 0;
+
+    reset_state(list);
+    g_limit[0] = 100 * MIB;
+    g_pool_reserved[0] = g_pool_live[0] = 60 * MIB;
+    check_eq("reuse first alloc", cuMemAllocAsync(&p, 60 * MIB, g_stream0), CUDA_SUCCESS);
+    g_pool_live[0] = 0;
+    check_eq("reuse first free", cuMemFreeAsync(p, g_stream0), CUDA_SUCCESS);
+    g_pool_live[0] = 60 * MIB;
+    check_eq("reuse second alloc", cuMemAllocAsync(&p, 60 * MIB, g_stream0), CUDA_SUCCESS);
+    check_eq("reuse does not trim", g_trim_calls, 0);
+    check_u64("reuse not charged again", g_usage[0], 60 * MIB);
+    g_pool_live[0] = 0;
+    check_eq("reuse second free", cuMemFreeAsync(p, g_stream0), CUDA_SUCCESS);
+
+    g_pool_live[0] = 50 * MIB;
+    g_pool0_grows_to = 110 * MIB;
+    check_eq("grown pool alloc", cuMemAllocAsync(&p, 50 * MIB, g_stream0), CUDA_SUCCESS);
+    check_eq("grown pool trimmed", g_trim_calls, 1);
+    check_u64("grown pool charged for what it holds", g_usage[0], 50 * MIB);
+}
+
 /* A chunk freed after its pool was destroyed does not query the pool. */
 static void test_free_after_pool_destroy(allocated_list *list) {
     CUmemPoolProps props = {0};
@@ -1259,6 +1285,7 @@ int main(void) {
     test_free_keeps_fragmented_memory(&async_list);
     test_sync_refunds_released_memory(&async_list);
     test_partial_reuse(&async_list);
+    test_reuse_before_trim(&async_list);
     test_free_after_pool_destroy(&async_list);
     test_retained_trimmed_for_graph(&async_list);
     test_retained_edge_cases(&async_list);
