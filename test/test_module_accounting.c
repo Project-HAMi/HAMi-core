@@ -3804,6 +3804,74 @@ static int test_l32_loads_not_starved_by_context_churn(void) {
     return 0;
 }
 
+/* L33: an eager library load stays exact when another thread's stream sync
+ * releases retained pool memory between its pre-load and post-load samples. */
+static void *stream_sync_paused_worker(void *arg) {
+    (void)arg;
+    return (void *)(uintptr_t)(cuStreamSynchronize((CUstream)(uintptr_t)0x1) != CUDA_SUCCESS);
+}
+
+static int test_l33_eager_load_pool_release_during_load(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 1024 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext a = NULL;
+    REQUIRE(cuCtxCreate_v2(&a, 0, TEST_DEV) == CUDA_SUCCESS);
+
+    CUstream s = (CUstream)(uintptr_t)0x2;
+    CUdeviceptr ptr = 0;
+    REQUIRE(allocate_async_raw(&ptr, 32 * MIB, s) == CUDA_SUCCESS);
+    REQUIRE(free_raw_async(ptr, s) == CUDA_SUCCESS);
+    sync_releases_pool = 1;
+    lib_load_size = 128 * MIB;
+    lib_load_wait_after_place = 1;
+    pthread_mutex_lock(&lib_load_gate);
+    lib_load_hold = 1;
+    pthread_mutex_unlock(&lib_load_gate);
+    pthread_mutex_lock(&inflight_gate);
+    stream_sync_hold = 1;
+    stream_sync_entered = 0;
+    pthread_mutex_unlock(&inflight_gate);
+
+    pthread_t loader, syncer;
+    REQUIRE(pthread_create(&loader, NULL, eager_load_thread, a) == 0);
+    pthread_mutex_lock(&lib_load_gate);
+    while (!lib_load_inside) {
+        pthread_cond_wait(&lib_load_cond, &lib_load_gate);
+    }
+    pthread_mutex_unlock(&lib_load_gate);
+    REQUIRE(pthread_create(&syncer, NULL, stream_sync_paused_worker, NULL) == 0);
+    pthread_mutex_lock(&inflight_gate);
+    while (!stream_sync_entered) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+
+    pthread_mutex_lock(&lib_load_gate);
+    lib_load_hold = 0;
+    pthread_cond_broadcast(&lib_load_cond);
+    pthread_mutex_unlock(&lib_load_gate);
+    void *lib = NULL;
+    REQUIRE(pthread_join(loader, &lib) == 0 && lib != NULL);
+    /* The pool backing left the driver's NVML count while its charge is still
+     * on the books; the load is charged without that difference. */
+    REQUIRE(library_charge() == 128 * MIB);
+
+    pthread_mutex_lock(&inflight_gate);
+    stream_sync_hold = 0;
+    pthread_cond_broadcast(&inflight_cond);
+    pthread_mutex_unlock(&inflight_gate);
+    void *sync_ret = NULL;
+    REQUIRE(pthread_join(syncer, &sync_ret) == 0 && sync_ret == NULL);
+    REQUIRE(library_charge() == 128 * MIB);
+    REQUIRE(cuLibraryUnload((CUlibrary)lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    REQUIRE(fake_nvml_used == 0);
+    return 0;
+}
+
 /* L11: a load with no current context (a runtime loading before its context
  * exists) has nothing to sample and charges nothing here.  It must not start
  * HAMi either: host PID detection sizes the context, and the library the
@@ -5406,6 +5474,8 @@ static int run_tests(void) {
                                      "l31_context_destroy_waits_for_eager_load");
     extra_fails += run_isolated_case(test_l32_loads_not_starved_by_context_churn,
                                      "l32_loads_not_starved_by_context_churn");
+    extra_fails += run_isolated_case(test_l33_eager_load_pool_release_during_load,
+                                     "l33_eager_load_pool_release_during_load");
 #if CUDA_VERSION >= 12040
     extra_fails += run_isolated_case(test_l13_enumerated_kernels, "l13_enumerated_kernels");
 #endif
