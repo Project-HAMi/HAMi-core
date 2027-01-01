@@ -3401,8 +3401,9 @@ static int account_async_chunk(allocated_list_entry *e, size_t size, size_t rese
     seen_pool_add(e->entry->dev, pool);
     ps->destroyed = 0;  /* allocated from, so a new pool with a reused handle */
     if (poollimit > ps->charged) {
-        size_t delta = poollimit - ps->charged;
-        allocsize = delta < size ? delta : size;
+        /* The driver grows a pool by whole blocks, which can be more
+         * than size: charge all of it. */
+        allocsize = poollimit - ps->charged;
         ps->charged += allocsize;
         device_allocasync->limit += allocsize;
     }
