@@ -193,6 +193,8 @@ static int native_load_sleep_us;
 static void *(*during_load)(void *);  /* run in another thread inside the native load */
 static int during_load_ok;            /* it was through before the load ended */
 static int sync_releases_pool;
+/* Pool current-backing reads fail until the next library load starts. */
+static int fail_pool_snapshot_until_load;
 static int fake_capturing;
 static cuuint64_t fake_capture_id;
 static CUgraph fake_capture_graph;
@@ -1140,6 +1142,10 @@ static CUresult stub_device_get_mempool(CUmemoryPool *pool, CUdevice dev) {
 static CUresult stub_mempool_get_attr(CUmemoryPool pool,
                                       CUmemPool_attribute attr, void *value) {
     (void)pool;
+    if (fail_pool_snapshot_until_load &&
+        attr == CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT) {
+        return CUDA_ERROR_UNKNOWN;
+    }
     if (attr == CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH ||
         attr == CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT) {
         *(size_t *)value = fake_pool_reserved_high;
@@ -1255,6 +1261,8 @@ static void lib_load_wait(void) {
 }
 
 static CUresult fake_library_load(CUlibrary *library) {
+    /* Pre-load pool snapshots may be made to fail; the one after succeeds. */
+    fail_pool_snapshot_until_load = 0;
     if (!lib_load_wait_after_place) {
         lib_load_wait();
     }
@@ -2682,6 +2690,7 @@ static void reset_fake_libraries(void) {
     lib_global_size = 0;
     fail_sample_after_launch = 0;
     fail_sample_after_lib_load = 0;
+    fail_pool_snapshot_until_load = 0;
     fail_next_library_unload = 0;
     launch_calls = 0;
     kernel_get_function_calls = 0;
@@ -3870,6 +3879,156 @@ static int test_l33_eager_load_pool_release_during_load(void) {
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
     REQUIRE(fake_nvml_used == 0);
     return 0;
+}
+
+/* L34: when the pre-load pool snapshots fail, the load stays on raw samples
+ * at both ends, so a pool backing release already made before the load is
+ * not charged to it. The stream sync has given the 32 MiB backing back while
+ * its charge is still on the books until the sync returns (held here). */
+static int test_l34_eager_load_raw_baseline_after_pool_release(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 1024 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext a = NULL;
+    REQUIRE(cuCtxCreate_v2(&a, 0, TEST_DEV) == CUDA_SUCCESS);
+
+    CUstream s = (CUstream)(uintptr_t)0x2;
+    CUdeviceptr ptr = 0;
+    REQUIRE(allocate_async_raw(&ptr, 32 * MIB, s) == CUDA_SUCCESS);
+    REQUIRE(free_raw_async(ptr, s) == CUDA_SUCCESS);
+    sync_releases_pool = 1;
+    lib_load_size = 128 * MIB;
+    pthread_mutex_lock(&inflight_gate);
+    stream_sync_hold = 1;
+    stream_sync_entered = 0;
+    pthread_mutex_unlock(&inflight_gate);
+    pthread_t syncer;
+    REQUIRE(pthread_create(&syncer, NULL, stream_sync_paused_worker, NULL) == 0);
+    pthread_mutex_lock(&inflight_gate);
+    while (!stream_sync_entered) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+
+    /* The pre-load pool snapshots fail; the post-load one succeeds. */
+    fail_pool_snapshot_until_load = 1;
+    CUlibrary lib = NULL;
+    REQUIRE(cuLibraryLoadData(&lib, "fatbin", NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(lib != NULL);
+    LOG_WARN("l34: charge=%zu MiB", (size_t)(library_charge() / MIB));
+    REQUIRE(library_charge() == 128 * MIB);
+
+    pthread_mutex_lock(&inflight_gate);
+    stream_sync_hold = 0;
+    pthread_cond_broadcast(&inflight_cond);
+    pthread_mutex_unlock(&inflight_gate);
+    void *sync_ret = NULL;
+    REQUIRE(pthread_join(syncer, &sync_ret) == 0 && sync_ret == NULL);
+    REQUIRE(library_charge() == 128 * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 128 * MIB);
+    REQUIRE(fake_nvml_used == 128 * MIB);
+    REQUIRE(cuLibraryUnload(lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    REQUIRE(fake_nvml_used == 0);
+    return 0;
+}
+
+/* L35/L36: an eager load of 128 MiB whose post-load sample fails while a
+ * stream sync has released the pool's 32 MiB backing is resolved by the next
+ * module load, with the sync's refund before or after that resolution. Either
+ * way the library is charged only the 128 MiB it placed. */
+static int eager_pending_pool_refund_case(int refund_before_resolve) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 1024 * MIB) == 0);
+    reset_fake_libraries();
+    primary_refcount = 0;
+    fake_loading_mode = CU_MODULE_EAGER_LOADING;
+    CUcontext a = NULL;
+    REQUIRE(cuCtxCreate_v2(&a, 0, TEST_DEV) == CUDA_SUCCESS);
+
+    CUstream s = (CUstream)(uintptr_t)0x2;
+    CUdeviceptr ptr = 0;
+    REQUIRE(allocate_async_raw(&ptr, 32 * MIB, s) == CUDA_SUCCESS);
+    REQUIRE(free_raw_async(ptr, s) == CUDA_SUCCESS);
+    sync_releases_pool = 1;
+    lib_load_size = 128 * MIB;
+    lib_load_wait_after_place = 1;
+    fail_sample_after_lib_load = 1;
+    pthread_mutex_lock(&lib_load_gate);
+    lib_load_hold = 1;
+    lib_load_inside = 0;
+    pthread_mutex_unlock(&lib_load_gate);
+    pthread_mutex_lock(&inflight_gate);
+    stream_sync_hold = 1;
+    stream_sync_entered = 0;
+    pthread_mutex_unlock(&inflight_gate);
+
+    pthread_t loader, syncer;
+    REQUIRE(pthread_create(&loader, NULL, eager_load_thread, a) == 0);
+    pthread_mutex_lock(&lib_load_gate);
+    while (!lib_load_inside) {
+        pthread_cond_wait(&lib_load_cond, &lib_load_gate);
+    }
+    pthread_mutex_unlock(&lib_load_gate);
+    REQUIRE(pthread_create(&syncer, NULL, stream_sync_paused_worker, NULL) == 0);
+    pthread_mutex_lock(&inflight_gate);
+    while (!stream_sync_entered) {
+        pthread_cond_wait(&inflight_cond, &inflight_gate);
+    }
+    pthread_mutex_unlock(&inflight_gate);
+
+    pthread_mutex_lock(&lib_load_gate);
+    lib_load_hold = 0;
+    pthread_cond_broadcast(&lib_load_cond);
+    pthread_mutex_unlock(&lib_load_gate);
+    void *lib = NULL;
+    REQUIRE(pthread_join(loader, &lib) == 0 && lib != NULL);
+    /* The post-load sample failed, so the load is pending on its baseline. */
+    REQUIRE(library_charge() == 0);
+
+    if (refund_before_resolve) {
+        pthread_mutex_lock(&inflight_gate);
+        stream_sync_hold = 0;
+        pthread_cond_broadcast(&inflight_cond);
+        pthread_mutex_unlock(&inflight_gate);
+        void *sync_ret = NULL;
+        REQUIRE(pthread_join(syncer, &sync_ret) == 0 && sync_ret == NULL);
+    }
+    CUmodule mod = NULL;
+    next_module_size = 32 * MIB;
+    REQUIRE(cuModuleLoad(&mod, "next.cubin") == CUDA_SUCCESS && mod != NULL);
+    /* The library is charged the 128 MiB it placed and the module 32 MiB. */
+    LOG_WARN("l3%c: charge=%zu MiB", refund_before_resolve ? '5' : '6',
+             (size_t)(library_charge() / MIB));
+    REQUIRE(library_charge() == (128 + 32) * MIB);
+    if (!refund_before_resolve) {
+        pthread_mutex_lock(&inflight_gate);
+        stream_sync_hold = 0;
+        pthread_cond_broadcast(&inflight_cond);
+        pthread_mutex_unlock(&inflight_gate);
+        void *sync_ret = NULL;
+        REQUIRE(pthread_join(syncer, &sync_ret) == 0 && sync_ret == NULL);
+    }
+    REQUIRE(library_charge() == (128 + 32) * MIB);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == (128 + 32) * MIB);
+    REQUIRE(fake_nvml_used == (128 + 32) * MIB);
+    REQUIRE(cuModuleUnload(mod) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 128 * MIB);
+    current_ctx = a;
+    REQUIRE(cuLibraryUnload((CUlibrary)lib) == CUDA_SUCCESS);
+    REQUIRE(library_charge() == 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 0);
+    REQUIRE(fake_nvml_used == 0);
+    return 0;
+}
+
+static int test_l35_eager_pending_pool_refund_before_resolve(void) {
+    return eager_pending_pool_refund_case(1);
+}
+
+static int test_l36_eager_pending_pool_refund_after_resolve(void) {
+    return eager_pending_pool_refund_case(0);
 }
 
 /* L11: a load with no current context (a runtime loading before its context
@@ -5476,6 +5635,12 @@ static int run_tests(void) {
                                      "l32_loads_not_starved_by_context_churn");
     extra_fails += run_isolated_case(test_l33_eager_load_pool_release_during_load,
                                      "l33_eager_load_pool_release_during_load");
+    extra_fails += run_isolated_case(test_l34_eager_load_raw_baseline_after_pool_release,
+                                     "l34_eager_load_raw_baseline_after_pool_release");
+    extra_fails += run_isolated_case(test_l35_eager_pending_pool_refund_before_resolve,
+                                     "l35_eager_pending_pool_refund_before_resolve");
+    extra_fails += run_isolated_case(test_l36_eager_pending_pool_refund_after_resolve,
+                                     "l36_eager_pending_pool_refund_after_resolve");
 #if CUDA_VERSION >= 12040
     extra_fails += run_isolated_case(test_l13_enumerated_kernels, "l13_enumerated_kernels");
 #endif

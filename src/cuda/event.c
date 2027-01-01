@@ -179,7 +179,7 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int open
         if (scope->sampled) {
             /* An earlier placement on this device whose own sample failed is
              * charged first, and its bytes leave this baseline. */
-            scope->before -= (int64_t)module_pending_resolve(scope->dev, scope->before + scope->pools_offset);
+            scope->before -= (int64_t)module_pending_resolve(scope->dev, scope->before);
             if (scope->kernel != NULL &&
                 !module_kernel_unused(scope->kernel, scope->ctx, &scope->library)) {
                 scope->kernel_used = 1;
@@ -299,10 +299,6 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
         rc = sample_outside_pools(scope->dev, &after, &offset, NULL);
         module_graph_load_open(0);
         scope->load_open = 0;
-        if (rc == -1) {
-            /* Charged later from the pools as they are now. */
-            scope->pools_offset = offset;
-        }
     }
     if (rc == SAMPLE_NO_POOLS) {
         rc = sample_unaccounted_self_bytes(scope->dev, &after, NULL);
@@ -325,7 +321,7 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
         void *record = scope->record != NULL ? scope->record : module_record_reserve();
         scope->record = NULL;
         module_pending_set(scope->dev, (CUmodule)handle, scope->kernel, scope->ctx,
-                           scope->ctx_id, 0, scope->before + scope->pools_offset + (int64_t)heap, record);
+                           scope->ctx_id, 0, scope->before + (int64_t)heap, record);
     }
     if (scope->kernel != NULL) {
         /* Marked under the load lock, so no other thread samples it too. */
@@ -748,6 +744,7 @@ typedef struct {
     module_live_ctx_t ctx[CUDA_DEVICE_MAX_COUNT];
     int64_t before[CUDA_DEVICE_MAX_COUNT];
     int64_t pools_offset[CUDA_DEVICE_MAX_COUNT];
+    int pooled[CUDA_DEVICE_MAX_COUNT];
     int sampled[CUDA_DEVICE_MAX_COUNT];
     size_t n;
 } eager_load_t;
@@ -762,15 +759,17 @@ static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
             continue;
         }
         int64_t offset = 0;
-        int rc = sample_outside_pools(e->ctx[i].dev, &after, &offset, NULL);
-        if (rc == -1) {
-            /* Charged later from the pools as they are now. */
-            e->pools_offset[i] = offset;
-        }
-        if (rc == SAMPLE_NO_POOLS) {
+        int rc;
+        if (e->pooled[i]) {
+            rc = sample_outside_pools(e->ctx[i].dev, &after, &offset, NULL);
+            if (rc == SAMPLE_NO_POOLS) {
+                rc = sample_unaccounted_self_bytes(e->ctx[i].dev, &after, NULL);
+                e->before[i] += e->pools_offset[i];
+                e->pools_offset[i] = 0;
+            }
+        } else {
+            /* The pre-load sample was raw, so this one must be raw too. */
             rc = sample_unaccounted_self_bytes(e->ctx[i].dev, &after, NULL);
-            e->before[i] += e->pools_offset[i];
-            e->pools_offset[i] = 0;
         }
         if (rc != 0) {
             LOG_WARN("failed to sample post-load GPU memory on dev=%d", e->ctx[i].dev);
@@ -818,7 +817,7 @@ static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
             if (e->sampled[j] && !measured[j]) {
                 /* The next sample on that device charges it. */
                 module_pending_set(e->ctx[j].dev, (CUmodule)lib, NULL, e->ctx[j].ctx,
-                                   e->ctx[j].id, 1, e->before[j] + e->pools_offset[j], NULL);
+                                   e->ctx[j].id, 1, e->before[j], NULL);
             }
         }
     }
@@ -853,14 +852,14 @@ static CUresult load_library_eager(CUlibrary *library, CUresult (*call)(void *),
     e.lock.graph_quiesced = 1;
     for (size_t i = 0; i < e.n; i++) {
         int rc = sample_outside_pools(e.ctx[i].dev, &e.before[i], &e.pools_offset[i], NULL);
+        e.pooled[i] = rc == 0;
         if (rc == SAMPLE_NO_POOLS) {
             e.pools_offset[i] = 0;
             rc = sample_unaccounted_self_bytes(e.ctx[i].dev, &e.before[i], NULL);
         }
         e.sampled[i] = rc == 0;
         if (e.sampled[i]) {
-            e.before[i] -= (int64_t)module_pending_resolve(e.ctx[i].dev,
-                                                           e.before[i] + e.pools_offset[i]);
+            e.before[i] -= (int64_t)module_pending_resolve(e.ctx[i].dev, e.before[i]);
         } else {
             LOG_WARN("failed to sample pre-load GPU memory on dev=%d, skipping its library accounting",
                      e.ctx[i].dev);
