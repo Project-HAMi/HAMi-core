@@ -3418,7 +3418,7 @@ static int account_async_chunk(allocated_list_entry *e, size_t size, size_t rese
     if (reserved > allocsize) {
         release_device_memory(e->entry->dev, reserved - allocsize);
     } else if (allocsize > reserved &&
-               reserve_device_memory_impl(e->entry->dev, allocsize - reserved) != 0) {
+               reserve_device_memory_try(e->entry->dev, allocsize - reserved) != 0) {
         /* The pool grew instead of reusing what it keeps, past the quota.
          * The growth is on the GPU, so it is charged, and the chunk is freed
          * back to the pool, where a later reservation can trim it. */
