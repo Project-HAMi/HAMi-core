@@ -470,7 +470,7 @@ static void test_partial_pool_refund(allocated_list *list) {
              CUDA_SUCCESS);
     check_eq("partial reuse second", cuMemAllocAsync(&ptr, 20 * MIB, g_stream1),
              CUDA_SUCCESS);
-    check_u64("partial reuse reserved", g_gpu1_usage_at_alloc, 60 * MIB);
+    check_u64("partial reuse reserved", g_gpu1_usage_at_alloc, 70 * MIB);
     check_u64("partial reuse charged", g_usage[1], 50 * MIB);
     check_eq("partial reuse free second", cuMemFreeAsync(ptr, g_stream1), CUDA_SUCCESS);
     trim_pool(g_default_pool1);
@@ -557,6 +557,7 @@ static void test_pool_async_stream_device_and_no_context(allocated_list *list) {
     reset_state(list);
     g_ctx_result = CUDA_ERROR_INVALID_CONTEXT;
     g_limit[1] = 100 * MIB;
+    g_pool_reserved = 20 * MIB;
     res = cuMemAllocFromPoolAsync(&ptr, 20 * MIB, g_default_pool1, g_stream1);
     check_eq("pool async no-ctx named stream status", res, CUDA_SUCCESS);
     check_u64("pool async no-ctx named stream gpu1 usage", g_usage[1], 20 * MIB);
@@ -975,6 +976,7 @@ static void test_mixed_frees(allocated_list *list) {
     check_u64("sync refund", g_usage[0], 0);
     check_u64("sync entries", sync_list.length, 0);
 
+    g_pool_reserved = 4 * MIB;
     check_eq("async allocation", cuMemAllocAsync(&ptr, 4 * MIB, g_stream1), CUDA_SUCCESS);
     g_free_result = CUDA_ERROR_INVALID_VALUE;
     check_eq("sync rejection", cuMemFree_v2(ptr), CUDA_ERROR_INVALID_VALUE);

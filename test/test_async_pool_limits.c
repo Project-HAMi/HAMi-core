@@ -766,8 +766,8 @@ static void test_retained_memory_stays_charged(allocated_list *list) {
     g_pool_high[0] = g_pool_reserved[0] = 120 * MIB;
     check_eq("pool growth past quota refused",
              cuMemAllocAsync(&p5, 40 * MIB, g_stream0), CUDA_ERROR_OUT_OF_MEMORY);
-    check_u64("pool growth past quota charged", g_usage[0], 110 * MIB);
-    check_u64("pool growth past quota aggregate limit", list->limit, 110 * MIB);
+    check_u64("pool growth past quota charged", g_usage[0], 120 * MIB);
+    check_u64("pool growth past quota aggregate limit", list->limit, 120 * MIB);
     g_trim_releases = 1;
 
     /* An explicit trim refunds what the pool released, down to live chunks. */
@@ -1023,6 +1023,55 @@ static void test_retained_trimmed_for_graph(allocated_list *list) {
     check_u64("graph alloc rolled back", g_usage[0], 0);
 }
 
+/* The driver grows a pool by whole blocks: a small allocation from a new
+ * pool reserves a full block, which is charged. */
+static void test_pool_block_charged(allocated_list *list) {
+    CUmemPoolProps props = {0};
+    CUmemoryPool pool_b = NULL;
+    CUdeviceptr pa = 0, pb = 0, pc = 0;
+
+    reset_state(list);
+    g_limit[0] = 80 * MIB;
+    props.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+    props.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    check_eq("block poolB create", cuMemPoolCreate(&pool_b, &props), CUDA_SUCCESS);
+    /* Blocks in use, which a trim cannot release. */
+    g_pool_reserved[0] = g_pool_reserved[1] = 32 * MIB;
+    g_pool_live[0] = g_pool_live[1] = 32 * MIB;
+    check_eq("block poolA alloc", cuMemAllocFromPoolAsync(&pa, 4096, g_pool0_a, g_stream0),
+             CUDA_SUCCESS);
+    check_eq("block poolB alloc", cuMemAllocFromPoolAsync(&pb, 4096, pool_b, g_stream0),
+             CUDA_SUCCESS);
+    check_u64("each pool's block charged", g_usage[0], 64 * MIB);
+    /* A second block for poolA does not fit in the quota. */
+    g_pool_reserved[0] = g_pool_live[0] = 64 * MIB;
+    check_eq("block past quota refused",
+             cuMemAllocFromPoolAsync(&pc, 4096, g_pool0_a, g_stream0),
+             CUDA_ERROR_OUT_OF_MEMORY);
+}
+
+/* A new pool's block that does not fit is made room for by trimming
+ * another pool's idle memory, not refused. */
+static void test_pool_block_trims_idle(allocated_list *list) {
+    CUdeviceptr pa = 0, pb = 0;
+
+    reset_state(list);
+    g_limit[0] = 80 * MIB;
+    g_pool_threshold[0] = UINT64_MAX;
+    g_pool_high[0] = g_pool_reserved[0] = g_pool_live[0] = 60 * MIB;
+    check_eq("idle poolA alloc", cuMemAllocFromPoolAsync(&pa, 60 * MIB, g_pool0_a, g_stream0),
+             CUDA_SUCCESS);
+    g_pool_live[0] = 0;
+    check_eq("idle poolA free", cuMemFreeAsync(pa, g_stream0), CUDA_SUCCESS);
+    check_u64("idle poolA kept", g_usage[0], 60 * MIB);
+    /* poolB grows by a 32 MiB block in use, which a trim cannot release. */
+    g_pool_reserved[1] = g_pool_live[1] = 32 * MIB;
+    check_eq("poolB block fits after trim",
+             cuMemAllocFromPoolAsync(&pb, 4096, g_pool0_b, g_stream0), CUDA_SUCCESS);
+    check_eq("idle poolA trimmed", g_trim_calls > 0, 1);
+    check_u64("only poolB's block charged", g_usage[0], 32 * MIB);
+}
+
 /* After a trim the pool's high watermark stays at its peak: memory reused
  * from what the pool still holds is not charged again. */
 static void test_reuse_below_watermark(allocated_list *list) {
@@ -1261,6 +1310,8 @@ int main(void) {
     test_partial_reuse(&async_list);
     test_free_after_pool_destroy(&async_list);
     test_retained_trimmed_for_graph(&async_list);
+    test_pool_block_charged(&async_list);
+    test_pool_block_trims_idle(&async_list);
     test_retained_edge_cases(&async_list);
     test_reuse_below_watermark(&async_list);
     test_pool_switch_binding_and_concurrency(&async_list);
