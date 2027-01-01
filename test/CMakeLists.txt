@@ -61,6 +61,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             LINK_FLAGS "-Wl,--no-export-dynamic,--gc-sections")
     elseif (TEST_TARGET_NAME STREQUAL "test_postinit_owner_death"
             OR TEST_TARGET_NAME STREQUAL "test_exit_handler_sem_lock"
+            OR TEST_TARGET_NAME STREQUAL "test_watcher_util_refresh"
             OR TEST_TARGET_NAME STREQUAL "test_fork_child_exit_cleanup"
             OR TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
             OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
@@ -133,6 +134,12 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/libvgpu.c
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/hostpid_broker.c
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
+        elseif (TEST_TARGET_NAME STREQUAL "test_watcher_util_refresh")
+            add_executable(${TEST_TARGET_NAME}
+                ${TEST_SCRIPT}
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_memory_limit.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/multiprocess/multiprocess_utilization_watcher.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/log_utils.c)
         else()
             add_executable(${TEST_TARGET_NAME}
                 ${TEST_SCRIPT}
@@ -148,6 +155,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
                 ENV_OVERRIDE_FILE=\"${CMAKE_CURRENT_BINARY_DIR}/override_env.test\")
         elseif (TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
                 OR TEST_TARGET_NAME STREQUAL "test_exit_handler_sem_lock"
+                OR TEST_TARGET_NAME STREQUAL "test_watcher_util_refresh"
                 OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
                 OR TEST_TARGET_NAME STREQUAL "test_exited_slot_usage"
                 OR TEST_TARGET_NAME STREQUAL "test_restored_slot_reattach"
@@ -486,6 +494,7 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
     if (TEST_SCRIPT MATCHES "test_shared_region_concurrency.c"
             OR TEST_TARGET_NAME STREQUAL "test_postinit_owner_death"
             OR TEST_TARGET_NAME STREQUAL "test_exit_handler_sem_lock"
+            OR TEST_TARGET_NAME STREQUAL "test_watcher_util_refresh"
             OR TEST_TARGET_NAME STREQUAL "test_fork_child_exit_cleanup"
             OR TEST_TARGET_NAME STREQUAL "test_fork_reinit_leak"
             OR TEST_TARGET_NAME STREQUAL "test_umask_unchanged"
@@ -615,6 +624,10 @@ set_tests_properties(postinit_owner_death PROPERTIES TIMEOUT 20)
 add_test(NAME exit_handler_sem_lock
     COMMAND test_exit_handler_sem_lock)
 set_tests_properties(exit_handler_sem_lock PROPERTIES TIMEOUT 20)
+
+add_test(NAME watcher_util_refresh
+    COMMAND test_watcher_util_refresh)
+set_tests_properties(watcher_util_refresh PROPERTIES TIMEOUT 20)
 
 add_test(NAME device_id_guard
     COMMAND test_device_id_guard)

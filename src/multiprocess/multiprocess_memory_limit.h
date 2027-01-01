@@ -131,6 +131,8 @@ typedef struct {
 } shared_region_info_t;
 
 
+extern shared_region_info_t region_info;
+
 void ensure_initialized();
 int reattach_proc_slot(void);
 
@@ -158,7 +160,6 @@ int set_env_utilization_switch();
 
 int set_gpu_device_memory_monitor(int32_t pid,int dev,size_t monitor);
 int set_gpu_device_sm_utilization(int32_t pid,int dev, unsigned int smUtil);
-int init_gpu_device_utilization();
 int add_gpu_device_memory_usage(int32_t pid,int dev,size_t usage,int type);
 int rm_gpu_device_memory_usage(int32_t pid,int dev,size_t usage,int type);
 
