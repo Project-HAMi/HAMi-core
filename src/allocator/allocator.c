@@ -3288,11 +3288,17 @@ static size_t async_pool_idle(CUdevice dev, CUmemoryPool pool) {
  */
 static CUresult reserve_async_memory(CUdevice dev, CUmemoryPool pool, size_t size,
                                      size_t *reserved) {
+    size_t idle = pool != NULL ? async_pool_idle(dev, pool) : 0;
+    /* Do not trim what the pool can reuse: it would be mapped again on every call. */
+    if (idle >= size) {
+        *reserved = 0;
+        return CUDA_SUCCESS;
+    }
     *reserved = size;
     if (reserve_device_memory_try(dev, size) == CUDA_SUCCESS) {
         return CUDA_SUCCESS;
     }
-    size_t idle = pool != NULL ? async_pool_idle(dev, pool) : 0;
+    idle = pool != NULL ? async_pool_idle(dev, pool) : 0;
     if (idle > 0 && (idle >= size || reserve_device_memory_try(dev, size - idle) == CUDA_SUCCESS)) {
         *reserved = idle >= size ? 0 : size - idle;
         return CUDA_SUCCESS;
@@ -3417,7 +3423,7 @@ static int account_async_chunk(allocated_list_entry *e, size_t size, size_t rese
     if (reserved > allocsize) {
         release_device_memory(e->entry->dev, reserved - allocsize);
     } else if (allocsize > reserved &&
-               reserve_device_memory_impl(e->entry->dev, allocsize - reserved) != 0) {
+               reserve_device_memory_try(e->entry->dev, allocsize - reserved) != 0) {
         /* The pool grew instead of reusing what it keeps, past the quota.
          * The growth is on the GPU, so it is charged, and the chunk is freed
          * back to the pool, where a later reservation can trim it. */
