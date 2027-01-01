@@ -14,14 +14,35 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
 
 # Set CUDA_HOME if not defined
-if (NOT DEFINED ENV{CUDA_HOME})
-    set(CUDA_HOME /usr/local/cuda)
-else()
-    set(CUDA_HOME $ENV{CUDA_HOME})
+if (NOT DEFINED CUDA_HOME OR "${CUDA_HOME}" STREQUAL "")
+    if (NOT DEFINED ENV{CUDA_HOME} OR "$ENV{CUDA_HOME}" STREQUAL "")
+        set(CUDA_HOME /usr/local/cuda)
+    else()
+        set(CUDA_HOME $ENV{CUDA_HOME})
+    endif()
 endif()
 
 # Include directories
-include_directories(${CUDA_HOME}/include)
+include_directories("${CUDA_HOME}/include")
+
+# Link-time search directories for CUDA runtime (lib64) and driver/NVML placeholder libraries.
+# Pass these via target_link_options("-L...") instead of full .so paths or
+# target_link_directories(), as we don't want to embed the placeholder directory
+# into DT_RPATH/DT_RUNPATH of libvgpu.so or test binaries.
+set(CUDA_LIB_DIRS "")
+if (EXISTS "${CUDA_HOME}/lib64")
+    list(APPEND CUDA_LIB_DIRS "${CUDA_HOME}/lib64")
+elseif (EXISTS "${CUDA_HOME}/lib")
+    list(APPEND CUDA_LIB_DIRS "${CUDA_HOME}/lib")
+endif()
+
+set(CUDA_PLACEHOLDER_DIRS "")
+foreach(_cuda_placeholder_candidate "${CUDA_HOME}/lib64/stubs" "${CUDA_HOME}/lib/stubs")
+    if (EXISTS "${_cuda_placeholder_candidate}")
+        list(APPEND CUDA_PLACEHOLDER_DIRS "${_cuda_placeholder_candidate}")
+        break()
+    endif()
+endforeach()
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src)
 include_directories(${CMAKE_CURRENT_BINARY_DIR}/config)
 

@@ -560,13 +560,22 @@ foreach(TEST_SCRIPT ${TEST_SCRIPTS})
             OR TEST_TARGET_NAME STREQUAL "test_legacy_context_api"
             OR TEST_TARGET_NAME STREQUAL "test_wsl_loader_init")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -ldl -lcuda)
+        foreach(_cuda_placeholder_dir IN LISTS CUDA_PLACEHOLDER_DIRS)
+            target_link_options(${TEST_TARGET_NAME} PRIVATE "-L${_cuda_placeholder_dir}")
+        endforeach()
     elseif (TEST_TARGET_NAME STREQUAL "test_lazy_hostpid"
             OR TEST_TARGET_NAME STREQUAL "test_restore_hook_threads")
         target_link_libraries(${TEST_TARGET_NAME} -lrt -lpthread -ldl
-            -lnvidia-ml -lcuda -lcudart -L${CUDA_HOME}/lib64)
+            -lnvidia-ml -lcuda -lcudart)
+        foreach(_cuda_dir IN LISTS CUDA_LIB_DIRS CUDA_PLACEHOLDER_DIRS)
+            target_link_options(${TEST_TARGET_NAME} PRIVATE "-L${_cuda_dir}")
+        endforeach()
     else()
         target_link_libraries(${TEST_TARGET_NAME} -lrt -lpthread
-            -lnvidia-ml -lcuda -lcudart -L${CUDA_HOME}/lib64)
+            -lnvidia-ml -lcuda -lcudart)
+        foreach(_cuda_dir IN LISTS CUDA_LIB_DIRS CUDA_PLACEHOLDER_DIRS)
+            target_link_options(${TEST_TARGET_NAME} PRIVATE "-L${_cuda_dir}")
+        endforeach()
     endif()
     target_compile_options(${TEST_TARGET_NAME} PUBLIC ${TEST_COMPILE_FLAGS})
 
