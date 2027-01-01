@@ -17,6 +17,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #include "multiprocess/multiprocess_memory_limit.h"
@@ -239,6 +240,207 @@ cleanup:
     return result;
 }
 
+static int expect_lock_free(const char *when) {
+    int sem_value = -1;
+    size_t owner = atomic_load(&region->owner_pid);
+
+    if (sem_getvalue(&region->sem, &sem_value) != 0 || sem_value != 1 || owner != 0) {
+        fprintf(stderr, "%s: sem=%d owner=%zu, want 1 and 0\n", when, sem_value, owner);
+        return -1;
+    }
+    return 0;
+}
+
+/* A live holder paused with the semaphore taken but no owner recorded (just
+ * after acquiring, or just before posting on release) still holds the lock:
+ * a waiter must not get in, however long the pause. */
+static int test_paused_holder_keeps_lock(int releasing) {
+    int status;
+    pid_t probe;
+
+    if (sem_wait(&region->sem) != 0) return -1;
+    if (releasing) {
+        atomic_store(&region->owner_pid, (size_t)getpid());
+        atomic_store(&region->owner_pid, 0);
+    }
+    probe = fork();
+    if (probe < 0) {
+        sem_post(&region->sem);
+        return -1;
+    }
+    if (probe == 0) {
+        lock_shrreg();
+        unlock_shrreg();
+        _exit(0);
+    }
+    sleep_ms(2500);  /* more than two 1 s lock timeouts */
+    if (waitpid(probe, &status, WNOHANG) != 0) {
+        fprintf(stderr, "waiter took a lock a paused holder still has (%s)\n",
+                releasing ? "release" : "acquire");
+        sem_post(&region->sem);
+        return -1;
+    }
+    sem_post(&region->sem);  /* the holder resumes and releases */
+    if (wait_child_bounded(probe, TEST_TIMEOUT_MS, &status) != 0 ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        kill_and_reap(probe);
+        return -1;
+    }
+    return expect_lock_free(releasing ? "after release pause" : "after acquire pause");
+}
+
+static void *lock_loop(void *unused) {
+    (void)unused;
+    for (;;) {
+        lock_shrreg();
+        unlock_shrreg();
+    }
+    return NULL;
+}
+
+/* exit() with other threads taking and releasing the lock must leave it free. */
+static int test_exit_with_busy_threads(void) {
+    for (int round = 0; round < 20; round++) {
+        int status;
+        pid_t child = fork();
+
+        if (child < 0) return -1;
+        if (child == 0) {
+            pthread_t threads[8];
+            ensure_initialized();
+            for (int i = 0; i < 8; i++) {
+                if (pthread_create(&threads[i], NULL, lock_loop, NULL) != 0) _exit(2);
+            }
+            sleep_ms(20 + round);
+            exit(0);
+        }
+        if (wait_child_bounded(child, TEST_TIMEOUT_MS * 3, &status) != 0) {
+            kill_and_reap(child);
+            fprintf(stderr, "exit with busy threads hung (round %d)\n", round);
+            return -1;
+        }
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "exit with busy threads: child status %d (round %d)\n", status, round);
+            return -1;
+        }
+        if (expect_lock_free("after exit with busy threads") != 0) return -1;
+    }
+    return 0;
+}
+
+void exit_handler(void);
+
+static void *lock_once(void *unused) {
+    (void)unused;
+    lock_shrreg();
+    unlock_shrreg();
+    return NULL;
+}
+
+/* After the exit handler has run, late lock_shrreg() calls from another thread
+ * (an atexit callback joining a worker) must not wait. */
+static int test_late_lock_after_exit_handler(void) {
+    int status;
+    pid_t child = fork();
+
+    if (child < 0) return -1;
+    if (child == 0) {
+        pthread_t late;
+        struct timespec t0, t1;
+        ensure_initialized();
+        exit_handler();
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < 2; i++) {
+            if (pthread_create(&late, NULL, lock_once, NULL) != 0) _exit(2);
+            pthread_join(late, NULL);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        _exit((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < 500 ? 0 : 3);
+    }
+    if (wait_child_bounded(child, TEST_TIMEOUT_MS, &status) != 0) {
+        kill_and_reap(child);
+        fprintf(stderr, "late lock_shrreg() after the exit handler hung\n");
+        return -1;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "late lock child status %d\n", status);
+        return -1;
+    }
+    return expect_lock_free("after a late lock");
+}
+
+/* A waiter cancelled inside lock_shrreg() must not keep exit waiting. */
+static int test_cancelled_waiter_does_not_delay_exit(void) {
+    struct timespec t0, t1;
+    int status;
+    pid_t child;
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    child = fork();
+    if (child < 0) return -1;
+    if (child == 0) {
+        pthread_t waiter;
+        ensure_initialized();
+        if (sem_wait(&region->sem) != 0) _exit(2);
+        if (pthread_create(&waiter, NULL, lock_once, NULL) != 0) _exit(2);
+        sleep_ms(50);
+        pthread_cancel(waiter);
+        sleep_ms(50);
+        sem_post(&region->sem);
+        pthread_join(waiter, NULL);
+        exit(0);
+    }
+    if (wait_child_bounded(child, TEST_TIMEOUT_MS, &status) != 0) {
+        kill_and_reap(child);
+        return -1;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || ms >= 800) {
+        fprintf(stderr, "cancelled waiter: child status %d, took %ld ms\n", status, ms);
+        return -1;
+    }
+    return expect_lock_free("after a cancelled waiter");
+}
+
+static _Atomic int holder_locked, holder_release;
+
+static void *hold_until_released(void *unused) {
+    (void)unused;
+    lock_shrreg();
+    atomic_store(&holder_locked, 1);
+    while (!atomic_load(&holder_release)) sleep_ms(1);
+    unlock_shrreg();
+    return NULL;
+}
+
+/* A raw clone() child, taken while another thread of the parent holds the
+ * lock, must get the lock once the parent releases it. */
+static int test_clone_child_locks_after_parent_thread(void) {
+    pthread_t holder;
+    int status;
+    pid_t child;
+
+    if (pthread_create(&holder, NULL, hold_until_released, NULL) != 0) return -1;
+    while (!atomic_load(&holder_locked)) sleep_ms(1);
+    child = clone_without_atfork();
+    if (child == 0) {
+        lock_shrreg();
+        unlock_shrreg();
+        _exit(0);
+    }
+    atomic_store(&holder_release, 1);
+    pthread_join(holder, NULL);
+    if (child < 0) return -1;
+    if (wait_child_bounded(child, TEST_TIMEOUT_MS, &status) != 0) {
+        kill_and_reap(child);
+        fprintf(stderr, "clone child could not lock after the parent thread unlocked\n");
+        return -1;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return -1;
+    return expect_lock_free("after the clone child's lock");
+}
+
 int main(void) {
     char cache_path[] = "/tmp/hami-fork-child-exit.XXXXXX";
     int cache_fd;
@@ -271,7 +473,11 @@ int main(void) {
         return 1;
     }
 
-    if (test_clone_child_exit_does_not_drop_parent_lock() != 0) {
+    if (test_clone_child_exit_does_not_drop_parent_lock() != 0 ||
+        test_paused_holder_keeps_lock(0) != 0 || test_paused_holder_keeps_lock(1) != 0 ||
+        test_exit_with_busy_threads() != 0 || test_late_lock_after_exit_handler() != 0 ||
+        test_clone_child_locks_after_parent_thread() != 0 ||
+        test_cancelled_waiter_does_not_delay_exit() != 0) {
         unlink(cache_path);
         munmap(region, SHARED_REGION_SIZE_MAGIC);
         munmap(state, sizeof(*state));

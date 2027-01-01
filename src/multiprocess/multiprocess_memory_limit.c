@@ -58,6 +58,11 @@ static ino_t region_file_ino;
 static atomic_flag postinit_local_lock = ATOMIC_FLAG_INIT;
 static _Thread_local int postinit_lock_held;
 static _Thread_local int shrreg_lock_held;
+/* Threads between lock_shrreg() and the end of unlock_shrreg().  The library
+ * destructor waits for them, so _exit does not cut one off halfway. */
+static _Atomic int shrreg_busy, shrreg_closing;
+static _Thread_local int shrreg_counted, shrreg_cancel;
+#define SHRREG_CLOSE_WAIT_MS 1000
 /* This process's own charges, so it can register its slot again after a restore. */
 static struct {
     _Atomic uint64_t total, context_size, module_size, data_size;
@@ -1499,10 +1504,45 @@ static void set_shrreg_lock_owner(shared_region_t *region) {
     SEQ_POINT_MARK(SEQ_UPDATE_OWNER_OK);
 }
 
+static int shrreg_enter(int wait) {
+    if (shrreg_counted) return 0;
+    atomic_fetch_add(&shrreg_busy, 1);
+    if (atomic_load(&shrreg_closing)) {
+        // Exiting: try-lock fails, lock waits for _exit as main did.
+        atomic_fetch_sub(&shrreg_busy, 1);
+        if (!wait) return -1;
+        usleep(SHRREG_CLOSE_WAIT_MS * 1000);
+        return 0;
+    }
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &shrreg_cancel);
+    shrreg_counted = 1;
+    return 0;
+}
+
+static void shrreg_leave(void) {
+    if (!shrreg_counted) return;
+    shrreg_counted = 0;
+    atomic_fetch_sub(&shrreg_busy, 1);
+    pthread_setcancelstate(shrreg_cancel, NULL);
+}
+
+__attribute__((destructor)) static void shrreg_close(void) {
+    if (region_info.init_status == PTHREAD_ONCE_INIT || region_info.shared_region == NULL ||
+        (region_info.pid != 0 && region_info.pid != getpid())) {
+        return;
+    }
+    atomic_store(&shrreg_closing, 1);
+    for (int i = 0; i < SHRREG_CLOSE_WAIT_MS && atomic_load(&shrreg_busy) > shrreg_counted; i++) {
+        usleep(1000);
+    }
+}
+
 static int try_lock_shrreg(void) {
     shared_region_t *region = region_info.shared_region;
+    if (shrreg_enter(0) != 0) return -1;
     SEQ_POINT_MARK(SEQ_BEFORE_ACQUIRE_SEMLOCK);
     if (sem_trywait(&region->sem) != 0) {
+        shrreg_leave();
         return -1;
     }
     SEQ_POINT_MARK(SEQ_ACQUIRE_SEMLOCK_OK);
@@ -1513,6 +1553,7 @@ static int try_lock_shrreg(void) {
 void lock_shrreg() {
     shared_region_t* region = region_info.shared_region;
     int trials = 0;
+    shrreg_enter(1);
     while (1) {
         // CRITICAL: Create fresh timeout for each iteration!
         // If created outside loop, timestamp becomes stale after first timeout
@@ -1581,6 +1622,7 @@ void unlock_shrreg() {
 
     sem_post(&region->sem);
     SEQ_POINT_MARK(SEQ_RELEASE_SEMLOCK_OK);
+    shrreg_leave();
 }
 
 int lock_postinit() {
@@ -1815,6 +1857,9 @@ void child_reinit_flag() {
     region_info.pid = getpid();
     postinit_lock_held = 0;
     shrreg_lock_held = 0;
+    shrreg_counted = 0;
+    atomic_store(&shrreg_busy, 0);
+    atomic_store(&shrreg_closing, 0);
     atomic_flag_clear_explicit(&postinit_local_lock, memory_order_release);
     memset(ctx_activate, 0, sizeof(ctx_activate));
     /* The child may have inherited g_uuid_table_lock held by a thread that does

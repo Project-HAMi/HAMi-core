@@ -676,6 +676,8 @@ add_test(NAME meminfo_null_out
     COMMAND test_meminfo_null_out)
 set_tests_properties(meminfo_null_out PROPERTIES TIMEOUT 20)
 
+# One-second lock timeouts keep the ownerless-lock recovery check short.
+target_compile_definitions(test_fork_child_exit_cleanup PRIVATE SEM_WAIT_TIME=1)
 add_test(NAME fork_child_exit_cleanup
     COMMAND test_fork_child_exit_cleanup)
 set_tests_properties(fork_child_exit_cleanup PROPERTIES TIMEOUT 20)
