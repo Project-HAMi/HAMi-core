@@ -40,6 +40,21 @@ static int check_hook_exports(void) {
     return 0;
 }
 
+/* RTLD_DEFAULT must also search the scope of a library opened with RTLD_LOCAL. */
+static int check_local_library(const char *path) {
+    void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!library) {
+        fprintf(stderr, "%s\n", dlerror());
+        return 1;
+    }
+    void *symbol = dlsym(library, "find_own_symbol");
+    if (!symbol || ((void *(*)(void))symbol)() != symbol) {
+        fprintf(stderr, "RTLD_DEFAULT missed the scope of the calling library\n");
+        return 1;
+    }
+    return 0;
+}
+
 /*
  * Repeated RTLD_NEXT lookups must return the same address. The old
  * (thread, pointer) history map treated the second call as recursion
@@ -48,6 +63,8 @@ static int check_hook_exports(void) {
 int main(int argument_count, char **arguments) {
     if (argument_count == 2 && strcmp(arguments[1], "hooks") == 0)
         return check_hook_exports();
+    if (argument_count == 2)
+        return check_local_library(arguments[1]);
 
     void *first = dlsym(RTLD_NEXT, "open");
     void *second = dlsym(RTLD_NEXT, "open");

@@ -10,6 +10,7 @@ set(TEST_TARGET_NAMES_LIST)
 file(GLOB_RECURSE TEST_SCRIPTS "${TEST_CPP_SOURCE_DIR}/*.c" "${TEST_CPP_SOURCE_DIR}/*.cu")
 set(DLSYM_CALLER_SOURCE
     "${TEST_CPP_SOURCE_DIR}/dlsym_rtld_next_caller.c")
+set(DLSYM_LOCAL_SOURCE "${TEST_CPP_SOURCE_DIR}/dlsym_local_library.c")
 set(BROKER_NVML_FIXTURE_SOURCE
     "${TEST_CPP_SOURCE_DIR}/broker_nvml_fixture.c")
 set(NVML_RETRY_FIXTURE_SOURCE
@@ -20,7 +21,7 @@ set(WSL_DRIVER_FIXTURE_SOURCE
     "${TEST_CPP_SOURCE_DIR}/wsl_driver_fixture.c")
 set(LOADING_FIXTURE_SOURCE "${TEST_CPP_SOURCE_DIR}/loading_fixture.c")
 set(LOADING_TEST_SOURCE "${TEST_CPP_SOURCE_DIR}/test_lookup_while_loading.c")
-list(REMOVE_ITEM TEST_SCRIPTS ${LOADING_FIXTURE_SOURCE} ${LOADING_TEST_SOURCE} ${DLSYM_CALLER_SOURCE} ${BROKER_NVML_FIXTURE_SOURCE}
+list(REMOVE_ITEM TEST_SCRIPTS ${LOADING_FIXTURE_SOURCE} ${LOADING_TEST_SOURCE} ${DLSYM_CALLER_SOURCE} ${DLSYM_LOCAL_SOURCE} ${BROKER_NVML_FIXTURE_SOURCE}
     ${NVML_RETRY_FIXTURE_SOURCE} ${WSL_LOADER_FIXTURE_SOURCE} ${WSL_DRIVER_FIXTURE_SOURCE})
 # A WSL2-style libcuda.so.1 loader and the driver it opens (test_wsl_loader_init).
 add_library(wsl_loader_fixture SHARED ${WSL_LOADER_FIXTURE_SOURCE})
@@ -31,6 +32,8 @@ set_target_properties(wsl_loader_fixture PROPERTIES
 add_library(wsl_driver_fixture SHARED ${WSL_DRIVER_FIXTURE_SOURCE})
 add_library(dlsym_rtld_next_caller SHARED ${DLSYM_CALLER_SOURCE})
 target_link_libraries(dlsym_rtld_next_caller -ldl)
+add_library(dlsym_local_library SHARED ${DLSYM_LOCAL_SOURCE})
+target_link_libraries(dlsym_local_library -ldl)
 add_library(broker_nvml_fixture SHARED ${BROKER_NVML_FIXTURE_SOURCE})
 set_target_properties(broker_nvml_fixture PROPERTIES
     OUTPUT_NAME "nvidia-ml" SOVERSION 1
@@ -900,7 +903,10 @@ if (TARGET vgpu)
     add_test(NAME dlsym_rtld_next_preloaded
         COMMAND test_dlsym_rtld_next)
     add_test(NAME dlsym_hook_exports COMMAND test_dlsym_rtld_next hooks)
-    set_tests_properties(dlsym_rtld_next_preloaded dlsym_hook_exports PROPERTIES
+    add_test(NAME dlsym_default_from_local_library
+        COMMAND test_dlsym_rtld_next $<TARGET_FILE:dlsym_local_library>)
+    set_tests_properties(dlsym_rtld_next_preloaded dlsym_hook_exports
+        dlsym_default_from_local_library PROPERTIES
         ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:vgpu>"
         TIMEOUT 10)
     # GPU-free: cuInit through a WSL2-style loader must not re-enter itself.

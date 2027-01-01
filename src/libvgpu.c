@@ -82,13 +82,6 @@ static void initialize_dlsym(void) {
     }
 }
 
-/* Called by dlsym_entry.S before its caller-preserving RTLD_NEXT tail jump. */
-__attribute__((visibility("hidden")))
-fp_dlsym libvgpu_get_real_dlsym(void) {
-    initialize_dlsym();
-    return real_dlsym;
-}
-
 /* dlopen() must not run inside the once: a library constructor in another thread
  * can hold the loader lock and need the driver too. Both threads load it then. */
 static void load_driver(void) {
@@ -105,17 +98,11 @@ static void load_driver(void) {
     loading = 0;
 }
 
-/* RTLD_NEXT is handled in dlsym_entry.S on supported architectures. */
-__attribute__((visibility("hidden")))
-void* libvgpu_dlsym_dispatch(void* handle, const char* symbol) {
+/* The hook dlsym returns for symbol, or NULL to leave the lookup to glibc. */
+static void* find_hook(void* handle, const char* symbol) {
+    if (handle == RTLD_NEXT) return NULL;
     LOG_DEBUG("into dlsym %s", symbol);
-    initialize_dlsym();
-    if (real_dlsym == NULL) {
-        return NULL;
-    }
-    if (driver_loader_lookup(handle)) {
-        return real_dlsym(handle, symbol);
-    }
+    if (driver_loader_lookup(handle)) return NULL;
     if (symbol[0] == 'c' && symbol[1] == 'u') {
         /* CUDA 12.8+: this lookup must not load the driver. The hook does when it is called. */
         if (strcmp(symbol, "cuGetExportTable") == 0)
@@ -137,17 +124,30 @@ void* libvgpu_dlsym_dispatch(void* handle, const char* symbol) {
         }
     }
 #endif
-    return real_dlsym(handle, symbol);
+    return NULL;
+}
+
+struct dlsym_choice {
+    void* hook;
+    fp_dlsym next;
+};
+
+/* dlsym_entry.S returns hook, or jumps to next if there is none. For RTLD_NEXT
+ * and RTLD_DEFAULT glibc searches the scope of the library that called dlsym,
+ * so next must not be called from here. */
+__attribute__((visibility("hidden")))
+struct dlsym_choice libvgpu_dlsym_choose(void* handle, const char* symbol) {
+    initialize_dlsym();
+    struct dlsym_choice choice = {NULL, real_dlsym};
+    if (real_dlsym != NULL) choice.hook = find_hook(handle, symbol);
+    return choice;
 }
 
 #if !defined(__x86_64__) && !defined(__aarch64__)
 /* Preserve the existing fallback on architectures without an assembly entry. */
 FUNC_ATTR_VISIBLE void* dlsym(void* handle, const char* symbol) {
-    if (handle == RTLD_NEXT) {
-        fp_dlsym next_dlsym = libvgpu_get_real_dlsym();
-        return next_dlsym == NULL ? NULL : next_dlsym(handle, symbol);
-    }
-    return libvgpu_dlsym_dispatch(handle, symbol);
+    struct dlsym_choice choice = libvgpu_dlsym_choose(handle, symbol);
+    return choice.hook != NULL || choice.next == NULL ? choice.hook : choice.next(handle, symbol);
 }
 #endif
 
