@@ -369,6 +369,40 @@ static int test_late_lock_after_exit_handler(void) {
     return expect_lock_free("after a late lock");
 }
 
+/* A waiter cancelled inside lock_shrreg() must not keep exit waiting. */
+static int test_cancelled_waiter_does_not_delay_exit(void) {
+    struct timespec t0, t1;
+    int status;
+    pid_t child;
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    child = fork();
+    if (child < 0) return -1;
+    if (child == 0) {
+        pthread_t waiter;
+        ensure_initialized();
+        if (sem_wait(&region->sem) != 0) _exit(2);
+        if (pthread_create(&waiter, NULL, lock_once, NULL) != 0) _exit(2);
+        sleep_ms(50);
+        pthread_cancel(waiter);
+        sleep_ms(50);
+        sem_post(&region->sem);
+        pthread_join(waiter, NULL);
+        exit(0);
+    }
+    if (wait_child_bounded(child, TEST_TIMEOUT_MS, &status) != 0) {
+        kill_and_reap(child);
+        return -1;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || ms >= 800) {
+        fprintf(stderr, "cancelled waiter: child status %d, took %ld ms\n", status, ms);
+        return -1;
+    }
+    return expect_lock_free("after a cancelled waiter");
+}
+
 static _Atomic int holder_locked, holder_release;
 
 static void *hold_until_released(void *unused) {
@@ -442,7 +476,8 @@ int main(void) {
     if (test_clone_child_exit_does_not_drop_parent_lock() != 0 ||
         test_paused_holder_keeps_lock(0) != 0 || test_paused_holder_keeps_lock(1) != 0 ||
         test_exit_with_busy_threads() != 0 || test_late_lock_after_exit_handler() != 0 ||
-        test_clone_child_locks_after_parent_thread() != 0) {
+        test_clone_child_locks_after_parent_thread() != 0 ||
+        test_cancelled_waiter_does_not_delay_exit() != 0) {
         unlink(cache_path);
         munmap(region, SHARED_REGION_SIZE_MAGIC);
         munmap(state, sizeof(*state));

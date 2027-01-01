@@ -58,12 +58,10 @@ static ino_t region_file_ino;
 static atomic_flag postinit_local_lock = ATOMIC_FLAG_INIT;
 static _Thread_local int postinit_lock_held;
 static _Thread_local int shrreg_lock_held;
-/* Threads of ours between lock_shrreg() and the end of unlock_shrreg().  The
- * library destructor runs after the atexit handlers; it waits for them and
- * holds new ones back, so none is cut off with the semaphore taken but no owner
- * recorded (or the owner cleared but the semaphore not posted). */
+/* Threads between lock_shrreg() and the end of unlock_shrreg().  The library
+ * destructor waits for them, so _exit does not cut one off halfway. */
 static _Atomic int shrreg_busy, shrreg_closing;
-static _Thread_local int shrreg_counted, shrreg_closer;
+static _Thread_local int shrreg_counted, shrreg_cancel;
 #define SHRREG_CLOSE_WAIT_MS 1000
 /* This process's own charges, so it can register its slot again after a restore. */
 static struct {
@@ -1457,10 +1455,6 @@ void exit_handler() {
     // before _exit(); posting here would let both post and leave sem == 2.
     if (shrreg_lock_held) {
         shrreg_lock_held = 0;
-        if (shrreg_counted) {
-            shrreg_counted = 0;
-            atomic_fetch_sub(&shrreg_busy, 1);
-        }
         size_t current_owner = atomic_load_explicit(&region->owner_pid, memory_order_acquire);
         if (current_owner == (size_t)my_pid) {
             LOG_WARN("Exit while holding owner_pid, releasing atomically");
@@ -1498,22 +1492,26 @@ static void set_shrreg_lock_owner(shared_region_t *region) {
     SEQ_POINT_MARK(SEQ_UPDATE_OWNER_OK);
 }
 
-static void shrreg_enter(void) {
-    if (shrreg_counted) return;
+static int shrreg_enter(int wait) {
+    if (shrreg_counted) return 0;
     atomic_fetch_add(&shrreg_busy, 1);
-    if (atomic_load(&shrreg_closing) && !shrreg_closer) {
-        // _exit is moments away; if it is not, go on uncounted as main did.
+    if (atomic_load(&shrreg_closing)) {
+        // Exiting: try-lock fails, lock waits for _exit as main did.
         atomic_fetch_sub(&shrreg_busy, 1);
+        if (!wait) return -1;
         usleep(SHRREG_CLOSE_WAIT_MS * 1000);
-        return;
+        return 0;
     }
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &shrreg_cancel);
     shrreg_counted = 1;
+    return 0;
 }
 
 static void shrreg_leave(void) {
     if (!shrreg_counted) return;
     shrreg_counted = 0;
     atomic_fetch_sub(&shrreg_busy, 1);
+    pthread_setcancelstate(shrreg_cancel, NULL);
 }
 
 __attribute__((destructor)) static void shrreg_close(void) {
@@ -1521,7 +1519,6 @@ __attribute__((destructor)) static void shrreg_close(void) {
         (region_info.pid != 0 && region_info.pid != getpid())) {
         return;
     }
-    shrreg_closer = 1;
     atomic_store(&shrreg_closing, 1);
     for (int i = 0; i < SHRREG_CLOSE_WAIT_MS && atomic_load(&shrreg_busy) > shrreg_counted; i++) {
         usleep(1000);
@@ -1530,7 +1527,7 @@ __attribute__((destructor)) static void shrreg_close(void) {
 
 static int try_lock_shrreg(void) {
     shared_region_t *region = region_info.shared_region;
-    shrreg_enter();
+    if (shrreg_enter(0) != 0) return -1;
     SEQ_POINT_MARK(SEQ_BEFORE_ACQUIRE_SEMLOCK);
     if (sem_trywait(&region->sem) != 0) {
         shrreg_leave();
@@ -1544,7 +1541,7 @@ static int try_lock_shrreg(void) {
 void lock_shrreg() {
     shared_region_t* region = region_info.shared_region;
     int trials = 0;
-    shrreg_enter();
+    shrreg_enter(1);
     while (1) {
         // CRITICAL: Create fresh timeout for each iteration!
         // If created outside loop, timestamp becomes stale after first timeout
@@ -1848,7 +1845,7 @@ void child_reinit_flag() {
     region_info.pid = getpid();
     postinit_lock_held = 0;
     shrreg_lock_held = 0;
-    shrreg_counted = shrreg_closer = 0;
+    shrreg_counted = 0;
     atomic_store(&shrreg_busy, 0);
     atomic_store(&shrreg_closing, 0);
     atomic_flag_clear_explicit(&postinit_local_lock, memory_order_release);
