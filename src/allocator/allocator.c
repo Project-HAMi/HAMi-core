@@ -3978,6 +3978,8 @@ typedef struct {
     CUcontext ctx;          /* NULL: an eager load whose context went away */
     cuuint64_t ctx_id;
     int every_context;      /* an eager load, split among the device's contexts */
+    int pooled;             /* before is pool-adjusted */
+    int64_t pools_offset;   /* before + pools_offset is the raw baseline */
     int64_t before;
     module_alloc_entry_t *record;
 } module_pending_t;
@@ -4573,7 +4575,8 @@ void module_context_placed(CUcontext ctx, cuuint64_t id, CUdevice dev, void *rec
 }
 
 void module_pending_set(CUdevice dev, CUmodule handle, const void *kernel, CUcontext ctx,
-                        cuuint64_t ctx_id, int every_context, int64_t before, void *record) {
+                        cuuint64_t ctx_id, int every_context, int64_t before, int pooled,
+                        int64_t pools_offset, void *record) {
     if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT || handle == NULL) {
         free(record);
         return;
@@ -4584,12 +4587,14 @@ void module_pending_set(CUdevice dev, CUmodule handle, const void *kernel, CUcon
     lock_module_list();
     module_alloc_entry_t *old = module_pending[dev].record;
     module_pending[dev] = (module_pending_t){1, handle, kernel, ctx, ctx_id, every_context,
-                                             before, (module_alloc_entry_t *)record};
+                                             pooled, pools_offset, before,
+                                             (module_alloc_entry_t *)record};
     pthread_mutex_unlock(&module_list_mutex);
     free(old);
 }
 
-size_t module_pending_resolve(CUdevice dev, int64_t now) {
+size_t module_pending_resolve(CUdevice dev, int have_adjusted, int64_t now_adjusted,
+                              int64_t now_raw) {
     if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
         return 0;
     }
@@ -4600,7 +4605,23 @@ size_t module_pending_resolve(CUdevice dev, int64_t now) {
     if (!p.active) {
         return 0;
     }
-    size_t size = now > p.before ? (size_t)(now - p.before) : 0;
+    /* Resolve in the domain the baseline was stored in: a pool-adjusted
+     * baseline against the pool-adjusted sample when the caller has one,
+     * otherwise against the raw sample with the pool offset it saw when the
+     * placement failed. */
+    int64_t now;
+    int64_t before;
+    if (p.pooled && have_adjusted) {
+        now = now_adjusted;
+        before = p.before;
+    } else if (p.pooled) {
+        now = now_raw;
+        before = p.before + p.pools_offset;
+    } else {
+        now = now_raw;
+        before = p.before;
+    }
+    size_t size = now > before ? (size_t)(now - before) : 0;
     if (size > 0 && p.every_context) {
         if (p.ctx == NULL) {
             /* The context the load ran in is gone; charge through another. */
@@ -4624,9 +4645,9 @@ size_t module_pending_resolve(CUdevice dev, int64_t now) {
         p.record = NULL;
     }
     free(p.record);
-    if (size == 0 && now > p.before) {
+    if (size == 0 && now > before) {
         LOG_WARN("cannot record %zu bytes placed earlier on dev=%d",
-                 (size_t)(now - p.before), dev);
+                 (size_t)(now - before), dev);
     }
     if (p.kernel != NULL) {
         module_kernel_mark_used(p.kernel, p.ctx);

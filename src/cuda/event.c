@@ -21,7 +21,9 @@ typedef struct {
     int locked;
     int graph_quiesced;
     int load_open;  /* pool calls in other threads may run during the load */
-    /* before + pools_offset is the baseline with pool memory in. */
+    /* pooled: before is pool-adjusted, and before + pools_offset is the same
+     * baseline with pool memory in. */
+    int pooled;
     int64_t pools_offset;
     /* Set for a kernel's first use: begin_module_load checks it again under
      * the lock and skips sampling if another thread already used it here. */
@@ -167,19 +169,26 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int open
             return;
         }
         scope->ctx_id = graph_context_id(scope->ctx);
-        int rc = open_load ? sample_outside_pools(scope->dev, &scope->before, &scope->pools_offset,
-                                                  &scope->teardown_snapshot)
-                           : SAMPLE_NO_POOLS;
-        open_load = rc == 0;
+        int rc = SAMPLE_NO_POOLS;
+        if (open_load) {
+            rc = sample_outside_pools(scope->dev, &scope->before, &scope->pools_offset,
+                                      &scope->teardown_snapshot);
+        }
+        int pooled = rc == 0;
         if (rc == SAMPLE_NO_POOLS) {
-            scope->pools_offset = 0;
             rc = sample_with_retry(scope->dev, attempts, &scope->before, &scope->teardown_snapshot);
         }
+        if (!pooled) {
+            scope->pools_offset = 0;
+        }
+        scope->pooled = pooled;
         scope->sampled = rc == 0;
         if (scope->sampled) {
             /* An earlier placement on this device whose own sample failed is
              * charged first, and its bytes leave this baseline. */
-            scope->before -= (int64_t)module_pending_resolve(scope->dev, scope->before);
+            int64_t now_raw = pooled ? scope->before + scope->pools_offset : scope->before;
+            scope->before -= (int64_t)module_pending_resolve(scope->dev, pooled, scope->before,
+                                                             now_raw);
             if (scope->kernel != NULL &&
                 !module_kernel_unused(scope->kernel, scope->ctx, &scope->library)) {
                 scope->kernel_used = 1;
@@ -194,7 +203,7 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int open
             pre_load_failed[scope->dev] = !scope->sampled;
         }
     }
-    if (open_load && scope->sampled) {
+    if (scope->pooled && scope->sampled) {
         module_graph_load_open(1);
         scope->load_open = 1;
         module_graph_quiesce_leave();
@@ -293,17 +302,24 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
     size_t size = 0;
     int rc = SAMPLE_NO_POOLS;
     if (scope->load_open) {
-        int64_t offset;
+        int64_t offset = 0;
         module_graph_quiesce_enter();
         scope->graph_quiesced = 1;
         rc = sample_outside_pools(scope->dev, &after, &offset, NULL);
         module_graph_load_open(0);
         scope->load_open = 0;
+        if (rc == -1) {
+            /* A raw resolver compares against the raw baseline, which is the
+             * pool-adjusted one plus the offset the pool had around this
+             * sample. */
+            scope->pools_offset = offset;
+        }
     }
     if (rc == SAMPLE_NO_POOLS) {
         rc = sample_unaccounted_self_bytes(scope->dev, &after, NULL);
         scope->before += scope->pools_offset;
         scope->pools_offset = 0;
+        scope->pooled = 0;
     }
     int measured = rc == 0;
     if (measured) {
@@ -321,7 +337,8 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
         void *record = scope->record != NULL ? scope->record : module_record_reserve();
         scope->record = NULL;
         module_pending_set(scope->dev, (CUmodule)handle, scope->kernel, scope->ctx,
-                           scope->ctx_id, 0, scope->before + (int64_t)heap, record);
+                           scope->ctx_id, 0, scope->before + (int64_t)heap, scope->pooled,
+                           scope->pools_offset, record);
     }
     if (scope->kernel != NULL) {
         /* Marked under the load lock, so no other thread samples it too. */
@@ -762,10 +779,17 @@ static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
         int rc;
         if (e->pooled[i]) {
             rc = sample_outside_pools(e->ctx[i].dev, &after, &offset, NULL);
+            if (rc == -1) {
+                /* A raw resolver compares against the raw baseline, which is
+                 * the pool-adjusted one plus the offset the pool had around
+                 * this sample. */
+                e->pools_offset[i] = offset;
+            }
             if (rc == SAMPLE_NO_POOLS) {
                 rc = sample_unaccounted_self_bytes(e->ctx[i].dev, &after, NULL);
                 e->before[i] += e->pools_offset[i];
                 e->pools_offset[i] = 0;
+                e->pooled[i] = 0;
             }
         } else {
             /* The pre-load sample was raw, so this one must be raw too. */
@@ -817,7 +841,8 @@ static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
             if (e->sampled[j] && !measured[j]) {
                 /* The next sample on that device charges it. */
                 module_pending_set(e->ctx[j].dev, (CUmodule)lib, NULL, e->ctx[j].ctx,
-                                   e->ctx[j].id, 1, e->before[j], NULL);
+                                   e->ctx[j].id, 1, e->before[j], e->pooled[j],
+                                   e->pools_offset[j], NULL);
             }
         }
     }
@@ -857,9 +882,14 @@ static CUresult load_library_eager(CUlibrary *library, CUresult (*call)(void *),
             e.pools_offset[i] = 0;
             rc = sample_unaccounted_self_bytes(e.ctx[i].dev, &e.before[i], NULL);
         }
+        if (!e.pooled[i]) {
+            e.pools_offset[i] = 0;
+        }
         e.sampled[i] = rc == 0;
         if (e.sampled[i]) {
-            e.before[i] -= (int64_t)module_pending_resolve(e.ctx[i].dev, e.before[i]);
+            int64_t now_raw = e.pooled[i] ? e.before[i] + e.pools_offset[i] : e.before[i];
+            e.before[i] -= (int64_t)module_pending_resolve(e.ctx[i].dev, e.pooled[i],
+                                                           e.before[i], now_raw);
         } else {
             LOG_WARN("failed to sample pre-load GPU memory on dev=%d, skipping its library accounting",
                      e.ctx[i].dev);
