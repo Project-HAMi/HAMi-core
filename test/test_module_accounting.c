@@ -991,6 +991,11 @@ static CUresult stub_graph_add_node(CUgraphNode *node, CUgraph graph,
     return CUDA_SUCCESS;
 }
 
+/* What an executable graph holds after cuGraphInstantiate. */
+static uint64_t exec_bytes, exec_live_bytes, exec_kept_bytes;
+static int exec_keep;  /* the driver keeps exec memory after destroy, as on a T4 */
+static int instantiate_park, instantiate_parked;
+
 static CUresult stub_graph_instantiate(CUgraphExec *exec, CUgraph graph,
                                        CUgraphNode *err, char *log,
                                        size_t buf_size) {
@@ -998,7 +1003,19 @@ static CUresult stub_graph_instantiate(CUgraphExec *exec, CUgraph graph,
     (void)err;
     (void)log;
     (void)buf_size;
+    if (__atomic_load_n(&instantiate_park, __ATOMIC_SEQ_CST)) {
+        /* A cancellation point inside the driver call. */
+        __atomic_store_n(&instantiate_parked, 1, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&instantiate_park, __ATOMIC_SEQ_CST)) {
+            usleep(1000);
+            pthread_testcancel();
+        }
+    }
     *exec = (CUgraphExec)(uintptr_t)0x2222;
+    uint64_t reused = exec_kept_bytes < exec_bytes ? exec_kept_bytes : exec_bytes;
+    exec_kept_bytes -= reused;
+    fake_nvml_used += exec_bytes - reused;
+    exec_live_bytes += exec_bytes;
     return CUDA_SUCCESS;
 }
 
@@ -1109,6 +1126,12 @@ static CUresult stub_graph_destroy(CUgraph graph) {
 
 static CUresult stub_graph_exec_destroy(CUgraphExec exec) {
     (void)exec;
+    if (exec_keep) {
+        exec_kept_bytes += exec_live_bytes;
+    } else {
+        fake_nvml_used -= exec_live_bytes;
+    }
+    exec_live_bytes = 0;
     return CUDA_SUCCESS;
 }
 
@@ -1893,6 +1916,8 @@ static void init_stub_table(void) {
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphAddNode)].fn_ptr =
         (void *)stub_graph_add_node;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphInstantiate)].fn_ptr =
+        (void *)stub_graph_instantiate;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphInstantiate_v2)].fn_ptr =
         (void *)stub_graph_instantiate;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphGetNodes)].fn_ptr =
         (void *)stub_graph_get_nodes;
@@ -5000,6 +5025,104 @@ static int test_launch_local_memory_invalid_launch(void) {
 }
 #endif
 
+/* An executable graph's memory (336 MiB for 50,000 nodes) is charged when it
+ * is built, and given back at the destroy only if the driver frees it. */
+static int test_graph_exec_memory(void) {
+    CUgraph graph = (CUgraph)(uintptr_t)0x9100;
+    CUgraphExec exec = NULL;
+    CUcontext c = NULL;
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 1024 * MIB) == 0);
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    exec_bytes = 336 * MIB;
+    for (int keep = 1; keep >= 0; keep--) {
+        exec_keep = keep;
+        REQUIRE(cuGraphInstantiate(&exec, graph, NULL, NULL, 0) == CUDA_SUCCESS);
+        REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 336 * MIB);
+        REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+        REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + (keep ? 336 * MIB : 0));
+        /* CUDA 11 programs reach the driver through cuGraphInstantiate_v2. */
+        REQUIRE(cuGraphInstantiate_v2(&exec, graph, NULL, NULL, 0) == CUDA_SUCCESS);
+        REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 336 * MIB);
+        REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+    }
+    fake_nvml_used -= exec_kept_bytes;
+    exec_kept_bytes = 0;
+
+    base = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuCtxCreate_v2(&c, 0, TEST_DEV) == CUDA_SUCCESS);
+    current_ctx = c;
+    uint64_t in_ctx = get_gpu_memory_usage(TEST_DEV);
+    exec_bytes = 64 * MIB;
+    REQUIRE(cuGraphInstantiate(&exec, graph, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == in_ctx + 64 * MIB);
+    fake_nvml_used -= exec_live_bytes;  /* the driver frees it with the context */
+    exec_live_bytes = 0;
+    REQUIRE(cuCtxDestroy_v2(c) == CUDA_SUCCESS);
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    exec_bytes = 0;
+    return 0;
+}
+
+/* Past the limit an instantiate is refused and its exec destroyed. What the
+ * driver keeps stays charged, and a retry builds in it. */
+static int test_graph_exec_over_limit(void) {
+    CUgraphExec exec = (CUgraphExec)(uintptr_t)0x1;
+    CUdeviceptr p = 0;
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 1024 * MIB) == 0);
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    REQUIRE(add_gpu_device_memory_usage(getpid(), TEST_DEV, 800 * MIB, 2) == 0);
+    fake_nvml_used += 800 * MIB;
+    exec_bytes = 336 * MIB;
+    /* A driver that frees at the destroy gets the charge back. */
+    REQUIRE(cuGraphInstantiate(&exec, (CUgraph)(uintptr_t)0x9100, NULL, NULL, 0) ==
+            CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(exec == NULL && exec_live_bytes == 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 800 * MIB);
+    /* One that keeps it charges it, and a retry builds in the kept memory. */
+    exec_keep = 1;
+    REQUIRE(cuGraphInstantiate(&exec, (CUgraph)(uintptr_t)0x9100, NULL, NULL, 0) ==
+            CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 1136 * MIB);
+    REQUIRE(cuGraphInstantiate(&exec, (CUgraph)(uintptr_t)0x9100, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 1136 * MIB);
+    REQUIRE(cuMemAlloc_v2(&p, 16 * MIB) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+    fake_nvml_used -= exec_kept_bytes + 800 * MIB;
+    exec_kept_bytes = 0;
+    exec_keep = 0;
+    exec_bytes = 0;
+    return 0;
+}
+
+/* A thread cancelled while the driver instantiates must not leave the load
+ * lock held: cancellation is off for the whole call. */
+static void *instantiate_thread(void *arg) {
+    CUgraphExec exec = NULL;
+    (void)arg;
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    cuGraphInstantiate(&exec, (CUgraph)(uintptr_t)0x9100, NULL, NULL, 0);
+    return NULL;
+}
+
+static int test_graph_instantiate_cancel(void) {
+    pthread_t th;
+    void *ret = NULL;
+    CUgraphExec exec = NULL;
+    current_ctx = (CUcontext)(uintptr_t)0x100;
+    __atomic_store_n(&instantiate_park, 1, __ATOMIC_SEQ_CST);
+    REQUIRE(pthread_create(&th, NULL, instantiate_thread, NULL) == 0);
+    while (!__atomic_load_n(&instantiate_parked, __ATOMIC_SEQ_CST)) usleep(1000);
+    REQUIRE(pthread_cancel(th) == 0);
+    usleep(20000);
+    __atomic_store_n(&instantiate_park, 0, __ATOMIC_SEQ_CST);
+    REQUIRE(pthread_join(th, &ret) == 0);
+    REQUIRE(cuGraphInstantiate(&exec, (CUgraph)(uintptr_t)0x9100, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+    return 0;
+}
+
 static int run_tests(void) {
     CUcontext ctx_a = (CUcontext)(uintptr_t)0x100;
     CUcontext ctx_b = (CUcontext)(uintptr_t)0x200;
@@ -5349,6 +5472,9 @@ static int run_tests(void) {
                                      "async_alloc_not_held_by_slow_load");
     extra_fails += run_isolated_case(test_pool_release_during_load, "pool_release_during_load");
     extra_fails += run_isolated_case(test_nonpool_free_during_load, "nonpool_free_during_load");
+    extra_fails += run_isolated_case(test_graph_exec_memory, "graph_exec_memory");
+    extra_fails += run_isolated_case(test_graph_exec_over_limit, "graph_exec_over_limit");
+    extra_fails += run_isolated_case(test_graph_instantiate_cancel, "graph_instantiate_cancel");
 #if CUDA_VERSION >= 12000
     extra_fails += run_isolated_case(test_l1_eager_library_load, "l1_eager_library_load");
     extra_fails += run_isolated_case(test_l2_eager_library_over_limit,
