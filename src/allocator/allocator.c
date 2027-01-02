@@ -4655,8 +4655,9 @@ size_t module_pending_resolve(CUdevice dev, int64_t now) {
             size = 0;
         }
     } else if (size > 0 && p.handle == NULL) {
-        if (module_prepare_limit_entry(p.ctx, p.ctx_id, dev) != 0) size = 0;
-        else module_adjust_graph_reserve(p.ctx, p.ctx_id, dev, (int64_t)size);
+        /* Without an entry the charge stays until the process exits. */
+        module_prepare_limit_entry(p.ctx, p.ctx_id, dev);
+        module_adjust_graph_reserve(p.ctx, p.ctx_id, dev, (int64_t)size);
     } else if (size > 0) {
         if (module_record(p.handle, p.ctx, p.ctx_id, dev, size, 1, p.record) != CUDA_SUCCESS) {
             size = 0;
