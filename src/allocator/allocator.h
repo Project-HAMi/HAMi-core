@@ -248,8 +248,10 @@ void memory_sampling_leave(void);
 void module_graph_enter(void);
 void module_graph_leave(void);
 void module_graph_enter_whole_load(void);
+void module_graph_enter_launch(void);
 void module_graph_quiesce_enter(void);
 void module_graph_quiesce_leave(void);
+void module_graph_build(int on);
 void module_graph_load_open(int open);
 int pool_memory_snapshot(CUdevice dev, int64_t *backing, int64_t *charged);
 void allocator_no_cancel_enter(void);
@@ -299,6 +301,10 @@ int module_kernel_unused(const void *kernel, CUcontext ctx, const void **library
 void module_kernel_mark_used(const void *kernel, CUcontext ctx);
 void module_kernel_mark_pending(const void *kernel, CUcontext ctx);
 void module_library_unloaded(const void *library);
+/* Around a graph instantiate or exec destroy: charge what the device holds
+ * for executable graphs (src/cuda/event.c). */
+void graph_memory_begin(void);
+int graph_memory_end(CUresult res, CUgraphExec exec);
 /* Runs call; if it is the first use of a library kernel in the current
  * context, charges what the driver places for it (src/cuda/event.c). */
 CUresult module_kernel_first_use(const void *kernel, CUstream stream,
@@ -343,6 +349,8 @@ CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
  * that kind of limit was charged. */
 CUresult module_adjust_heap_reserve(CUcontext ctx, cuuint64_t ctx_id,
                                     CUdevice dev, int64_t delta, int force);
+/* The same for executable graphs: a refund takes only what graphs were charged. */
+CUresult module_adjust_graph_reserve(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev, int64_t delta);
 /* Make sure a context has a limit entry before its limit changes, so its
  * charge always has an owner; -1 if it cannot be allocated. */
 int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev);

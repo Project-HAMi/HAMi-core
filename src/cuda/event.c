@@ -39,6 +39,9 @@ typedef struct {
     uint64_t teardown_snapshot;
 } module_load_scope_t;
 
+/* The scope of a graph build or destroy (graph_memory_begin). */
+static __thread module_load_scope_t graph_scope;
+
 static void module_load_scope_cleanup(void *arg) {
     module_load_scope_t *scope = (module_load_scope_t *)arg;
     if (scope->graph_quiesced) {
@@ -50,6 +53,7 @@ static void module_load_scope_cleanup(void *arg) {
         scope->load_open = 0;
     }
     if (scope->locked) {
+        module_graph_build(0);
         module_load_unlock();
         scope->locked = 0;
     }
@@ -154,6 +158,7 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int open
     ENSURE_RUNNING();
     module_load_lock();
     scope->locked = 1;
+    module_graph_build(scope == &graph_scope);
     module_graph_quiesce_enter();
     scope->graph_quiesced = 1;
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetCurrent) != NULL &&
@@ -173,6 +178,8 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int open
         open_load = rc == 0;
         if (rc == SAMPLE_NO_POOLS) {
             scope->pools_offset = 0;
+            /* Launches place pool memory, which this sample counts. */
+            if (scope == &graph_scope) module_graph_build(0);
             rc = sample_with_retry(scope->dev, attempts, &scope->before, &scope->teardown_snapshot);
         }
         scope->sampled = rc == 0;
@@ -265,6 +272,30 @@ static void heap_settle_unread_limit(module_load_scope_t *scope) {
     allocator_no_cancel_leave();
 }
 
+/* The sample that closes begin_module_load's. */
+static int sample_after_load(module_load_scope_t *scope, int64_t *after) {
+    int rc = SAMPLE_NO_POOLS;
+    if (scope->load_open) {
+        int64_t offset;
+        module_graph_quiesce_enter();
+        scope->graph_quiesced = 1;
+        rc = sample_outside_pools(scope->dev, after, &offset, NULL);
+        module_graph_load_open(0);
+        scope->load_open = 0;
+        if (rc == -1) {
+            /* Charged later from the pools as they are now. */
+            scope->pools_offset = offset;
+        }
+    }
+    if (rc == SAMPLE_NO_POOLS) {
+        if (scope == &graph_scope) module_graph_build(0);
+        rc = sample_unaccounted_self_bytes(scope->dev, after, NULL);
+        scope->before += scope->pools_offset;
+        scope->pools_offset = 0;
+    }
+    return rc;
+}
+
 /* Samples after the native call and charges what it placed to handle.  A load
  * that would pass the limit is undone with rollback.  With rollback NULL the
  * memory is already in use and cannot be undone, so it is charged anyway and
@@ -291,25 +322,7 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
     size_t heap = heap_backed_by_use(scope);
     int64_t after = 0;
     size_t size = 0;
-    int rc = SAMPLE_NO_POOLS;
-    if (scope->load_open) {
-        int64_t offset;
-        module_graph_quiesce_enter();
-        scope->graph_quiesced = 1;
-        rc = sample_outside_pools(scope->dev, &after, &offset, NULL);
-        module_graph_load_open(0);
-        scope->load_open = 0;
-        if (rc == -1) {
-            /* Charged later from the pools as they are now. */
-            scope->pools_offset = offset;
-        }
-    }
-    if (rc == SAMPLE_NO_POOLS) {
-        rc = sample_unaccounted_self_bytes(scope->dev, &after, NULL);
-        scope->before += scope->pools_offset;
-        scope->pools_offset = 0;
-    }
-    int measured = rc == 0;
+    int measured = sample_after_load(scope, &after) == 0;
     if (measured) {
         if (after > scope->before) {
             size = (size_t)(after - scope->before);
@@ -368,6 +381,49 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
     module_load_scope_cleanup(scope);
     allocator_no_cancel_leave();
     return CUDA_SUCCESS;
+}
+
+/* An executable graph holds memory that no allocation reports, 336 MiB for
+ * 50,000 nodes on a T4, and that driver keeps it after the destroy for the
+ * next graph. So the context is charged for what an instantiate adds and gets
+ * back only what a destroy frees; its teardown drops the rest. */
+void graph_memory_begin(void) {
+    /* A cancel waits until the call is over, so the load lock is released. */
+    allocator_no_cancel_enter();
+    begin_module_load(&graph_scope, 1, 1);
+}
+
+/* exec is the graph an instantiate made, NULL for a destroy. A graph past the
+ * limit is destroyed, what the driver keeps of it stays charged, and 1 is
+ * returned. */
+int graph_memory_end(CUresult res, CUgraphExec exec) {
+    module_load_scope_t *scope = &graph_scope;
+    int outside_pools = scope->load_open, refused = 0;
+    int64_t now = 0, offset;
+    if (res == CUDA_SUCCESS && scope->sampled &&
+        module_prepare_limit_entry(scope->ctx, scope->ctx_id, scope->dev) == 0 &&
+        sample_after_load(scope, &now) == 0) {
+        if (exec != NULL && now > scope->before) {
+            module_adjust_graph_reserve(scope->ctx, scope->ctx_id, scope->dev, now - scope->before);
+            now = scope->before;
+            if (oom_check(scope->dev, 0)) {
+                refused = 1;
+                CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphExecDestroy, exec);
+                graph_exec_destroyed(exec);
+                exec = NULL;
+                if ((outside_pools ? sample_outside_pools(scope->dev, &now, &offset, NULL)
+                                   : sample_unaccounted_self_bytes(scope->dev, &now, NULL)) != 0) {
+                    now = scope->before;
+                }
+            }
+        }
+        if (exec == NULL && now < scope->before) {
+            module_adjust_graph_reserve(scope->ctx, scope->ctx_id, scope->dev, now - scope->before);
+        }
+    }
+    module_load_scope_cleanup(scope);
+    allocator_no_cancel_leave();
+    return refused;
 }
 
 static CUresult unload_module_native(void *handle) {
