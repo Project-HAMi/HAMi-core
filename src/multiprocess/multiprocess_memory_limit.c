@@ -45,6 +45,8 @@ extern int nvml_map_reset_pending;   /* src/utils.c */
 
 _Static_assert(POSTINIT_FILE_LOCK_OFFSET > (off_t)sizeof(shared_region_t),
                "postinit file lock must remain outside the shared region");
+_Static_assert(offsetof(shrreg_proc_slot_t, seqlock) == offsetof(shrreg_proc_slot_t, exe_tag) + 4,
+               "exe_tag must stay in the padding before seqlock");
 
 int pidfound;
 
@@ -816,6 +818,13 @@ static int region_stamps_slots(void) {
            region_info.shared_region->minor_version >= 4;
 }
 
+/* High half: the registration (PID and start time), low half: the program. */
+static uint32_t exe_tag(int32_t pid, uint64_t start, uint32_t exe) {
+    uint64_t h = ((uint64_t)(uint32_t)pid * 0x9E3779B97F4A7C15ULL ^ start) * 0xFF51AFD7ED558CCDULL;
+
+    return exe != 0 ? (uint32_t)(h >> 48) << 16 | (exe & 0xFFFF) : 0;
+}
+
 static int slot_proc_state(shrreg_proc_slot_t *slot, int32_t pid) {
     int state = proc_alive(pid);
     uint64_t tag;
@@ -831,6 +840,7 @@ static int slot_proc_state(shrreg_proc_slot_t *slot, int32_t pid) {
         return state;
     }
     start = atomic_load_explicit(&slot->start_time, memory_order_relaxed);
+    uint32_t exe = atomic_load_explicit(&slot->exe_tag, memory_order_relaxed);
     now = proc_start_time(pid);
     /* Ignore a stamp changed by concurrent registration. */
     atomic_thread_fence(memory_order_acquire);
@@ -841,7 +851,16 @@ static int slot_proc_state(shrreg_proc_slot_t *slot, int32_t pid) {
     if (start == 0 || now == 0) {
         return state;
     }
-    return now == start ? PROC_STATE_ALIVE : PROC_STATE_NONALIVE;
+    if (now != start) {
+        return PROC_STATE_NONALIVE;
+    }
+    /* After exec the PID and start time stay, but the CUDA context is gone.
+     * A tag for another PID or start time is from an older writer: ignore it. */
+    uint32_t now_exe = exe_tag(pid, start, proc_exe_id(pid));
+    if (exe != 0 && now_exe != 0 && (exe >> 16) == (now_exe >> 16) && exe != now_exe) {
+        return PROC_STATE_NONALIVE;
+    }
+    return PROC_STATE_ALIVE;
 }
 
 static int proc_slot_exited(shrreg_proc_slot_t *slot, int32_t pid) {
@@ -858,7 +877,9 @@ static int proc_slot_exited(shrreg_proc_slot_t *slot, int32_t pid) {
 static void stamp_proc_slot(shrreg_proc_slot_t *slot, int32_t pid) {
     atomic_store_explicit(&slot->start_time_pid, 0, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
-    atomic_store_explicit(&slot->start_time, proc_start_time(pid), memory_order_relaxed);
+    uint64_t start = proc_start_time(pid);
+    atomic_store_explicit(&slot->start_time, start, memory_order_relaxed);
+    atomic_store_explicit(&slot->exe_tag, exe_tag(pid, start, proc_exe_id(pid)), memory_order_relaxed);
     atomic_store_explicit(&slot->start_time_pid, (uint64_t)pid, memory_order_release);
 }
 
