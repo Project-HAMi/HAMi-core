@@ -292,6 +292,8 @@ static void test_exec_process(void) {
         (void)!write(ready[1], &c, 1);
         (void)!read(go[0], &c, 1);
         execlp("sleep", "sleep", "30", (char *)NULL);
+        /* Tell the parent exec failed: on success the pipe only closes. */
+        (void)!write(ready[1], &c, 1);
         _exit(127);
     }
     close(ready[1]);
@@ -315,10 +317,19 @@ static void test_exec_process(void) {
 
     (void)!write(go[1], &c, 1);
     close(go[1]);
-    /* The pipe closes when exec succeeds. */
-    while (read(ready[0], &c, 1) < 0 && errno == EINTR) {
+    ssize_t got;
+    while ((got = read(ready[0], &c, 1)) < 0 && errno == EINTR) {
     }
     close(ready[0]);
+    expect_true("exec: sleep started", got == 0 && kill(child, 0) == 0);
+
+    /* An older library registering the PID again after exec starts the seqlock
+     * at 0 and leaves the stamp: the slot is then its live one. */
+    uint64_t seq = atomic_load(&slot->seqlock);
+    atomic_store(&slot->seqlock, 0);
+    expect_u64("older library after exec: reported usage", get_current_device_memory_usage(DEV),
+               before + CHARGE);
+    atomic_store(&slot->seqlock, seq);
     expect_u64("after exec: reported usage", get_current_device_memory_usage(DEV), before);
     sweep();
     expect_true("after exec: slot is still in the table", find_slot(child) == NULL);
