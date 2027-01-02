@@ -45,6 +45,8 @@ extern int nvml_map_reset_pending;   /* src/utils.c */
 
 _Static_assert(POSTINIT_FILE_LOCK_OFFSET > (off_t)sizeof(shared_region_t),
                "postinit file lock must remain outside the shared region");
+_Static_assert(offsetof(shrreg_proc_slot_t, seqlock) == offsetof(shrreg_proc_slot_t, exe_tag) + 4,
+               "exe_tag must stay in the padding before seqlock");
 
 int pidfound;
 
@@ -816,6 +818,11 @@ static int region_stamps_slots(void) {
            region_info.shared_region->minor_version >= 4;
 }
 
+/* Where this library starts a slot's seqlock when it registers the slot and
+ * stamps exe_tag. Older libraries start it at 0, also when they register the
+ * same PID again after exec, which leaves exe_tag as it was. */
+#define SLOT_SEQLOCK_BASE ((uint64_t)1 << 62)
+
 static int slot_proc_state(shrreg_proc_slot_t *slot, int32_t pid) {
     int state = proc_alive(pid);
     uint64_t tag;
@@ -831,6 +838,8 @@ static int slot_proc_state(shrreg_proc_slot_t *slot, int32_t pid) {
         return state;
     }
     start = atomic_load_explicit(&slot->start_time, memory_order_relaxed);
+    uint32_t exe = atomic_load_explicit(&slot->seqlock, memory_order_relaxed) >= SLOT_SEQLOCK_BASE
+                       ? atomic_load_explicit(&slot->exe_tag, memory_order_relaxed) : 0;
     now = proc_start_time(pid);
     /* Ignore a stamp changed by concurrent registration. */
     atomic_thread_fence(memory_order_acquire);
@@ -841,7 +850,12 @@ static int slot_proc_state(shrreg_proc_slot_t *slot, int32_t pid) {
     if (start == 0 || now == 0) {
         return state;
     }
-    return now == start ? PROC_STATE_ALIVE : PROC_STATE_NONALIVE;
+    if (now != start) {
+        return PROC_STATE_NONALIVE;
+    }
+    /* After exec the PID and start time stay, but the CUDA context is gone. */
+    uint32_t now_exe = exe != 0 ? proc_exe_id(pid) : 0;
+    return now_exe != 0 && now_exe != exe ? PROC_STATE_NONALIVE : PROC_STATE_ALIVE;
 }
 
 static int proc_slot_exited(shrreg_proc_slot_t *slot, int32_t pid) {
@@ -859,6 +873,7 @@ static void stamp_proc_slot(shrreg_proc_slot_t *slot, int32_t pid) {
     atomic_store_explicit(&slot->start_time_pid, 0, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&slot->start_time, proc_start_time(pid), memory_order_relaxed);
+    atomic_store_explicit(&slot->exe_tag, proc_exe_id(pid), memory_order_relaxed);
     atomic_store_explicit(&slot->start_time_pid, (uint64_t)pid, memory_order_release);
 }
 
@@ -1688,7 +1703,7 @@ static int init_proc_slot_nolock(void) {
         }
         if (slot_pid == current_pid) {
             stamp_proc_slot(&region->procs[i], current_pid);
-            atomic_store_explicit(&region->procs[i].seqlock, 0, memory_order_relaxed);  // Reset seqlock
+            atomic_store_explicit(&region->procs[i].seqlock, SLOT_SEQLOCK_BASE, memory_order_relaxed);  // Reset seqlock
             atomic_store_explicit(&region->procs[i].status, 1, memory_order_release);
 
             // Zero out atomics
@@ -1714,7 +1729,7 @@ static int init_proc_slot_nolock(void) {
         // A reused slot is already in the table, so the PID goes last. Until then refuse charges,
         // which add_gpu_device_memory_usage() would otherwise keep out of the slot.
         __atomic_store_n(&slot_registered, 0, __ATOMIC_SEQ_CST);
-        atomic_store_explicit(&region->procs[free_slot].seqlock, 0, memory_order_relaxed);  // Start even (no write)
+        atomic_store_explicit(&region->procs[free_slot].seqlock, SLOT_SEQLOCK_BASE, memory_order_relaxed);  // Start even (no write)
         atomic_store_explicit(&region->procs[free_slot].hostpid, 0, memory_order_relaxed);
         atomic_store_explicit(&region->procs[free_slot].status, 1, memory_order_release);
 

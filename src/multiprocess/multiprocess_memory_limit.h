@@ -89,6 +89,9 @@ typedef struct {
     _Atomic uint64_t monitorused[CUDA_DEVICE_MAX_COUNT];
     device_util_t device_util[CUDA_DEVICE_MAX_COUNT];
     _Atomic int32_t status;
+    /* The program the process ran at registration (proc_exe_id), in former padding;
+     * trusted only while seqlock is at least SLOT_SEQLOCK_BASE. */
+    _Atomic uint32_t exe_tag;
     _Atomic uint64_t seqlock;      // Sequence lock for consistent snapshots
     /* Registration identity in former padding; trusted in regions since 1.4. */
     _Atomic uint64_t start_time;

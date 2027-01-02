@@ -270,6 +270,74 @@ static void test_live_process(void) {
     }
 }
 
+/* exec keeps the PID and start time but ends the CUDA context, so the slot the
+ * process registered before exec no longer counts. */
+static void test_exec_process(void) {
+    int ready[2], go[2];
+    char c = 0;
+
+    if (pipe2(ready, O_CLOEXEC) != 0 || pipe2(go, O_CLOEXEC) != 0) {
+        perror("pipe2");
+        failures++;
+        return;
+    }
+    pid_t child = fork();
+    if (child < 0) {
+        perror("fork");
+        failures++;
+        return;
+    }
+    if (child == 0) {
+        ensure_initialized();
+        (void)!write(ready[1], &c, 1);
+        (void)!read(go[0], &c, 1);
+        execlp("sleep", "sleep", "30", (char *)NULL);
+        /* Tell the parent exec failed: on success the pipe only closes. */
+        (void)!write(ready[1], &c, 1);
+        _exit(127);
+    }
+    close(ready[1]);
+    close(go[0]);
+    uint64_t before = get_current_device_memory_usage(DEV);
+    while (read(ready[0], &c, 1) < 0 && errno == EINTR) {
+    }
+    shrreg_proc_slot_t *slot = find_slot(child);
+    expect_true("before exec: child registered", slot != NULL && atomic_load(&slot->exe_tag) != 0);
+    if (slot == NULL) {
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+        return;
+    }
+    atomic_store(&slot->used[DEV].total, CHARGE);
+    atomic_store(&slot->used[DEV].data_size, CHARGE);
+    expect_u64("before exec: reported usage", get_current_device_memory_usage(DEV),
+               before + CHARGE);
+    sweep();
+    expect_true("before exec: swept a live slot", find_slot(child) != NULL);
+
+    (void)!write(go[1], &c, 1);
+    close(go[1]);
+    ssize_t got;
+    while ((got = read(ready[0], &c, 1)) < 0 && errno == EINTR) {
+    }
+    close(ready[0]);
+    expect_true("exec: sleep started", got == 0 && kill(child, 0) == 0);
+
+    /* An older library registering the PID again after exec starts the seqlock
+     * at 0 and leaves the stamp: the slot is then its live one. */
+    uint64_t seq = atomic_load(&slot->seqlock);
+    atomic_store(&slot->seqlock, 0);
+    expect_u64("older library after exec: reported usage", get_current_device_memory_usage(DEV),
+               before + CHARGE);
+    atomic_store(&slot->seqlock, seq);
+    expect_u64("after exec: reported usage", get_current_device_memory_usage(DEV), before);
+    sweep();
+    expect_true("after exec: slot is still in the table", find_slot(child) == NULL);
+    kill(child, SIGKILL);
+    while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
+    }
+}
+
 /* Older regions retain PID-only checks. */
 static void test_region_from_older_library(pid_t tid) {
     uint32_t minor = region->minor_version;
@@ -327,6 +395,7 @@ int main(void) {
     test_pid_taken_by_thread(tid);
     test_unstamped_slot_still_counts(tid);
     test_live_process();
+    test_exec_process();
     test_region_from_older_library(tid);
 
     unlink(cache_path);

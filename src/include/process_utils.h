@@ -140,6 +140,20 @@ static uint64_t proc_start_time(int32_t pid) {
     return start;
 }
 
+/* The program file a process runs, or 0 if it cannot be read. exec changes it
+ * but keeps the PID and start time. */
+static uint32_t proc_exe_id(int32_t pid) {
+    char path[32];
+    struct stat st;
+
+    snprintf(path, sizeof(path), "/proc/%d/exe", pid);
+    if (stat(path, &st) != 0) {
+        return 0;
+    }
+    uint64_t id = ((uint64_t)st.st_ino ^ (uint64_t)st.st_dev << 40) * 0x9E3779B97F4A7C15ULL;
+    return (uint32_t)(id >> 32) | 1;
+}
+
 int proc_alive(int32_t pid) {
     int saved_errno = errno;
     int res = -1;
