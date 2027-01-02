@@ -994,6 +994,8 @@ static CUresult stub_graph_add_node(CUgraphNode *node, CUgraph graph,
 /* A graph with one kernel node running stack_graph_fn. */
 static CUgraph stack_graph;
 static CUfunction stack_graph_fn;
+static int stack_graph_by_kern;   /* the node names its kernel in kern, not func */
+static int stack_graph_fail;      /* instantiate fails once, after the driver raise */
 #define STACK_GRAPH_NODE ((CUgraphNode)(uintptr_t)0x9100)
 static int fake_local_of(CUfunction f);
 
@@ -1011,7 +1013,18 @@ static CUresult stub_graph_instantiate(CUgraphExec *exec, CUgraph graph,
             fake_nvml_used += (need - fake_stack_limit) * 1024;
             fake_stack_limit = need;
         }
+        if (stack_graph_fail) {
+            stack_graph_fail = 0;
+            return CUDA_ERROR_INVALID_VALUE;
+        }
     }
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_exec_child_set_params(CUgraphExec exec, CUgraphNode node, CUgraph child) {
+    (void)exec;
+    (void)node;
+    (void)child;
     return CUDA_SUCCESS;
 }
 
@@ -1036,6 +1049,11 @@ static CUresult stub_graph_node_get_type(CUgraphNode node, CUgraphNodeType *type
 static CUresult stub_graph_kernel_node_get_params(CUgraphNode node, CUDA_KERNEL_NODE_PARAMS *p) {
     if (node != STACK_GRAPH_NODE) return CUDA_ERROR_INVALID_VALUE;
     memset(p, 0, sizeof(*p));
+#if CUDA_VERSION >= 12000
+    if (stack_graph_by_kern) {
+        p->kern = (CUkernel)stack_graph_fn;
+    } else
+#endif
     p->func = stack_graph_fn;
     p->gridDimX = p->gridDimY = p->gridDimZ = 1;
     p->blockDimX = p->blockDimY = p->blockDimZ = 1;
@@ -1938,6 +1956,8 @@ static void init_stub_table(void) {
         (void *)stub_graph_kernel_node_get_params;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphChildGraphNodeGetGraph)].fn_ptr =
         (void *)stub_graph_child_get_graph;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphExecChildGraphNodeSetParams)].fn_ptr =
+        (void *)stub_exec_child_set_params;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuThreadExchangeStreamCaptureMode)].fn_ptr =
         (void *)stub_thread_exchange_capture_mode;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGetGraphMemAttribute)].fn_ptr =
@@ -4595,6 +4615,43 @@ static int test_graph_instantiate_local_memory(void) {
     REQUIRE(cuGraphInstantiate(&exec, stack_graph, NULL, NULL, 0) == CUDA_ERROR_OUT_OF_MEMORY);
     REQUIRE(fake_stack_limit == 1024);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+
+    /* A failed instantiate gets the old limit and the charge back; a retry charges once. */
+    current_ctx = (CUcontext)(uintptr_t)0x800;
+    fake_stack_limit = 1024;
+    stack_graph_fn = (CUfunction)(uintptr_t)0x7700;
+    set_fake_local(stack_graph_fn, 64 * 1024);
+    base = get_gpu_memory_usage(TEST_DEV);
+    stack_graph_fail = 1;
+    REQUIRE(cuGraphInstantiate(&exec, stack_graph, NULL, NULL, 0) == CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(fake_stack_limit == 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    REQUIRE(cuGraphInstantiate(&exec, stack_graph, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(fake_stack_limit == 64 * 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+
+#if CUDA_VERSION >= 12000
+    /* A library kernel named in kern. */
+    current_ctx = (CUcontext)(uintptr_t)0x900;
+    fake_stack_limit = 1024;
+    stack_graph_fn = (CUfunction)(uintptr_t)0x7800;
+    set_fake_local(stack_graph_fn, 64 * 1024);
+    stack_graph_by_kern = 1;
+    base = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuGraphInstantiate(&exec, stack_graph, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+    stack_graph_by_kern = 0;
+#endif
+
+    /* A child graph set on an instantiated graph. */
+    current_ctx = (CUcontext)(uintptr_t)0xa00;
+    fake_stack_limit = 1024;
+    stack_graph_fn = (CUfunction)(uintptr_t)0x7900;
+    set_fake_local(stack_graph_fn, 64 * 1024);
+    base = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuGraphExecChildGraphNodeSetParams(exec, STACK_GRAPH_NODE, stack_graph) == CUDA_SUCCESS);
+    REQUIRE(fake_stack_limit == 64 * 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
     stack_graph = NULL;
     return 0;
 }

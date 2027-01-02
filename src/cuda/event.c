@@ -1422,6 +1422,42 @@ static int launch_context_device(CUcontext ctx, CUdevice *dev) {
     return ok;
 }
 
+/* Local memory per thread of f, a CUfunction or a library CUkernel, in ctx. */
+static int kernel_local_size(CUfunction f, CUcontext ctx) {
+    int local = 0;
+    if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuFuncGetAttribute, &local,
+                           CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, f) == CUDA_SUCCESS) {
+        return local;
+    }
+    local = 0;
+#if CUDA_VERSION >= 12000
+    /* The runtime launches library kernels by their CUkernel, which
+     * cuFuncGetAttribute rejects. */
+    CUdevice dev;
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuKernelGetAttribute) == NULL ||
+        !launch_context_device(ctx, &dev) ||
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuKernelGetAttribute, &local,
+                           CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, (CUkernel)f,
+                           dev) != CUDA_SUCCESS) {
+        local = 0;
+    }
+#endif
+    return local;
+}
+
+int launch_local_size(CUfunction f) {
+    CUcontext ctx;
+    if (f == NULL || CUDA_FIND_ENTRY(cuda_library_entry, cuFuncGetAttribute) == NULL ||
+        !current_context(&ctx)) {
+        return 0;
+    }
+    /* Reading a library kernel's attribute loads it outside the sample of its first use. */
+    if (module_kernels_tracked() && module_kernel_unused(f, ctx, NULL)) {
+        return 0;
+    }
+    return kernel_local_size(f, ctx);
+}
+
 CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, const launch_geometry_t *geo,
                                      launch_stack_raise_t *raise) {
     if (raise != NULL) {
@@ -1442,24 +1478,7 @@ CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, const launch
         if (module_kernels_tracked() && module_kernel_unused(f, ctx, NULL)) {
             return CUDA_SUCCESS;
         }
-        int local = 0;
-        if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuFuncGetAttribute, &local,
-                               CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, f) != CUDA_SUCCESS) {
-            local = 0;
-#if CUDA_VERSION >= 12000
-            /* The runtime launches library kernels by their CUkernel, which
-             * cuFuncGetAttribute rejects. */
-            CUdevice dev;
-            if (CUDA_FIND_ENTRY(cuda_library_entry, cuKernelGetAttribute) == NULL ||
-                !launch_context_device(ctx, &dev) ||
-                CUDA_OVERRIDE_CALL(cuda_library_entry, cuKernelGetAttribute, &local,
-                                   CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, (CUkernel)f,
-                                   dev) != CUDA_SUCCESS) {
-                local = 0;
-            }
-#endif
-        }
-        *seen = (launch_stack_seen_t){f, gen, local, NULL};
+        *seen = (launch_stack_seen_t){f, gen, kernel_local_size(f, ctx), NULL};
     }
     if (seen->local <= 0) {
         return CUDA_SUCCESS;
