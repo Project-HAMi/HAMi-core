@@ -78,6 +78,21 @@ void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
     limited_threads += grids * blocks;
     limited_launches++;
 }
+/* The stack reservation for launches and graphs is tested in test_module_accounting. */
+CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, const launch_geometry_t *geo,
+                                     launch_stack_raise_t *raise) {
+    (void)f;
+    (void)stream;
+    (void)geo;
+    if (raise != NULL) {
+        memset(raise, 0, sizeof(*raise));
+    }
+    return CUDA_SUCCESS;
+}
+CUresult launch_finish_local_memory(const launch_stack_raise_t *raise, CUresult res) {
+    (void)raise;
+    return res;
+}
 void ensure_initialized(void) {}
 void ensure_hostpid(void) {}
 /* context.c asks for driver admission; the broker is off in these tests. */

@@ -1471,7 +1471,7 @@ CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, const launch
         return CUDA_SUCCESS;
     }
     /* A launch into a capturing stream is recorded, not run: the stack grows
-     * when the graph runs (left to graph launch accounting). */
+     * when the graph is instantiated, which charges it (graph_reserve_stack). */
     CUstreamCaptureStatus cap = CU_STREAM_CAPTURE_STATUS_NONE;
     cuuint64_t cap_id;
     CUgraph cap_graph;

@@ -991,25 +991,61 @@ static CUresult stub_graph_add_node(CUgraphNode *node, CUgraph graph,
     return CUDA_SUCCESS;
 }
 
+/* A graph with one kernel node running stack_graph_fn. */
+static CUgraph stack_graph;
+static CUfunction stack_graph_fn;
+#define STACK_GRAPH_NODE ((CUgraphNode)(uintptr_t)0x9100)
+static int fake_local_of(CUfunction f);
+
 static CUresult stub_graph_instantiate(CUgraphExec *exec, CUgraph graph,
                                        CUgraphNode *err, char *log,
                                        size_t buf_size) {
-    (void)graph;
     (void)err;
     (void)log;
     (void)buf_size;
     *exec = (CUgraphExec)(uintptr_t)0x2222;
+    if (graph != NULL && graph == stack_graph) {
+        /* Like the driver, instantiate raises the stack for the kernel. */
+        size_t need = (size_t)fake_local_of(stack_graph_fn);
+        if (need > fake_stack_limit) {
+            fake_nvml_used += (need - fake_stack_limit) * 1024;
+            fake_stack_limit = need;
+        }
+    }
     return CUDA_SUCCESS;
 }
 
 static CUresult stub_graph_get_nodes(CUgraph graph, CUgraphNode *nodes,
                                      size_t *num_nodes) {
-    (void)graph;
-    (void)nodes;
+    size_t n = graph != NULL && graph == stack_graph ? 1 : 0;
+    if (nodes != NULL && n > 0) {
+        nodes[0] = STACK_GRAPH_NODE;
+    }
     if (num_nodes != NULL) {
-        *num_nodes = 0;
+        *num_nodes = n;
     }
     return CUDA_SUCCESS;
+}
+
+static CUresult stub_graph_node_get_type(CUgraphNode node, CUgraphNodeType *type) {
+    if (node != STACK_GRAPH_NODE) return CUDA_ERROR_INVALID_VALUE;
+    *type = CU_GRAPH_NODE_TYPE_KERNEL;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_graph_kernel_node_get_params(CUgraphNode node, CUDA_KERNEL_NODE_PARAMS *p) {
+    if (node != STACK_GRAPH_NODE) return CUDA_ERROR_INVALID_VALUE;
+    memset(p, 0, sizeof(*p));
+    p->func = stack_graph_fn;
+    p->gridDimX = p->gridDimY = p->gridDimZ = 1;
+    p->blockDimX = p->blockDimY = p->blockDimZ = 1;
+    return CUDA_SUCCESS;
+}
+
+static CUresult stub_graph_child_get_graph(CUgraphNode node, CUgraph *graph) {
+    (void)node;
+    (void)graph;
+    return CUDA_ERROR_INVALID_VALUE;
 }
 
 static CUresult stub_thread_exchange_capture_mode(CUstreamCaptureMode *mode) {
@@ -1896,6 +1932,12 @@ static void init_stub_table(void) {
         (void *)stub_graph_instantiate;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphGetNodes)].fn_ptr =
         (void *)stub_graph_get_nodes;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphNodeGetType)].fn_ptr =
+        (void *)stub_graph_node_get_type;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphKernelNodeGetParams_v2)].fn_ptr =
+        (void *)stub_graph_kernel_node_get_params;
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuGraphChildGraphNodeGetGraph)].fn_ptr =
+        (void *)stub_graph_child_get_graph;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuThreadExchangeStreamCaptureMode)].fn_ptr =
         (void *)stub_thread_exchange_capture_mode;
     cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGetGraphMemAttribute)].fn_ptr =
@@ -4529,6 +4571,34 @@ static int test_launch_local_memory_charge(void) {
     return 0;
 }
 
+/* The driver raises the stack for a graph's kernels when it instantiates the
+ * graph: the raise is made and charged first, as for a launch, and one past
+ * the quota refuses the instantiate and leaves the limit. */
+static int test_graph_instantiate_local_memory(void) {
+    REQUIRE(set_current_device_memory_limit(TEST_DEV, 512 * MIB) == 0);
+    current_ctx = (CUcontext)(uintptr_t)0x600;
+    fake_stack_limit = 1024;
+    stack_graph = (CUgraph)(uintptr_t)0x9000;
+    stack_graph_fn = (CUfunction)(uintptr_t)0x7500;
+    set_fake_local(stack_graph_fn, 64 * 1024);
+    uint64_t base = get_gpu_memory_usage(TEST_DEV);
+    CUgraphExec exec;
+    REQUIRE(cuGraphInstantiate(&exec, stack_graph, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(fake_stack_limit == 64 * 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+
+    current_ctx = (CUcontext)(uintptr_t)0x700;
+    fake_stack_limit = 1024;
+    stack_graph_fn = (CUfunction)(uintptr_t)0x7600;
+    set_fake_local(stack_graph_fn, 1024 * 1024);
+    base = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuGraphInstantiate(&exec, stack_graph, NULL, NULL, 0) == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(fake_stack_limit == 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    stack_graph = NULL;
+    return 0;
+}
+
 /* A raise past the quota refuses the launch on every launch entry point: the
  * kernel never runs, the limit stays, and nothing is charged. */
 static int test_launch_local_memory_over_quota(void) {
@@ -5427,6 +5497,8 @@ static int run_tests(void) {
                                      "launch_local_memory_charge");
     extra_fails += run_isolated_case(test_launch_local_memory_over_quota,
                                      "launch_local_memory_over_quota");
+    extra_fails += run_isolated_case(test_graph_instantiate_local_memory,
+                                     "graph_instantiate_local_memory");
     extra_fails += run_isolated_case(test_launch_local_memory_after_lowering,
                                      "launch_local_memory_after_lowering");
     extra_fails += run_isolated_case(test_launch_local_memory_during_capture,
