@@ -723,16 +723,55 @@ static CUresult track_exec(CUresult res, graph_exec_state *state, CUgraph graph,
 #define NODE_KERNEL(p) ((p)->func)
 #endif
 
-/** The kernel of graph, its child graphs or conditional bodies that needs the most local memory per thread. */
-static CUfunction graph_stack_kernel(CUgraph graph, int depth, int *most) {
+/* Stack reservations of one graph call, one per context its kernels run in. */
+#define GRAPH_STACK_CTXS 8
+typedef struct {
+    int n;
+    CUcontext ctx[GRAPH_STACK_CTXS];
+    CUfunction f[GRAPH_STACK_CTXS];   /* the kernel needing the most local memory there */
+    int local[GRAPH_STACK_CTXS];
+    launch_stack_raise_t raise[GRAPH_STACK_CTXS];
+} graph_stack_raise_t;
+
+/* A kernel node's context: since CUDA 12 it can name one, else the current one. */
+static CUcontext node_context(CUcontext ctx) {
+    if (ctx == NULL && (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetCurrent) == NULL ||
+                        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetCurrent, &ctx) != CUDA_SUCCESS))
+        return NULL;
+    return ctx;
+}
+#if CUDA_VERSION >= 12000
+#define NODE_CONTEXT(p) node_context((p)->ctx)
+#else
+#define NODE_CONTEXT(p) node_context(NULL)
+#endif
+
+static void stack_need(graph_stack_raise_t *r, CUfunction f, CUcontext ctx) {
+    int i = 0;
+    while (i < r->n && r->ctx[i] != ctx) i++;
+    if (ctx == NULL || i == GRAPH_STACK_CTXS) return;
+    int local = launch_local_size(f, ctx);
+    if (i == r->n) {
+        if (local <= 0) return;
+        r->n++;
+        r->ctx[i] = ctx;
+        r->local[i] = 0;
+    }
+    if (local > r->local[i]) {
+        r->local[i] = local;
+        r->f[i] = f;
+    }
+}
+
+/** Per context, the kernel of graph, its child graphs or conditional bodies that needs the most local memory. */
+static void graph_stack_kernels(CUgraph graph, int depth, graph_stack_raise_t *r) {
     size_t count = 0;
-    CUfunction top = NULL;
     if (depth > LAUNCH_COST_MAX_DEPTH ||
         CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphGetNodes, graph, NULL, &count) != CUDA_SUCCESS ||
         count == 0)
-        return NULL;
+        return;
     CUgraphNode *nodes = malloc(count * sizeof(*nodes));
-    if (nodes == NULL) return NULL;
+    if (nodes == NULL) return;
     if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphGetNodes, graph, nodes, &count) == CUDA_SUCCESS) {
         for (size_t i = 0; i < count; i++) {
             CUgraphNodeType type;
@@ -741,49 +780,60 @@ static CUfunction graph_stack_kernel(CUgraph graph, int depth, int *most) {
             if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphNodeGetType, nodes[i], &type) != CUDA_SUCCESS)
                 continue;
             if (type == CU_GRAPH_NODE_TYPE_KERNEL) {
-                if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphKernelNodeGetParams_v2, nodes[i], &p) !=
+                if (CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphKernelNodeGetParams_v2, nodes[i], &p) ==
                     CUDA_SUCCESS)
-                    continue;
-                int local = launch_local_size(NODE_KERNEL(&p));
-                if (local > *most) {
-                    *most = local;
-                    top = NODE_KERNEL(&p);
-                }
+                    stack_need(r, NODE_KERNEL(&p), NODE_CONTEXT(&p));
 #if CUDA_VERSION >= 12030
             } else if (type == CU_GRAPH_NODE_TYPE_CONDITIONAL) {
                 unsigned int size;
                 CUgraph *bodies = conditional_graphs(nodes[i], &size);
-                for (unsigned int b = 0; b < size; b++) {
-                    CUfunction f = graph_stack_kernel(bodies[b], depth + 1, most);
-                    if (f != NULL) top = f;
-                }
+                for (unsigned int b = 0; b < size; b++) graph_stack_kernels(bodies[b], depth + 1, r);
                 free(bodies);
 #endif
             } else if (type == CU_GRAPH_NODE_TYPE_GRAPH &&
                        CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphChildGraphNodeGetGraph, nodes[i],
                                           &child) == CUDA_SUCCESS) {
-                CUfunction f = graph_stack_kernel(child, depth + 1, most);
-                if (f != NULL) top = f;
+                graph_stack_kernels(child, depth + 1, r);
             }
         }
     }
     free(nodes);
-    return top;
+}
+
+/** Keep or roll back the reservations after the native call returned res. */
+static CUresult graph_finish_stack(const graph_stack_raise_t *r, CUresult res) {
+    for (int i = 0; i < r->n; i++) launch_finish_local_memory(&r->raise[i], res);
+    return res;
+}
+
+/** Reserve the gathered kernels' stack, each in its context; none stays if one is refused. */
+static CUresult reserve_stack_needs(graph_stack_raise_t *r) {
+    int n = r->n;
+    for (r->n = 0; r->n < n; r->n++) {
+        CUresult res = launch_reserve_local_memory_in(r->f[r->n], r->ctx[r->n], &r->raise[r->n]);
+        if (res != CUDA_SUCCESS) return graph_finish_stack(r, res);
+    }
+    return CUDA_SUCCESS;
 }
 
 /** The driver raises the stack for a graph's kernels when it instantiates the graph:
- * raise it first, charged, as a direct launch of the largest of them would. */
-static CUresult graph_reserve_stack(CUgraph graph, launch_stack_raise_t *raise) {
-    int most = 0;
-    memset(raise, 0, sizeof(*raise));
+ * raise it first, charged, as a direct launch of the largest of them in each context would. */
+static CUresult graph_reserve_stack(CUgraph graph, graph_stack_raise_t *r) {
+    r->n = 0;
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuGraphGetNodes) == NULL ||
         CUDA_FIND_ENTRY(cuda_library_entry, cuGraphNodeGetType) == NULL ||
         CUDA_FIND_ENTRY(cuda_library_entry, cuGraphKernelNodeGetParams_v2) == NULL ||
-        CUDA_FIND_ENTRY(cuda_library_entry, cuGraphChildGraphNodeGetGraph) == NULL ||
-        CUDA_FIND_ENTRY(cuda_library_entry, cuFuncGetAttribute) == NULL)
+        CUDA_FIND_ENTRY(cuda_library_entry, cuGraphChildGraphNodeGetGraph) == NULL)
         return CUDA_SUCCESS;
-    CUfunction f = graph_stack_kernel(graph, 0, &most);
-    return f != NULL ? launch_reserve_local_memory(f, NULL, NULL, raise) : CUDA_SUCCESS;
+    graph_stack_kernels(graph, 0, r);
+    return reserve_stack_needs(r);
+}
+
+/** The same for one kernel set on an instantiated graph. */
+static CUresult node_reserve_stack(CUfunction f, CUcontext ctx, graph_stack_raise_t *r) {
+    r->n = 0;
+    if (f != NULL) stack_need(r, f, ctx);
+    return reserve_stack_needs(r);
 }
 
 /** Prepare graph-accounting state before native graph instantiation. */
@@ -791,19 +841,19 @@ static CUresult instantiate_graph(cuda_sym_t instantiate, CUgraphExec *phGraphEx
                                   CUgraphNode *phErrorNode, char *logBuffer, size_t bufferSize) {
     if (instantiate == NULL) return CUDA_ERROR_NOT_SUPPORTED;
     graph_exec_state *state;
-    launch_stack_raise_t raise;
+    graph_stack_raise_t raise;
     CUresult res = graph_reserve_stack(hGraph, &raise);
     if (res != CUDA_SUCCESS) return res;
     module_graph_enter_whole_load();
     res = graph_exec_prepare(hGraph, &state);
     if (res != CUDA_SUCCESS) {
         module_graph_leave();
-        return launch_finish_local_memory(&raise, res);
+        return graph_finish_stack(&raise, res);
     }
     res = instantiate(phGraphExec, hGraph, phErrorNode, logBuffer, bufferSize);
     res = track_exec(res, state, hGraph, phGraphExec);
     module_graph_leave();
-    return launch_finish_local_memory(&raise, res);
+    return graph_finish_stack(&raise, res);
 }
 
 CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, CUgraphNode *phErrorNode,
@@ -823,20 +873,20 @@ CUresult cuGraphInstantiate_v2(CUgraphExec *phGraphExec, CUgraph hGraph, CUgraph
 CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph, unsigned long long flags) {
     LOG_DEBUG("cuGraphInstantiateWithFlags");
     graph_exec_state *state;
-    launch_stack_raise_t raise;
+    graph_stack_raise_t raise;
     CUresult res = graph_reserve_stack(hGraph, &raise);
     if (res != CUDA_SUCCESS) return res;
     module_graph_enter_whole_load();
     res = graph_exec_prepare(hGraph, &state);
     if (res != CUDA_SUCCESS) {
         module_graph_leave();
-        return launch_finish_local_memory(&raise, res);
+        return graph_finish_stack(&raise, res);
     }
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphInstantiateWithFlags, phGraphExec,
                                       hGraph, flags);
     res = track_exec(res, state, hGraph, phGraphExec);
     module_graph_leave();
-    return launch_finish_local_memory(&raise, res);
+    return graph_finish_stack(&raise, res);
 }
 
 /** Instantiate a graph with parameters and reserve quota for any requested upload. */
@@ -844,14 +894,14 @@ static CUresult instantiate_with_params(cuda_sym_t instantiate, CUgraphExec *exe
                                         CUDA_GRAPH_INSTANTIATE_PARAMS *params, int per_thread) {
     if (instantiate == NULL) return CUDA_ERROR_NOT_SUPPORTED;
     graph_exec_state *state;
-    launch_stack_raise_t raise;
+    graph_stack_raise_t raise;
     CUresult res = graph_reserve_stack(graph, &raise);
     if (res != CUDA_SUCCESS) return res;
     module_graph_enter_whole_load();
     res = graph_exec_prepare(graph, &state);
     if (res != CUDA_SUCCESS) {
         module_graph_leave();
-        return launch_finish_local_memory(&raise, res);
+        return graph_finish_stack(&raise, res);
     }
     int upload = params != NULL && (params->flags & CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD);
     CUstream stream = upload ? params->hUploadStream : NULL;
@@ -861,14 +911,14 @@ static CUresult instantiate_with_params(cuda_sym_t instantiate, CUgraphExec *exe
         if (res != CUDA_SUCCESS) {
             graph_exec_discard(state);
             module_graph_leave();
-            return launch_finish_local_memory(&raise, res);
+            return graph_finish_stack(&raise, res);
         }
     }
     res = instantiate(exec, graph, params);
     if (upload) graph_exec_end(state, stream, res);
     res = track_exec(res, state, graph, exec);
     module_graph_leave();
-    return launch_finish_local_memory(&raise, res);
+    return graph_finish_stack(&raise, res);
 }
 
 CUresult cuGraphInstantiateWithParams(CUgraphExec *exec, CUgraph graph,
@@ -1059,13 +1109,13 @@ CUresult cuGraphExecUpdate_v2(CUgraphExec hGraphExec, CUgraph hGraph, CUgraphExe
     /* Drivers before 12.0 only export the legacy signature, which takes different arguments. */
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuGraphExecUpdate_v2) == NULL) return CUDA_ERROR_NOT_SUPPORTED;
     graph_exec_state *state;
-    launch_stack_raise_t raise;
+    graph_stack_raise_t raise;
     CUresult res = graph_reserve_stack(hGraph, &raise);
     if (res != CUDA_SUCCESS) return res;
     res = exec_update_begin(hGraph, &state);
-    if (res != CUDA_SUCCESS) return launch_finish_local_memory(&raise, res);
+    if (res != CUDA_SUCCESS) return graph_finish_stack(&raise, res);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphExecUpdate_v2, hGraphExec, hGraph, resultInfo);
-    return launch_finish_local_memory(&raise, exec_update_end(res, hGraphExec, hGraph, state));
+    return graph_finish_stack(&raise, exec_update_end(res, hGraphExec, hGraph, state));
 }
 
 /** Recharge an executable graph updated through the pre-12.0 signature. */
@@ -1073,14 +1123,14 @@ CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph, CUgraphNode *
                            CUgraphExecUpdateResult *updateResult_out) {
     LOG_DEBUG("cuGraphExecUpdate");
     graph_exec_state *state;
-    launch_stack_raise_t raise;
+    graph_stack_raise_t raise;
     CUresult res = graph_reserve_stack(hGraph, &raise);
     if (res != CUDA_SUCCESS) return res;
     res = exec_update_begin(hGraph, &state);
-    if (res != CUDA_SUCCESS) return launch_finish_local_memory(&raise, res);
+    if (res != CUDA_SUCCESS) return graph_finish_stack(&raise, res);
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphExecUpdate, hGraphExec, hGraph, hErrorNode_out,
                              updateResult_out);
-    return launch_finish_local_memory(&raise, exec_update_end(res, hGraphExec, hGraph, state));
+    return graph_finish_stack(&raise, exec_update_end(res, hGraphExec, hGraph, state));
 }
 
 /** Disabled kernel nodes have no launch cost until the application enables them again. */
@@ -1098,11 +1148,11 @@ CUresult cuGraphExecKernelNodeSetParams_v2(CUgraphExec hGraphExec, CUgraphNode h
     LOG_DEBUG("cuGraphExecKernelNodeSetParams_v2");
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuGraphExecKernelNodeSetParams_v2) == NULL) return CUDA_ERROR_NOT_SUPPORTED;
     /* The driver raises the stack for the new kernel here. */
-    launch_stack_raise_t raise;
-    CUresult res = launch_reserve_local_memory(nodeParams != NULL ? NODE_KERNEL(nodeParams) : NULL, NULL, NULL,
-                                               &raise);
+    graph_stack_raise_t raise;
+    CUresult res = nodeParams != NULL ? node_reserve_stack(NODE_KERNEL(nodeParams), NODE_CONTEXT(nodeParams), &raise)
+                                      : node_reserve_stack(NULL, NULL, &raise);
     if (res != CUDA_SUCCESS) return res;
-    res = launch_finish_local_memory(&raise, CUDA_OVERRIDE_CALL(cuda_library_entry,
+    res = graph_finish_stack(&raise, CUDA_OVERRIDE_CALL(cuda_library_entry,
         cuGraphExecKernelNodeSetParams_v2, hGraphExec, hNode, nodeParams));
     if (res == CUDA_SUCCESS)
         launch_cost_set_node(hGraphExec, hNode, kernel_threads(nodeParams->gridDimX, nodeParams->gridDimY,
@@ -1114,10 +1164,10 @@ CUresult cuGraphExecKernelNodeSetParams_v2(CUgraphExec hGraphExec, CUgraphNode h
 CUresult cuGraphExecKernelNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode,
                                         const CUDA_KERNEL_NODE_PARAMS_v1 *nodeParams) {
     LOG_DEBUG("cuGraphExecKernelNodeSetParams");
-    launch_stack_raise_t raise;
-    CUresult res = launch_reserve_local_memory(nodeParams != NULL ? nodeParams->func : NULL, NULL, NULL, &raise);
+    graph_stack_raise_t raise;
+    CUresult res = node_reserve_stack(nodeParams != NULL ? nodeParams->func : NULL, node_context(NULL), &raise);
     if (res != CUDA_SUCCESS) return res;
-    res = launch_finish_local_memory(&raise, CUDA_OVERRIDE_CALL(cuda_library_entry,
+    res = graph_finish_stack(&raise, CUDA_OVERRIDE_CALL(cuda_library_entry,
         cuGraphExecKernelNodeSetParams, hGraphExec, hNode, nodeParams));
     if (res == CUDA_SUCCESS)
         launch_cost_set_node(hGraphExec, hNode, kernel_threads(nodeParams->gridDimX, nodeParams->gridDimY,
@@ -1129,13 +1179,14 @@ CUresult cuGraphExecKernelNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNod
 CUresult cuGraphExecNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode, CUgraphNodeParams *nodeParams) {
     LOG_DEBUG("cuGraphExecNodeSetParams");
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuGraphExecNodeSetParams) == NULL) return CUDA_ERROR_NOT_SUPPORTED;
-    launch_stack_raise_t raise;
+    graph_stack_raise_t raise;
     int kernel = nodeParams != NULL && nodeParams->type == CU_GRAPH_NODE_TYPE_KERNEL;
     CUresult res = nodeParams != NULL && nodeParams->type == CU_GRAPH_NODE_TYPE_GRAPH
         ? graph_reserve_stack(nodeParams->graph.graph, &raise)
-        : launch_reserve_local_memory(kernel ? NODE_KERNEL(&nodeParams->kernel) : NULL, NULL, NULL, &raise);
+        : kernel ? node_reserve_stack(NODE_KERNEL(&nodeParams->kernel), NODE_CONTEXT(&nodeParams->kernel), &raise)
+                 : node_reserve_stack(NULL, NULL, &raise);
     if (res != CUDA_SUCCESS) return res;
-    res = launch_finish_local_memory(&raise, CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphExecNodeSetParams,
+    res = graph_finish_stack(&raise, CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphExecNodeSetParams,
                                                                 hGraphExec, hNode, nodeParams));
     if (res != CUDA_SUCCESS) return res;
     if (nodeParams->type == CU_GRAPH_NODE_TYPE_KERNEL) {
@@ -1151,10 +1202,10 @@ CUresult cuGraphExecNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode, CUg
 /** Recharge a child-graph node whose graph was replaced. */
 CUresult cuGraphExecChildGraphNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode, CUgraph childGraph) {
     LOG_DEBUG("cuGraphExecChildGraphNodeSetParams");
-    launch_stack_raise_t raise;
+    graph_stack_raise_t raise;
     CUresult res = graph_reserve_stack(childGraph, &raise);
     if (res != CUDA_SUCCESS) return res;
-    res = launch_finish_local_memory(&raise, CUDA_OVERRIDE_CALL(cuda_library_entry,
+    res = graph_finish_stack(&raise, CUDA_OVERRIDE_CALL(cuda_library_entry,
         cuGraphExecChildGraphNodeSetParams, hGraphExec, hNode, childGraph));
     if (res == CUDA_SUCCESS) launch_cost_set_node(hGraphExec, hNode, graph_kernel_threads(childGraph, 1, NULL));
     return res;

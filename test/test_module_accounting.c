@@ -996,6 +996,8 @@ static CUgraph stack_graph;
 static CUfunction stack_graph_fn;
 static int stack_graph_by_kern;   /* the node names its kernel in kern, not func */
 static int stack_graph_fail;      /* instantiate fails once, after the driver raise */
+static CUcontext stack_graph_ctx;   /* the context the node names, NULL for the current one */
+static CUcontext stack_set_ctx;     /* the context current at the last stack limit change */
 #define STACK_GRAPH_NODE ((CUgraphNode)(uintptr_t)0x9100)
 static int fake_local_of(CUfunction f);
 
@@ -1050,6 +1052,7 @@ static CUresult stub_graph_kernel_node_get_params(CUgraphNode node, CUDA_KERNEL_
     if (node != STACK_GRAPH_NODE) return CUDA_ERROR_INVALID_VALUE;
     memset(p, 0, sizeof(*p));
 #if CUDA_VERSION >= 12000
+    p->ctx = stack_graph_ctx;
     if (stack_graph_by_kern) {
         p->kern = (CUkernel)stack_graph_fn;
     } else
@@ -1810,6 +1813,9 @@ static int ctx_set_limit_calls;
 
 static CUresult stub_ctx_set_limit(CUlimit limit, size_t value) {
     ctx_set_limit_calls++;
+    if (limit == CU_LIMIT_STACK_SIZE) {
+        stack_set_ctx = current_ctx;
+    }
     if (current_ctx == NULL) {
         return CUDA_ERROR_INVALID_CONTEXT;
     }
@@ -4641,6 +4647,19 @@ static int test_graph_instantiate_local_memory(void) {
     REQUIRE(cuGraphInstantiate(&exec, stack_graph, NULL, NULL, 0) == CUDA_SUCCESS);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
     stack_graph_by_kern = 0;
+
+    /* A node in another context: reserved with that context current. */
+    current_ctx = (CUcontext)(uintptr_t)0xb00;
+    stack_graph_ctx = (CUcontext)(uintptr_t)0xc00;
+    fake_stack_limit = 1024;
+    stack_graph_fn = (CUfunction)(uintptr_t)0x7a00;
+    set_fake_local(stack_graph_fn, 64 * 1024);
+    base = get_gpu_memory_usage(TEST_DEV);
+    REQUIRE(cuGraphInstantiate(&exec, stack_graph, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(stack_set_ctx == stack_graph_ctx);
+    REQUIRE(current_ctx == (CUcontext)(uintptr_t)0xb00);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 63 * MIB);
+    stack_graph_ctx = NULL;
 #endif
 
     /* A child graph set on an instantiated graph. */

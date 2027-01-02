@@ -79,9 +79,17 @@ void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
     limited_launches++;
 }
 /* The stack reservation for launches and graphs is tested in test_module_accounting. */
-int launch_local_size(CUfunction f) {
+int launch_local_size(CUfunction f, CUcontext ctx) {
     (void)f;
+    (void)ctx;
     return 0;
+}
+
+CUresult launch_reserve_local_memory_in(CUfunction f, CUcontext ctx, launch_stack_raise_t *raise) {
+    (void)f;
+    (void)ctx;
+    memset(raise, 0, sizeof(*raise));
+    return CUDA_SUCCESS;
 }
 
 CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, const launch_geometry_t *geo,

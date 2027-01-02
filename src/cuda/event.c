@@ -1445,21 +1445,86 @@ static int kernel_local_size(CUfunction f, CUcontext ctx) {
     return local;
 }
 
-int launch_local_size(CUfunction f) {
-    CUcontext ctx;
-    if (f == NULL || CUDA_FIND_ENTRY(cuda_library_entry, cuFuncGetAttribute) == NULL ||
-        !current_context(&ctx)) {
+/* Make ctx current: 1 if pushed, 0 if it already was, -1 if it cannot be. */
+static int push_context(CUcontext ctx) {
+    CUcontext cur;
+    if (current_context(&cur) && cur == ctx) {
         return 0;
     }
-    /* Reading a library kernel's attribute loads it outside the sample of its first use. */
-    if (module_kernels_tracked() && module_kernel_unused(f, ctx, NULL)) {
-        return 0;
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxPushCurrent_v2) == NULL ||
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxPushCurrent_v2, ctx) != CUDA_SUCCESS) {
+        return -1;
     }
-    return kernel_local_size(f, ctx);
+    return 1;
 }
+
+static void pop_context(int pushed) {
+    if (pushed > 0) {
+        CUcontext popped;
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxPopCurrent_v2, &popped);
+    }
+}
+
+/* A graph loads its library kernels with no launch to sample. Load a kernel not
+ * yet used in the current context ctx through cuKernelGetFunction, whose first use
+ * is sampled and charged, so that its attributes can be read. */
+static void kernel_first_use(CUfunction f, CUcontext ctx) {
+#if CUDA_VERSION >= 12000
+    if (module_kernels_tracked() && module_kernel_unused(f, ctx, NULL)) {
+        CUfunction fn;
+        (void)cuKernelGetFunction(&fn, (CUkernel)f);
+    }
+#else
+    (void)f;
+    (void)ctx;
+#endif
+}
+
+int launch_local_size(CUfunction f, CUcontext ctx) {
+    int local = 0;
+    if (f == NULL || ctx == NULL || CUDA_FIND_ENTRY(cuda_library_entry, cuFuncGetAttribute) == NULL) {
+        return 0;
+    }
+    int pushed = push_context(ctx);
+    if (pushed < 0) {
+        return 0;
+    }
+    kernel_first_use(f, ctx);
+    /* Reading a library kernel's attribute loads it outside the sample of its first use. */
+    if (!module_kernels_tracked() || !module_kernel_unused(f, ctx, NULL)) {
+        local = kernel_local_size(f, ctx);
+    }
+    pop_context(pushed);
+    return local;
+}
+
+static CUresult reserve_local_memory(CUfunction f, CUcontext ctx, CUstream stream,
+                                     const launch_geometry_t *geo, launch_stack_raise_t *raise);
 
 CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, const launch_geometry_t *geo,
                                      launch_stack_raise_t *raise) {
+    return reserve_local_memory(f, NULL, stream, geo, raise);
+}
+
+CUresult launch_reserve_local_memory_in(CUfunction f, CUcontext ctx, launch_stack_raise_t *raise) {
+    if (raise != NULL) {
+        memset(raise, 0, sizeof(*raise));
+    }
+    if (f == NULL || ctx == NULL) {
+        return CUDA_SUCCESS;
+    }
+    int pushed = push_context(ctx);
+    if (pushed < 0) {
+        return CUDA_SUCCESS;
+    }
+    kernel_first_use(f, ctx);
+    pop_context(pushed);
+    return reserve_local_memory(f, ctx, NULL, NULL, raise);
+}
+
+/* ctx is the launch context, or NULL for the context of stream. */
+static CUresult reserve_local_memory(CUfunction f, CUcontext ctx, CUstream stream,
+                                     const launch_geometry_t *geo, launch_stack_raise_t *raise) {
     if (raise != NULL) {
         memset(raise, 0, sizeof(*raise));
     }
@@ -1470,9 +1535,8 @@ CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, const launch
     }
     uint64_t gen = launch_stack_generation();
     launch_stack_seen_t *seen = &launch_stack_seen[((uintptr_t)f >> 4) % LAUNCH_STACK_SLOTS];
-    CUcontext ctx = NULL;
     if (seen->f != f || seen->gen != gen) {
-        if (!launch_context(stream, &ctx)) {
+        if (ctx == NULL && !launch_context(stream, &ctx)) {
             return CUDA_SUCCESS;
         }
         if (module_kernels_tracked() && module_kernel_unused(f, ctx, NULL)) {

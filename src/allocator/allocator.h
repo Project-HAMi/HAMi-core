@@ -333,8 +333,11 @@ typedef struct {
 CUresult launch_reserve_local_memory(CUfunction f, CUstream stream, const launch_geometry_t *geo,
                                      launch_stack_raise_t *raise);
 CUresult launch_finish_local_memory(const launch_stack_raise_t *raise, CUresult res);
-/* Local memory per thread a kernel needs in the current context, 0 if unknown. */
-int launch_local_size(CUfunction f);
+/* For a graph: reserve in ctx, which is made current, and load a library kernel
+ * not used there yet through its sampled first use. */
+CUresult launch_reserve_local_memory_in(CUfunction f, CUcontext ctx, launch_stack_raise_t *raise);
+/* Local memory per thread a kernel needs in ctx, 0 if unknown; loads it like the above. */
+int launch_local_size(CUfunction f, CUcontext ctx);
 void module_context_created(CUcontext ctx, CUdevice dev);
 /* Charge (delta > 0) or refund (delta < 0) device memory that a context
  * limit holds; context teardown refunds what is left. force charges even
