@@ -179,9 +179,9 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int open
         open_load = rc == 0;
         if (rc == SAMPLE_NO_POOLS) {
             scope->pools_offset = 0;
-            /* Launches place pool memory, which this sample counts. */
-            if (scope == &graph_scope) module_graph_build(0);
             rc = sample_with_retry(scope->dev, attempts, &scope->before, &scope->teardown_snapshot);
+            /* This sample counts pool memory, which a launch may place. */
+            if (scope == &graph_scope && module_graph_build(1)) rc = -1;
         }
         scope->sampled = rc == 0;
         if (scope->sampled) {
@@ -290,10 +290,14 @@ static int sample_after_load(module_load_scope_t *scope, int64_t *after) {
         }
     }
     if (rc == SAMPLE_NO_POOLS) {
-        if (scope == &graph_scope) module_graph_build(0);
         rc = sample_unaccounted_self_bytes(scope->dev, after, NULL);
         scope->before += scope->pools_offset;
         scope->pools_offset = scope->outside_pools = 0;
+        if (scope == &graph_scope && module_graph_build(1)) {
+            LOG_WARN("a launch ran beside a graph call on dev=%d, skipping its accounting", scope->dev);
+            *after = scope->before;
+            rc = 0;
+        }
     }
     return rc;
 }

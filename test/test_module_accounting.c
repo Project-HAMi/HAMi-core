@@ -5031,12 +5031,19 @@ static int test_launch_local_memory_invalid_launch(void) {
 }
 #endif
 
+/* Returns without leaving the gate, as a launch blocked in the driver. */
+static void *launch_in_flight(void *unused) {
+    module_graph_enter_launch();
+    return unused;
+}
+
 /* An executable graph's memory (336 MiB for 50,000 nodes) is charged when it
  * is built, and given back at the destroy only if the driver frees it. */
 static int test_graph_exec_memory(void) {
     CUgraph graph = (CUgraph)(uintptr_t)0x9100;
     CUgraphExec exec = NULL;
     CUcontext c = NULL;
+    pthread_t th;
     REQUIRE(set_current_device_memory_limit(TEST_DEV, 1024 * MIB) == 0);
     current_ctx = (CUcontext)(uintptr_t)0x100;
     uint64_t base = get_gpu_memory_usage(TEST_DEV);
@@ -5077,6 +5084,19 @@ static int test_graph_exec_memory(void) {
     REQUIRE(cuCtxDestroy_v2(c) == CUDA_SUCCESS);
     current_ctx = (CUcontext)(uintptr_t)0x100;
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+
+    /* A build never waits for a launch: with no pool reads it isn't charged. */
+    REQUIRE(pthread_create(&th, NULL, launch_in_flight, NULL) == 0);
+    REQUIRE(pthread_join(th, NULL) == 0);
+    REQUIRE(cuGraphInstantiate(&exec, graph, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 64 * MIB);
+    for (int from = 1; from <= 3; from += 2) {  /* before the build, after it */
+        graph_pool_reads = 0;
+        graph_pool_fail_from = from;
+        REQUIRE(cuGraphInstantiate(&exec, graph, NULL, NULL, 0) == CUDA_SUCCESS);
+    }
+    graph_pool_fail_from = 0;
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 64 * MIB);
     exec_bytes = 0;
     return 0;
 }

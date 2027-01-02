@@ -218,6 +218,7 @@ static int mod_graph_loads_open = 0;
  * driver for as long as its queue is full, and it places pool memory. */
 static int mod_graph_build = 0;
 static int mod_graph_launches = 0;
+static int mod_graph_launched = 0;  /* one was in the driver since module_graph_build */
 static _Thread_local int mod_graph_launching = 0;
 /* A device reached POOL_SNAPSHOT_MAX pools: pool calls wait for open loads. */
 static int mod_graph_pools_unread = 0;
@@ -334,6 +335,7 @@ static void module_graph_enter_gate(int whole_load, int launch) {
     no_cancel_enter();
     mod_graph_inflight++;
     mod_graph_launches += mod_graph_launching = launch;
+    mod_graph_launched |= launch;
     mod_graph_depth = 1;
     pthread_cleanup_pop(1);
 }
@@ -387,14 +389,13 @@ void module_graph_quiesce_leave(void) {
     pthread_mutex_unlock(&mod_graph_mutex);
 }
 
-void module_graph_build(int on) {
+int module_graph_build(int on) {
     pthread_mutex_lock(&mod_graph_mutex);
+    int launched = mod_graph_launched;
     mod_graph_build = on;
-    /* Off while quiesced: the launches in flight finish first, as for a load. */
-    while (!on && mod_graph_quiesced > 0 && mod_graph_inflight > 0) {
-        pthread_cond_wait(&mod_graph_cond, &mod_graph_mutex);
-    }
+    mod_graph_launched = mod_graph_launches > 0;
     pthread_mutex_unlock(&mod_graph_mutex);
+    return launched;
 }
 
 void module_graph_load_open(int open) {

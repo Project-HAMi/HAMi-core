@@ -251,7 +251,8 @@ void module_graph_enter_whole_load(void);
 void module_graph_enter_launch(void);
 void module_graph_quiesce_enter(void);
 void module_graph_quiesce_leave(void);
-void module_graph_build(int on);
+/* Returns whether a launch was in the driver since the last call. */
+int module_graph_build(int on);
 void module_graph_load_open(int open);
 int pool_memory_snapshot(CUdevice dev, int64_t *backing, int64_t *charged);
 void allocator_no_cancel_enter(void);
