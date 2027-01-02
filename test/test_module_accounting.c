@@ -1034,10 +1034,16 @@ static CUresult stub_thread_exchange_capture_mode(CUstreamCaptureMode *mode) {
     return CUDA_SUCCESS;
 }
 
+/* The graph pool reads fail from this one on (1-based, 0 for never). */
+static int graph_pool_reads, graph_pool_fail_from;
+
 static CUresult stub_device_get_graph_mem_attr(CUdevice dev,
                                                CUgraphMem_attribute attr,
                                                void *value) {
     (void)dev;
+    if (++graph_pool_reads >= graph_pool_fail_from && graph_pool_fail_from > 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     if (attr == CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT) {
         *(cuuint64_t *)value = fake_graph_reserved;
         int pause_now = 0;
@@ -5050,6 +5056,16 @@ static int test_graph_exec_memory(void) {
     exec_kept_bytes = 0;
 
     base = get_gpu_memory_usage(TEST_DEV);
+    /* A build whose closing sample fails is charged at the next one. */
+    nvml_samples = 0;
+    nvml_fail_sample = 2;
+    REQUIRE(cuGraphInstantiate(&exec, graph, NULL, NULL, 0) == CUDA_SUCCESS);
+    nvml_fail_sample = 0;
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
+    exec_bytes = 0;
+    REQUIRE(cuGraphInstantiate(&exec, graph, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 336 * MIB);
+    base = get_gpu_memory_usage(TEST_DEV);
     REQUIRE(cuCtxCreate_v2(&c, 0, TEST_DEV) == CUDA_SUCCESS);
     current_ctx = c;
     uint64_t in_ctx = get_gpu_memory_usage(TEST_DEV);
@@ -5079,6 +5095,13 @@ static int test_graph_exec_over_limit(void) {
     REQUIRE(cuGraphInstantiate(&exec, (CUgraph)(uintptr_t)0x9100, NULL, NULL, 0) ==
             CUDA_ERROR_OUT_OF_MEMORY);
     REQUIRE(exec == NULL && exec_live_bytes == 0);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 800 * MIB);
+    /* Also when the pools can no longer be read after the build. */
+    graph_pool_reads = 0;
+    graph_pool_fail_from = 3;
+    REQUIRE(cuGraphInstantiate(&exec, (CUgraph)(uintptr_t)0x9100, NULL, NULL, 0) ==
+            CUDA_ERROR_OUT_OF_MEMORY);
+    graph_pool_fail_from = 0;
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == 800 * MIB);
     /* One that keeps it charges it, and a retry builds in the kept memory. */
     exec_keep = 1;

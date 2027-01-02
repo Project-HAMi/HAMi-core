@@ -21,6 +21,7 @@ typedef struct {
     int locked;
     int graph_quiesced;
     int load_open;  /* pool calls in other threads may run during the load */
+    int outside_pools;  /* before leaves pool memory out */
     /* before + pools_offset is the baseline with pool memory in. */
     int64_t pools_offset;
     /* Set for a kernel's first use: begin_module_load checks it again under
@@ -203,7 +204,7 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int open
     }
     if (open_load && scope->sampled) {
         module_graph_load_open(1);
-        scope->load_open = 1;
+        scope->load_open = scope->outside_pools = 1;
         module_graph_quiesce_leave();
         scope->graph_quiesced = 0;
     }
@@ -272,17 +273,18 @@ static void heap_settle_unread_limit(module_load_scope_t *scope) {
     allocator_no_cancel_leave();
 }
 
-/* The sample that closes begin_module_load's. */
+/* The sample that closes begin_module_load's, and once more after a refused
+ * graph is destroyed. */
 static int sample_after_load(module_load_scope_t *scope, int64_t *after) {
     int rc = SAMPLE_NO_POOLS;
-    if (scope->load_open) {
+    if (scope->outside_pools) {
         int64_t offset;
-        module_graph_quiesce_enter();
+        if (!scope->graph_quiesced) module_graph_quiesce_enter();
         scope->graph_quiesced = 1;
         rc = sample_outside_pools(scope->dev, after, &offset, NULL);
-        module_graph_load_open(0);
+        if (scope->load_open) module_graph_load_open(0);
         scope->load_open = 0;
-        if (rc == -1) {
+        if (rc != SAMPLE_NO_POOLS) {
             /* Charged later from the pools as they are now. */
             scope->pools_offset = offset;
         }
@@ -291,7 +293,7 @@ static int sample_after_load(module_load_scope_t *scope, int64_t *after) {
         if (scope == &graph_scope) module_graph_build(0);
         rc = sample_unaccounted_self_bytes(scope->dev, after, NULL);
         scope->before += scope->pools_offset;
-        scope->pools_offset = 0;
+        scope->pools_offset = scope->outside_pools = 0;
     }
     return rc;
 }
@@ -398,11 +400,19 @@ void graph_memory_begin(void) {
  * returned. */
 int graph_memory_end(CUresult res, CUgraphExec exec) {
     module_load_scope_t *scope = &graph_scope;
-    int outside_pools = scope->load_open, refused = 0;
-    int64_t now = 0, offset;
-    if (res == CUDA_SUCCESS && scope->sampled &&
-        module_prepare_limit_entry(scope->ctx, scope->ctx_id, scope->dev) == 0 &&
-        sample_after_load(scope, &now) == 0) {
+    int refused = 0;
+    int64_t now = 0;
+    if (res == CUDA_SUCCESS && scope->sampled) {
+        if (module_prepare_limit_entry(scope->ctx, scope->ctx_id, scope->dev) != 0 ||
+            sample_after_load(scope, &now) != 0) {
+            LOG_WARN("failed to sample post-graph GPU memory on dev=%d", scope->dev);
+            now = scope->before;
+            /* As for a module, the next sample on this device charges it. */
+            if (exec != NULL) {
+                module_pending_set(scope->dev, NULL, NULL, scope->ctx, scope->ctx_id, 0,
+                                   now + scope->pools_offset, NULL);
+            }
+        }
         if (exec != NULL && now > scope->before) {
             module_adjust_graph_reserve(scope->ctx, scope->ctx_id, scope->dev, now - scope->before);
             now = scope->before;
@@ -411,10 +421,7 @@ int graph_memory_end(CUresult res, CUgraphExec exec) {
                 CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphExecDestroy, exec);
                 graph_exec_destroyed(exec);
                 exec = NULL;
-                if ((outside_pools ? sample_outside_pools(scope->dev, &now, &offset, NULL)
-                                   : sample_unaccounted_self_bytes(scope->dev, &now, NULL)) != 0) {
-                    now = scope->before;
-                }
+                if (sample_after_load(scope, &now) != 0) now = scope->before;
             }
         }
         if (exec == NULL && now < scope->before) {

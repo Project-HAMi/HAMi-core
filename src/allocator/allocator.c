@@ -4000,7 +4000,7 @@ static module_eager_lib_t *module_eager_libs;
  * be placed there and make the difference ambiguous. */
 typedef struct {
     int active;
-    CUmodule handle;
+    CUmodule handle;        /* NULL: an executable graph */
     const void *kernel;     /* a kernel's first use, marked used once charged */
     CUcontext ctx;          /* NULL: an eager load whose context went away */
     cuuint64_t ctx_id;
@@ -4611,7 +4611,7 @@ void module_context_placed(CUcontext ctx, cuuint64_t id, CUdevice dev, void *rec
 
 void module_pending_set(CUdevice dev, CUmodule handle, const void *kernel, CUcontext ctx,
                         cuuint64_t ctx_id, int every_context, int64_t before, void *record) {
-    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT || handle == NULL) {
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
         free(record);
         return;
     }
@@ -4654,6 +4654,9 @@ size_t module_pending_resolve(CUdevice dev, int64_t now) {
             module_charge_library_resident(p.handle, p.ctx, p.ctx_id, dev, size) != CUDA_SUCCESS) {
             size = 0;
         }
+    } else if (size > 0 && p.handle == NULL) {
+        if (module_prepare_limit_entry(p.ctx, p.ctx_id, dev) != 0) size = 0;
+        else module_adjust_graph_reserve(p.ctx, p.ctx_id, dev, (int64_t)size);
     } else if (size > 0) {
         if (module_record(p.handle, p.ctx, p.ctx_id, dev, size, 1, p.record) != CUDA_SUCCESS) {
             size = 0;
