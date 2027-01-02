@@ -114,6 +114,16 @@ void graph_exec_commit(graph_exec_state *state, CUgraphExec exec) {
     (void)state; REQUIRE(exec == (CUgraphExec)9); completions++;
 }
 void graph_exec_discard(graph_exec_state *state) { (void)state; }
+void graph_exec_destroyed(CUgraphExec exec) { (void)exec; }
+void module_graph_enter_launch(void) { module_graph_enter_whole_load(); }
+
+/* Exec memory is sampled in event.c, which these tests don't link. */
+void graph_memory_begin(void) { module_graph_enter_whole_load(); }
+int graph_memory_end(CUresult res, CUgraphExec exec) {
+    (void)res; (void)exec;
+    module_graph_leave();
+    return 0;
+}
 int graph_exec_begin(CUgraphExec exec, CUstream stream, int upload, graph_exec_state **state) {
     (void)upload;
     REQUIRE(exec == (CUgraphExec)9); REQUIRE(stream == expected_stream);

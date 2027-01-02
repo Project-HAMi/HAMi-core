@@ -213,6 +213,13 @@ static int mod_graph_quiesced = 0;
 /* Loads whose samples leave pool memory out: only calls that can place or
  * free memory in no pool wait for them (module_graph_enter_whole_load). */
 static int mod_graph_loads_open = 0;
+/* The open load is a graph build or destroy (set under module_load_lock).
+ * Graph launches and it don't wait for each other: a launch can block in the
+ * driver for as long as its queue is full, and it places pool memory. */
+static int mod_graph_build = 0;
+static int mod_graph_launches = 0;
+static int mod_graph_launched = 0;  /* one was in the driver since module_graph_build */
+static _Thread_local int mod_graph_launching = 0;
 /* A device reached POOL_SNAPSHOT_MAX pools: pool calls wait for open loads. */
 static int mod_graph_pools_unread = 0;
 
@@ -226,6 +233,8 @@ static void reset_memory_ops_after_fork(void) {
     mod_graph_inflight = 0;
     mod_graph_quiesced = 0;
     mod_graph_loads_open = 0;
+    mod_graph_build = 0;
+    mod_graph_launches = 0;
     mod_graph_pools_unread = 0;
 }
 
@@ -309,7 +318,7 @@ void memory_sampling_leave(void) {
     pthread_mutex_unlock(&mem_op_mutex);
 }
 
-static void module_graph_enter_gate(int whole_load) {
+static void module_graph_enter_gate(int whole_load, int launch) {
     if (mod_graph_depth > 0) {
         mod_graph_depth++;
         return;
@@ -317,23 +326,30 @@ static void module_graph_enter_gate(int whole_load) {
     pthread_once(&mem_op_atfork_once, register_memory_ops_atfork);
     pthread_mutex_lock(&mod_graph_mutex);
     pthread_cleanup_push(unlock_gate_mutex_cleanup, &mod_graph_mutex);
-    while (mod_graph_quiesced > 0 ||
-           ((whole_load || __atomic_load_n(&mod_graph_pools_unread, __ATOMIC_RELAXED)) &&
-            mod_graph_loads_open > 0)) {
+    while (!(launch && mod_graph_build) &&
+           (mod_graph_quiesced > 0 ||
+            ((whole_load || __atomic_load_n(&mod_graph_pools_unread, __ATOMIC_RELAXED)) &&
+             mod_graph_loads_open > 0))) {
         pthread_cond_wait(&mod_graph_cond, &mod_graph_mutex);
     }
     no_cancel_enter();
     mod_graph_inflight++;
+    mod_graph_launches += mod_graph_launching = launch;
+    mod_graph_launched |= launch;
     mod_graph_depth = 1;
     pthread_cleanup_pop(1);
 }
 
 void module_graph_enter(void) {
-    module_graph_enter_gate(0);
+    module_graph_enter_gate(0, 0);
 }
 
 void module_graph_enter_whole_load(void) {
-    module_graph_enter_gate(1);
+    module_graph_enter_gate(1, 0);
+}
+
+void module_graph_enter_launch(void) {
+    module_graph_enter_gate(1, 1);
 }
 
 void module_graph_leave(void) {
@@ -344,7 +360,8 @@ void module_graph_leave(void) {
     if (mod_graph_inflight > 0) {
         mod_graph_inflight--;
     }
-    if (mod_graph_inflight == 0 && mod_graph_quiesced > 0) {
+    mod_graph_launches -= mod_graph_launching;
+    if (mod_graph_quiesced > 0) {
         pthread_cond_broadcast(&mod_graph_cond);
     }
     pthread_mutex_unlock(&mod_graph_mutex);
@@ -356,7 +373,7 @@ void module_graph_quiesce_enter(void) {
     pthread_mutex_lock(&mod_graph_mutex);
     mod_graph_quiesced++;
     pthread_cleanup_push(cancel_module_graph_quiesce_cleanup, NULL);
-    while (mod_graph_inflight > 0) {
+    while (mod_graph_inflight - (mod_graph_build ? mod_graph_launches : 0) > 0) {
         pthread_cond_wait(&mod_graph_cond, &mod_graph_mutex);
     }
     pthread_cleanup_pop(0);
@@ -370,6 +387,15 @@ void module_graph_quiesce_leave(void) {
         pthread_cond_broadcast(&mod_graph_cond);
     }
     pthread_mutex_unlock(&mod_graph_mutex);
+}
+
+int module_graph_build(int on) {
+    pthread_mutex_lock(&mod_graph_mutex);
+    int launched = mod_graph_launched;
+    mod_graph_build = on;
+    mod_graph_launched = mod_graph_launches > 0;
+    pthread_mutex_unlock(&mod_graph_mutex);
+    return launched;
 }
 
 void module_graph_load_open(int open) {
@@ -1089,7 +1115,7 @@ int free_raw_async(CUdeviceptr dptr, CUstream hStream) {
     int pooled = allocated_list_find(device_allocasync, dptr) != NULL;
     pthread_mutex_unlock(&mutex);
     /* The driver can release a cuMemAlloc block after the refund here. */
-    module_graph_enter_gate(!pooled);
+    module_graph_enter_gate(!pooled, 0);
     memory_op_enter();
     graph_charge_entry *entry = graph_free_begin(dptr);
     pthread_mutex_lock(&mutex);
@@ -3869,6 +3895,8 @@ typedef struct module_alloc_entry {
     /* On a limit's reservation: the part of size charged for the malloc
      * heap, backed or not. Only a heap change refunds it. */
     size_t heap_held;
+    /* The part of size charged for executable graphs. */
+    size_t graph_held;
     struct module_alloc_entry *next;
 } module_alloc_entry_t;
 
@@ -3973,7 +4001,7 @@ static module_eager_lib_t *module_eager_libs;
  * be placed there and make the difference ambiguous. */
 typedef struct {
     int active;
-    CUmodule handle;
+    CUmodule handle;        /* NULL: an executable graph */
     const void *kernel;     /* a kernel's first use, marked used once charged */
     CUcontext ctx;          /* NULL: an eager load whose context went away */
     cuuint64_t ctx_id;
@@ -4323,9 +4351,9 @@ void module_heap_charged_limit_set(CUcontext ctx, cuuint64_t ctx_id, CUdevice de
     no_cancel_leave();
 }
 
-/* heap tells a heap change from a change of another limit: each refunds
- * only what it was charged, so a stack refund that was never charged cannot
- * take what the heap still holds. */
+/* heap is 1 for a heap change, 2 for executable graphs and 0 for another
+ * limit: each refunds only what it was charged, so a stack refund that was
+ * never charged cannot take what the heap still holds. */
 static CUresult adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev,
                                      int64_t delta, int force, int heap) {
     if (ctx == NULL || delta == 0) {
@@ -4360,8 +4388,10 @@ static CUresult adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id, CUdevice 
         module_alloc_entry_t *entry = find_limit_entry_locked(ctx, ctx_id, dev);
         if (entry != NULL) {
             entry->size += (size_t)delta;
-            if (heap) {
+            if (heap == 1) {
                 entry->heap_held += (size_t)delta;
+            } else if (heap == 2) {
+                entry->graph_held += (size_t)delta;
             }
         } else {
             /* Only if the context is destroyed while its limit is being set:
@@ -4384,11 +4414,14 @@ static CUresult adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id, CUdevice 
     }
     if (*pp != NULL) {
         /* Refund at most what this context was charged for this limit. */
-        size_t held = heap ? (*pp)->heap_held : (*pp)->size - (*pp)->heap_held;
+        size_t held = heap == 1 ? (*pp)->heap_held : heap == 2 ? (*pp)->graph_held
+                                                               : (*pp)->size - (*pp)->heap_held - (*pp)->graph_held;
         refund = (size_t)(-delta) < held ? (size_t)(-delta) : held;
         (*pp)->size -= refund;
-        if (heap) {
+        if (heap == 1) {
             (*pp)->heap_held -= refund;
+        } else if (heap == 2) {
+            (*pp)->graph_held -= refund;
         }
         if ((*pp)->size == 0) {
             emptied = *pp;
@@ -4408,6 +4441,11 @@ static CUresult adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id, CUdevice 
 CUresult module_adjust_limit_reserve(CUcontext ctx, cuuint64_t ctx_id,
                                      CUdevice dev, int64_t delta, int force) {
     return adjust_limit_reserve(ctx, ctx_id, dev, delta, force, 0);
+}
+
+CUresult module_adjust_graph_reserve(CUcontext ctx, cuuint64_t ctx_id,
+                                     CUdevice dev, int64_t delta) {
+    return adjust_limit_reserve(ctx, ctx_id, dev, delta, 1, 2);
 }
 
 CUresult module_adjust_heap_reserve(CUcontext ctx, cuuint64_t ctx_id,
@@ -4574,7 +4612,7 @@ void module_context_placed(CUcontext ctx, cuuint64_t id, CUdevice dev, void *rec
 
 void module_pending_set(CUdevice dev, CUmodule handle, const void *kernel, CUcontext ctx,
                         cuuint64_t ctx_id, int every_context, int64_t before, void *record) {
-    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT || handle == NULL) {
+    if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
         free(record);
         return;
     }
@@ -4617,6 +4655,10 @@ size_t module_pending_resolve(CUdevice dev, int64_t now) {
             module_charge_library_resident(p.handle, p.ctx, p.ctx_id, dev, size) != CUDA_SUCCESS) {
             size = 0;
         }
+    } else if (size > 0 && p.handle == NULL) {
+        /* Without an entry the charge stays until the process exits. */
+        module_prepare_limit_entry(p.ctx, p.ctx_id, dev);
+        module_adjust_graph_reserve(p.ctx, p.ctx_id, dev, (int64_t)size);
     } else if (size > 0) {
         if (module_record(p.handle, p.ctx, p.ctx_id, dev, size, 1, p.record) != CUDA_SUCCESS) {
             size = 0;
@@ -4698,6 +4740,7 @@ int module_prepare_limit_entry(CUcontext ctx, cuuint64_t ctx_id, CUdevice dev) {
             fresh->heap_charged_limit = 0;
             fresh->heap_limit_unread = 0;
             fresh->heap_held = 0;
+            fresh->graph_held = 0;
             fresh->next = module_alloc_list;
             module_alloc_list = fresh;
             fresh = NULL;

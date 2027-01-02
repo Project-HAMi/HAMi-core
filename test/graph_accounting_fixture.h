@@ -20,6 +20,14 @@
 } while (0)
 
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
+/* Exec memory is sampled in event.c, which these tests don't link. */
+void graph_memory_begin(void) { module_graph_enter_whole_load(); }
+int graph_memory_end(CUresult res, CUgraphExec exec) {
+    (void)res; (void)exec;
+    module_graph_leave();
+    return 0;
+}
+
 static size_t used = 256 * MIB, reserved;
 static uintptr_t serial = 10;
 static int nodes, instantiations, gpu_done;

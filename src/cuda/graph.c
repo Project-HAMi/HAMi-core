@@ -697,6 +697,13 @@ static void launch_cost_set_node(CUgraphExec exec, CUgraphNode node, int64_t thr
     launch_cost_update_node(exec, node, threads, NULL);
 }
 
+static CUresult instantiate_leave(CUgraphExec *exec, CUresult res) {
+    if (!graph_memory_end(res, res == CUDA_SUCCESS ? *exec : NULL)) return res;
+    launch_cost_drop(*exec);
+    *exec = NULL;
+    return CUDA_ERROR_OUT_OF_MEMORY;
+}
+
 /** Commit executable-graph tracking on success or discard it after native failure. */
 static CUresult track_exec(CUresult res, graph_exec_state *state, CUgraph graph, CUgraphExec *phGraphExec) {
     if (res == CUDA_SUCCESS) {
@@ -713,16 +720,14 @@ static CUresult instantiate_graph(cuda_sym_t instantiate, CUgraphExec *phGraphEx
                                   CUgraphNode *phErrorNode, char *logBuffer, size_t bufferSize) {
     if (instantiate == NULL) return CUDA_ERROR_NOT_SUPPORTED;
     graph_exec_state *state;
-    module_graph_enter_whole_load();
+    graph_memory_begin();
     CUresult res = graph_exec_prepare(hGraph, &state);
     if (res != CUDA_SUCCESS) {
-        module_graph_leave();
-        return res;
+        return instantiate_leave(phGraphExec, res);
     }
     res = instantiate(phGraphExec, hGraph, phErrorNode, logBuffer, bufferSize);
     res = track_exec(res, state, hGraph, phGraphExec);
-    module_graph_leave();
-    return res;
+    return instantiate_leave(phGraphExec, res);
 }
 
 CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, CUgraphNode *phErrorNode,
@@ -742,17 +747,15 @@ CUresult cuGraphInstantiate_v2(CUgraphExec *phGraphExec, CUgraph hGraph, CUgraph
 CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph, unsigned long long flags) {
     LOG_DEBUG("cuGraphInstantiateWithFlags");
     graph_exec_state *state;
-    module_graph_enter_whole_load();
+    graph_memory_begin();
     CUresult res = graph_exec_prepare(hGraph, &state);
     if (res != CUDA_SUCCESS) {
-        module_graph_leave();
-        return res;
+        return instantiate_leave(phGraphExec, res);
     }
     res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphInstantiateWithFlags, phGraphExec,
                                       hGraph, flags);
     res = track_exec(res, state, hGraph, phGraphExec);
-    module_graph_leave();
-    return res;
+    return instantiate_leave(phGraphExec, res);
 }
 
 /** Instantiate a graph with parameters and reserve quota for any requested upload. */
@@ -760,11 +763,10 @@ static CUresult instantiate_with_params(cuda_sym_t instantiate, CUgraphExec *exe
                                         CUDA_GRAPH_INSTANTIATE_PARAMS *params, int per_thread) {
     if (instantiate == NULL) return CUDA_ERROR_NOT_SUPPORTED;
     graph_exec_state *state;
-    module_graph_enter_whole_load();
+    graph_memory_begin();
     CUresult res = graph_exec_prepare(graph, &state);
     if (res != CUDA_SUCCESS) {
-        module_graph_leave();
-        return res;
+        return instantiate_leave(exec, res);
     }
     int upload = params != NULL && (params->flags & CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD);
     CUstream stream = upload ? params->hUploadStream : NULL;
@@ -773,15 +775,15 @@ static CUresult instantiate_with_params(cuda_sym_t instantiate, CUgraphExec *exe
         res = graph_exec_reserve(state, stream, 1);
         if (res != CUDA_SUCCESS) {
             graph_exec_discard(state);
-            module_graph_leave();
-            return res;
+            return instantiate_leave(exec, res);
         }
     }
     res = instantiate(exec, graph, params);
     if (upload) graph_exec_end(state, stream, res);
     res = track_exec(res, state, graph, exec);
-    module_graph_leave();
-    return res;
+    CUresult out = instantiate_leave(exec, res);
+    if (out != res && params != NULL) params->result_out = CUDA_GRAPH_INSTANTIATE_ERROR;
+    return out;
 }
 
 CUresult cuGraphInstantiateWithParams(CUgraphExec *exec, CUgraph graph,
@@ -806,7 +808,8 @@ static CUresult submit_graph(cuda_sym_t submit, CUgraphExec exec, CUstream strea
         }
     }
     /* An upload places memory in no pool. */
-    module_graph_enter_whole_load();
+    if (upload) module_graph_enter_whole_load();
+    else module_graph_enter_launch();
     CUresult res = graph_exec_begin(exec, accounting_stream, upload, &state);
     if (res != CUDA_SUCCESS) {
         module_graph_leave();
@@ -935,13 +938,13 @@ CUresult cuStreamEndCapture(CUstream stream, CUgraph *graph) {
 CUresult cuGraphExecDestroy(CUgraphExec hGraphExec) {
 	LOG_DEBUG("cuGraphExecDestroy");
     /* Frees the graph's upload, which no pool reports. */
-    module_graph_enter_whole_load();
+    graph_memory_begin();
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphExecDestroy, hGraphExec);
     if (res == CUDA_SUCCESS) {
         graph_exec_destroyed(hGraphExec);
         launch_cost_drop(hGraphExec);
     }
-    module_graph_leave();
+    graph_memory_end(res, NULL);
     return res;
 }
 
